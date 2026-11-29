@@ -5,16 +5,44 @@
 //! harmonics, dimensions); the dense linear algebra and the per-edge radial
 //! functions live here.
 
+use crate::simd::Real;
+
+/// Precision of a kernel instantiation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Precision {
+    #[default]
+    F64,
+    /// Weights, features, messages and their gradients in f32; geometry,
+    /// energy sums and force assembly stay f64 (docs/phase4, S7).
+    F32,
+}
+
 /// `silu(x)` and its derivative.
 #[inline(always)]
-pub fn silu(x: f64) -> f64 {
-    x / (1.0 + (-x).exp())
+pub fn silu<T: Real>(x: T) -> T {
+    x / (T::ONE + (-x).exp_())
 }
 
 #[inline(always)]
-pub fn silu_and_grad(x: f64) -> (f64, f64) {
-    let s = 1.0 / (1.0 + (-x).exp());
-    (x * s, s * (1.0 + x * (1.0 - s)))
+pub fn silu_and_grad<T: Real>(x: T) -> (T, T) {
+    let s = T::ONE / (T::ONE + (-x).exp_());
+    (x * s, s * (T::ONE + x * (T::ONE - s)))
+}
+
+/// `f64 -> f32`, values that would be f32-subnormal set to 0 (see S3b: a
+/// subnormal operand costs a microcode assist; MACE-MP-0 small has weights
+/// far below f32's normal range).
+pub fn to_f32_flushed(w: &[f64]) -> Vec<f32> {
+    w.iter()
+        .map(|&x| {
+            let y = x as f32;
+            if y != 0.0 && y.abs() < f32::MIN_POSITIVE {
+                0.0
+            } else {
+                y
+            }
+        })
+        .collect()
 }
 
 /// `C[m x n] += A[m x k] . B[k x n]` (row-major, leading dimensions given).
@@ -63,14 +91,14 @@ pub fn poly_cutoff(r: f64, r_max: f64, p: i32) -> (f64, f64) {
 /// and, when `df` is given, `d f[k] / dr`. Returns `(u(r), u'(r))`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub fn radial_features(r: f64, bw: &[f64], pref: f64, r_max: f64, p: i32, on_features: bool, f: &mut [f64], df: Option<&mut [f64]>) -> (f64, f64) {
+pub fn radial_features<T: Real>(r: f64, bw: &[f64], pref: f64, r_max: f64, p: i32, on_features: bool, f: &mut [T], df: Option<&mut [f64]>) -> (f64, f64) {
     let (u, du) = poly_cutoff(r, r_max, p);
     let inv = 1.0 / r;
     match df {
         None => {
             for (k, w) in bw.iter().enumerate() {
                 let b = pref * (w * r).sin() * inv;
-                f[k] = if on_features { b * u } else { b };
+                f[k] = T::from_f64(if on_features { b * u } else { b });
             }
         }
         Some(df) => {
@@ -79,10 +107,10 @@ pub fn radial_features(r: f64, bw: &[f64], pref: f64, r_max: f64, p: i32, on_fea
                 let b = pref * s * inv;
                 let db = pref * (w * c * inv - s * inv * inv);
                 if on_features {
-                    f[k] = b * u;
+                    f[k] = T::from_f64(b * u);
                     df[k] = db * u + b * du;
                 } else {
-                    f[k] = b;
+                    f[k] = T::from_f64(b);
                     df[k] = db;
                 }
             }
@@ -256,16 +284,21 @@ pub const DEFAULT_FUSED_BYTES: f64 = 2.0e6;
 
 /// Raw view of an output array that parallel parts write *disjoint* ranges
 /// of (each range is written by exactly one part).
-#[derive(Clone, Copy)]
-pub struct SyncPtr {
-    p: *mut f64,
+pub struct SyncPtr<T = f64> {
+    p: *mut T,
     len: usize,
 }
-unsafe impl Send for SyncPtr {}
-unsafe impl Sync for SyncPtr {}
+impl<T> Clone for SyncPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for SyncPtr<T> {}
+unsafe impl<T> Send for SyncPtr<T> {}
+unsafe impl<T> Sync for SyncPtr<T> {}
 
-impl SyncPtr {
-    pub fn new(s: &mut [f64]) -> Self {
+impl<T> SyncPtr<T> {
+    pub fn new(s: &mut [T]) -> Self {
         SyncPtr { p: s.as_mut_ptr(), len: s.len() }
     }
     pub fn len(&self) -> usize {
@@ -278,7 +311,7 @@ impl SyncPtr {
     /// No other part may access `[off, off + len)` concurrently.
     #[inline(always)]
     #[allow(clippy::mut_from_ref)]
-    pub unsafe fn slice<'a>(&self, off: usize, len: usize) -> &'a mut [f64] {
+    pub unsafe fn slice<'a>(&self, off: usize, len: usize) -> &'a mut [T] {
         assert!(off + len <= self.len, "SyncPtr range out of bounds");
         std::slice::from_raw_parts_mut(self.p.add(off), len)
     }
@@ -286,19 +319,19 @@ impl SyncPtr {
     /// As [`SyncPtr::slice`].
     #[inline(always)]
     #[allow(clippy::mut_from_ref)]
-    pub unsafe fn at<'a>(&self, i: usize) -> &'a mut f64 {
+    pub unsafe fn at<'a>(&self, i: usize) -> &'a mut T {
         assert!(i < self.len, "SyncPtr index out of bounds");
         &mut *self.p.add(i)
     }
     /// # Safety
     /// The whole array must belong to the caller's part.
     #[allow(clippy::mut_from_ref)]
-    pub unsafe fn all<'a>(&self) -> &'a mut [f64] {
+    pub unsafe fn all<'a>(&self) -> &'a mut [T] {
         std::slice::from_raw_parts_mut(self.p, self.len)
     }
 }
 
-pub fn ptrs<B: std::ops::DerefMut<Target = [f64]>>(v: &mut [B]) -> Vec<SyncPtr> {
+pub fn ptrs<T, B: std::ops::DerefMut<Target = [T]>>(v: &mut [B]) -> Vec<SyncPtr<T>> {
     v.iter_mut().map(|b| SyncPtr::new(b)).collect()
 }
 
@@ -426,33 +459,45 @@ mod par_tests {
 /// therefore touch no fresh pages: first-touch page faults on freshly
 /// `mmap`ed buffers serialise on the kernel's memory-map lock and made the
 /// threaded passes up to 3x slower in total CPU time (docs/phase4).
-pub struct Buf {
-    v: Vec<f64>,
+pub struct Buf<T: Pooled = f64> {
+    v: Vec<T>,
 }
 
-struct Pool {
-    free: Vec<Vec<f64>>,
+pub struct Pool<T> {
+    free: Vec<Vec<T>>,
     bytes: usize,
 }
 
 const POOL_MAX_BYTES: usize = 4 << 30;
 const POOL_MAX_BUFFERS: usize = 512;
 
-fn pool() -> &'static std::sync::Mutex<Pool> {
-    use std::sync::{Mutex, OnceLock};
-    static P: OnceLock<Mutex<Pool>> = OnceLock::new();
-    P.get_or_init(|| Mutex::new(Pool { free: Vec::new(), bytes: 0 }))
+/// Element types with a buffer pool of their own.
+pub trait Pooled: Copy + Default + Send + 'static {
+    fn pool() -> &'static std::sync::Mutex<Pool<Self>>;
 }
 
+macro_rules! pooled {
+    ($t:ty) => {
+        impl Pooled for $t {
+            fn pool() -> &'static std::sync::Mutex<Pool<$t>> {
+                use std::sync::{Mutex, OnceLock};
+                static P: OnceLock<Mutex<Pool<$t>>> = OnceLock::new();
+                P.get_or_init(|| Mutex::new(Pool { free: Vec::new(), bytes: 0 }))
+            }
+        }
+    };
+}
+pooled!(f64);
+pooled!(f32);
+
 /// Take a zeroed buffer of `len` elements (reusing a pooled allocation).
-pub fn buf(len: usize) -> Buf {
+pub fn buf<T: Pooled>(len: usize) -> Buf<T> {
     if len < 4096 {
-        return Buf { v: vec![0.0; len] };
+        return Buf { v: vec![T::default(); len] };
     }
     let mut taken = None;
     {
-        let mut p = pool().lock().unwrap();
-        // smallest pooled buffer that is large enough
+        let mut p = T::pool().lock().unwrap();
         let mut best: Option<usize> = None;
         for (i, b) in p.free.iter().enumerate() {
             if b.capacity() >= len && best.map_or(true, |j| b.capacity() < p.free[j].capacity()) {
@@ -461,51 +506,52 @@ pub fn buf(len: usize) -> Buf {
         }
         if let Some(i) = best {
             let b = p.free.swap_remove(i);
-            p.bytes -= b.capacity() * 8;
+            p.bytes -= b.capacity() * std::mem::size_of::<T>();
             taken = Some(b);
         }
     }
     match taken {
         Some(mut v) => {
             v.clear();
-            v.resize(len, 0.0);
+            v.resize(len, T::default());
             Buf { v }
         }
-        None => Buf { v: vec![0.0; len] },
+        None => Buf { v: vec![T::default(); len] },
     }
 }
 
-impl Drop for Buf {
+impl<T: Pooled> Drop for Buf<T> {
     fn drop(&mut self) {
         let v = std::mem::take(&mut self.v);
         if v.capacity() < 4096 {
             return;
         }
-        let mut p = pool().lock().unwrap();
-        if p.free.len() < POOL_MAX_BUFFERS && p.bytes + v.capacity() * 8 <= POOL_MAX_BYTES {
-            p.bytes += v.capacity() * 8;
+        let bytes = v.capacity() * std::mem::size_of::<T>();
+        let mut p = T::pool().lock().unwrap();
+        if p.free.len() < POOL_MAX_BUFFERS && p.bytes + bytes <= POOL_MAX_BYTES {
+            p.bytes += bytes;
             p.free.push(v);
         }
     }
 }
 
-impl std::ops::Deref for Buf {
-    type Target = [f64];
+impl<T: Pooled> std::ops::Deref for Buf<T> {
+    type Target = [T];
     #[inline(always)]
-    fn deref(&self) -> &[f64] {
+    fn deref(&self) -> &[T] {
         &self.v
     }
 }
-impl std::ops::DerefMut for Buf {
+impl<T: Pooled> std::ops::DerefMut for Buf<T> {
     #[inline(always)]
-    fn deref_mut(&mut self) -> &mut [f64] {
+    fn deref_mut(&mut self) -> &mut [T] {
         &mut self.v
     }
 }
 
-/// Bytes currently held by the pool (for tests / diagnostics).
+/// Bytes currently held by the pools (for tests / diagnostics).
 pub fn pooled_bytes() -> usize {
-    pool().lock().unwrap().bytes
+    f64::pool().lock().unwrap().bytes + f32::pool().lock().unwrap().bytes
 }
 
 #[cfg(test)]
@@ -515,17 +561,17 @@ mod buf_tests {
     #[test]
     fn pooled_buffers_are_zeroed_and_reused() {
         let ptr = {
-            let mut a = buf(10_000);
+            let mut a = buf::<f64>(10_000);
             a[3] = 7.0;
             a.as_ptr() as usize
         };
-        let b = buf(9_000);
+        let b = buf::<f64>(9_000);
         assert!(b.iter().all(|&x| x == 0.0));
         assert_eq!(b.len(), 9_000);
         // the dropped allocation was reused (single-threaded test)
         let _ = ptr;
         assert!(pooled_bytes() < POOL_MAX_BYTES);
-        let small = buf(10);
+        let small = buf::<f32>(10);
         assert_eq!(small.len(), 10);
     }
 }

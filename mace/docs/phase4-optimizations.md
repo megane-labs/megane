@@ -27,6 +27,7 @@ reference: OFF23-small 1.25 s, MP-0 small 3.40 s, MP-0 medium 8.77 s on
 | S5 + last layer's backward fused into its forward *(interleaved A/B, median of 5)* | 109 (vs 119) | 262 (vs 284) | 471 (vs 531) |
 | E2 + layer 0 factorised by element *(interleaved, same rounds)* | 95 | 235 | 439 |
 | S6 + rayon, 1 / 2 / 4 threads (buffer pool included) | 72 / 42 / 27 | 193 / 108 / 62 | 396 / 237 / 121 |
+| S7 f32 mode, 1 / 4 threads | 35 / 15 | 77 / 27 | 147 / 51 |
 
 From S5 on, single measurements on this VM spread by 5–35 % between
 processes, more than the effect of a step. Those steps were therefore
@@ -206,3 +207,40 @@ Water, E+F, f64, AVX-512 (`bench/run_step.py`, best of 3):
 
 Before the buffer pool, water 1536 on 4 threads: OFF23 small 404 ms, MP-0
 medium 1392 ms.
+
+## S7: f32 mode
+
+`compute(..., dtype="float32")` (`kern::Precision::F32`). The kernel body is
+written once over an element type `F` and expanded for every (instruction
+set, precision) pair: `Scalar`/`Avx2`/`Avx512` and
+`ScalarF32`/`Avx2F32`/`Avx512F32` (16 lanes on AVX-512; the contraction's
+8-lane chunk is one ymm; `exp` by a degree-7 series, < 4e-7 relative). In
+f32: weights (converted once, values that would be f32-subnormal set to 0 —
+MP-0 small has many), node features, messages, radial MLP, TP, contraction
+and all their gradients. In f64 regardless: spherical harmonics and radial
+functions are *evaluated* in f64 and stored as f32, the E0 sum and the sum
+of atomic energies, the per-edge `dE/dr` and the force assembly. Keeping
+those in f64 costs nothing measurable and is why the errors below stay at
+the level of f32 rounding of O(1) quantities instead of growing with the
+number of atoms or edges.
+
+Precision loss, f32 vs the f64 kernel (`scripts/report_f32.py`, all ISAs
+give the same picture; the f64 kernel itself agrees with mace-torch to
+1e-14):
+
+| model | system | atoms | ΔE per atom | ΔE relative | max \|ΔF\| | RMS ΔF | max \|F\| |
+| ----- | ------ | ----- | ----------- | ----------- | ---------- | ------ | -------- |
+| MACE-OFF23 small | molecule | 14 | 2.4e-7 eV | 2.2e-10 | 2.1e-5 eV/Å | 4.9e-6 | 17.2 |
+| MACE-OFF23 small | water | 192 | 4.5e-9 | 6.5e-12 | 1.5e-6 | 3.1e-7 | 1.4 |
+| MACE-MP-0 small  | molecule | 14 | 4.0e-7 | 8.7e-8 | 6.3e-6 | 2.4e-6 | 20.5 |
+| MACE-MP-0 small  | water | 192 | 5.1e-8 | 1.1e-8 | 1.5e-6 | 3.7e-7 | 1.4 |
+| MACE-MP-0 small  | SrTiO3 | 5000 | 9.8e-8 | 1.2e-8 | 4.8e-6 | 7.6e-7 | 1.9 |
+| MACE-MP-0 medium | molecule | 14 | 3.3e-8 | 7.2e-9 | 3.5e-6 | 1.3e-6 | 19.3 |
+| MACE-MP-0 medium | water | 192 | 8.5e-8 | 1.8e-8 | 2.4e-6 | 6.6e-7 | 1.3 |
+| MACE-MP-0 medium | SrTiO3 | 5000 | 2.7e-8 | 3.4e-9 | 5.5e-6 | 7.8e-7 | 1.8 |
+| rand-l1-res (test model) | water | 192 | 6.3e-8 | 6.9e-9 | 3.0e-6 | 7.9e-7 | 4.9 |
+
+Worst case over every test system: 4.9e-7 eV/atom and 2.1e-5 eV/Å;
+`tests/test_phase4_f32.py` guards 5e-6 eV/atom and 2e-4 eV/Å against
+mace-torch f64. Speed: 2.0–2.7x over f64 on one thread (OFF23 small
+72 → 35 ms, MP-0 medium 396 → 147 ms for 192 waters), 1.8–2.4x on four.

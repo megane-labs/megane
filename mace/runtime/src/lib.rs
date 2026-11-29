@@ -13,7 +13,7 @@ pub mod simd;
 pub mod verlet;
 
 /// Signature of a generated kernel's `compute`.
-pub type KernelFn = fn(&[f64], &[[f64; 3]], &[usize], &[usize], &[u32], &[[f64; 3]], bool, usize) -> kern::KernelOut;
+pub type KernelFn = fn(&[f64], &[[f64; 3]], &[usize], &[usize], &[u32], &[[f64; 3]], bool, usize, kern::Precision) -> kern::KernelOut;
 
 /// A generated model compiled into this build.
 pub struct ModelEntry {
@@ -87,7 +87,7 @@ pub fn compute_generic(entry: &ModelEntry, sys: &System, forces: bool) -> Result
 }
 
 /// Neighbour list + generated (specialised) kernel.
-pub fn compute(entry: &ModelEntry, sys: &System, forces: bool, threads: usize) -> Result<Output, Error> {
+pub fn compute(entry: &ModelEntry, sys: &System, forces: bool, threads: usize, precision: kern::Precision) -> Result<Output, Error> {
     if sys.positions.len() != sys.numbers.len() {
         return Err(Error::Shape("positions and numbers differ in length"));
     }
@@ -98,14 +98,14 @@ pub fn compute(entry: &ModelEntry, sys: &System, forces: bool, threads: usize) -
     let edges = neighbor::build(sys.positions, &sys.cell, sys.pbc, d.r_max);
     let shifts = neighbor::shifts(&edges, &sys.cell);
     tm.lap("neighbor_list");
-    let k = (entry.kernel)(w, sys.positions, &sp, &edges.offsets, &edges.sender, &shifts, forces, threads);
+    let k = (entry.kernel)(w, sys.positions, &sp, &edges.offsets, &edges.sender, &shifts, forces, threads, precision);
     let mut timings = tm.laps;
     timings.extend(k.timings);
     Ok(Output { energy: k.energy, interaction_energy: k.interaction_energy, node_energy: k.node_energy, forces: k.forces, n_edges: edges.len(), timings })
 }
 
 /// Like [`compute`], reusing a skin neighbour list across calls.
-pub fn compute_cached(entry: &ModelEntry, sys: &System, forces: bool, threads: usize, cache: &mut verlet::NeighborCache) -> Result<Output, Error> {
+pub fn compute_cached(entry: &ModelEntry, sys: &System, forces: bool, threads: usize, precision: kern::Precision, cache: &mut verlet::NeighborCache) -> Result<Output, Error> {
     if sys.positions.len() != sys.numbers.len() {
         return Err(Error::Shape("positions and numbers differ in length"));
     }
@@ -115,7 +115,7 @@ pub fn compute_cached(entry: &ModelEntry, sys: &System, forces: bool, threads: u
     let mut tm = kern::Timer::new();
     let (edges, shifts) = cache.active(sys.positions, &sys.cell, sys.pbc, d.r_max);
     tm.lap("neighbor_list");
-    let k = (entry.kernel)(w, sys.positions, &sp, &edges.offsets, &edges.sender, &shifts, forces, threads);
+    let k = (entry.kernel)(w, sys.positions, &sp, &edges.offsets, &edges.sender, &shifts, forces, threads, precision);
     let mut timings = tm.laps;
     timings.extend(k.timings);
     Ok(Output { energy: k.energy, interaction_energy: k.interaction_energy, node_energy: k.node_energy, forces: k.forces, n_edges: edges.len(), timings })

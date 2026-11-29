@@ -34,6 +34,7 @@ def main():
     ap.add_argument("--repeat", type=int, default=5)
     ap.add_argument("--warmup", type=int, default=1)
     ap.add_argument("--label", default="")
+    ap.add_argument("--dtype", default="float64")
     args = ap.parse_args()
     os.environ["RAYON_NUM_THREADS"] = str(args.threads)
 
@@ -46,7 +47,7 @@ def main():
     cell = np.asarray(atoms.cell.array, dtype=float).ravel().tolist()
     pbc = [bool(x) for x in atoms.pbc]
     fn = getattr(rm, args.method)
-    kwargs = {"threads": args.threads} if args.method != "compute_generic" else {}
+    kwargs = {"threads": args.threads, "dtype": args.dtype} if args.method != "compute_generic" else {}
     times = []
     out = None
     for i in range(args.warmup + args.repeat):
@@ -60,6 +61,7 @@ def main():
         json.dumps(
             {
                 "impl": f"rust:{args.method}" + (f":{args.label}" if args.label else ""),
+                "dtype": args.dtype,
                 "model": args.model,
                 "system": args.system,
                 "atoms": len(atoms),

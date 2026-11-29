@@ -35,6 +35,14 @@ fn neighbor_list(py: Python<'_>, positions: &Bound<'_, PyAny>, cell: Vec<f64>, p
     Ok((e.sender, e.receiver, e.unit_shift.into_iter().flatten().collect()))
 }
 
+fn parse_dtype(dtype: &str) -> PyResult<mace_runtime::kern::Precision> {
+    match dtype {
+        "float64" | "f64" => Ok(mace_runtime::kern::Precision::F64),
+        "float32" | "f32" => Ok(mace_runtime::kern::Precision::F32),
+        _ => Err(PyValueError::new_err(format!("dtype must be float64 or float32, got {dtype:?}"))),
+    }
+}
+
 fn output_dict(py: Python<'_>, out: mace_runtime::Output) -> PyResult<Bound<'_, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("energy", out.energy)?;
@@ -94,7 +102,7 @@ impl Model {
 
     /// Neighbour list + the generated, model-specialised kernel. Same
     /// result dict as `compute_generic`, plus `timings` (seconds).
-    #[pyo3(signature = (positions, numbers, cell, pbc, forces=true, threads=1))]
+    #[pyo3(signature = (positions, numbers, cell, pbc, forces=true, threads=1, dtype="float64"))]
     #[allow(clippy::too_many_arguments)]
     fn compute<'py>(
         &self,
@@ -105,11 +113,13 @@ impl Model {
         pbc: [bool; 3],
         forces: bool,
         threads: usize,
+        dtype: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let precision = parse_dtype(dtype)?;
         let pos = vec3(py, positions, "positions")?;
         let cell = cell3(cell)?;
         let out = py
-            .detach(|| mace_runtime::compute(self.entry, &mace_runtime::System { positions: &pos, numbers: &numbers, cell, pbc }, forces, threads))
+            .detach(|| mace_runtime::compute(self.entry, &mace_runtime::System { positions: &pos, numbers: &numbers, cell, pbc }, forces, threads, precision))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         output_dict(py, out)
     }
@@ -162,7 +172,7 @@ impl Session {
     fn reuses(&self) -> usize {
         self.cache.lock().unwrap().reuses
     }
-    #[pyo3(signature = (positions, numbers, cell, pbc, forces=true, threads=1))]
+    #[pyo3(signature = (positions, numbers, cell, pbc, forces=true, threads=1, dtype="float64"))]
     #[allow(clippy::too_many_arguments)]
     fn compute<'py>(
         &self,
@@ -173,14 +183,16 @@ impl Session {
         pbc: [bool; 3],
         forces: bool,
         threads: usize,
+        dtype: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let precision = parse_dtype(dtype)?;
         let pos = vec3(py, positions, "positions")?;
         let cell = cell3(cell)?;
         let entry = self.entry;
         let out = py
             .detach(|| {
                 let mut cache = self.cache.lock().unwrap();
-                mace_runtime::compute_cached(entry, &mace_runtime::System { positions: &pos, numbers: &numbers, cell, pbc }, forces, threads, &mut cache)
+                mace_runtime::compute_cached(entry, &mace_runtime::System { positions: &pos, numbers: &numbers, cell, pbc }, forces, threads, precision, &mut cache)
             })
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         output_dict(py, out)

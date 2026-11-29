@@ -49,7 +49,7 @@ unsafe fn pnode_gemm(par: &Par, n: usize, d: usize, src: &[f64], we: &[f64], spe
 
 /// Scale every block in place, split over threads.
 $(#[$m])*
-unsafe fn pscale(par: &Par, blocks: &mut [Buf], f: f64) {
+unsafe fn pscale(par: &Par, blocks: &mut [Buf<F>], f: f64) {
     for blk in blocks.iter_mut() {
         let n = blk.len();
         let parts = if par.parts() <= 1 || n < 1 << 16 { 1 } else { par.parts() };
@@ -70,10 +70,11 @@ import re as _re
 def _postprocess(text: str) -> str:
     """Pooled buffers, parallel per-atom linears and scaling (see S6 in
     docs/phase4-optimizations.md)."""
-    n_vec = len(_re.findall(r"vec!\[0\.0_f64; [^\[\]]*\]", text))
-    text = _re.sub(r"vec!\[0\.0_f64; ([^\[\]]*)\]", r"buf(\1)", text)
-    text = text.replace("Vec<Vec<f64>>", "Vec<Buf>").replace("&[Vec<f64>]", "&[Buf]").replace("&mut [Vec<f64>]", "&mut [Buf]")
-    text = text.replace("} else { Vec::new() };", "} else { buf(0) };")
+    n_vec = len(_re.findall(r"vec!\[0\.0_f64x?; [^\[\]]*\]", text))
+    text = _re.sub(r"vec!\[0\.0_f64x; ([^\[\]]*)\]", r"buf::<f64x>(\1)", text)
+    text = _re.sub(r"vec!\[0\.0_f64; ([^\[\]]*)\]", r"buf::<F>(\1)", text)
+    text = text.replace("Vec<Vec<f64>>", "Vec<Buf<F>>").replace("&[Vec<f64>]", "&[Buf<F>]").replace("&mut [Vec<f64>]", "&mut [Buf<F>]")
+    text = text.replace("} else { Vec::new() };", "} else { buf::<F>(0) };")
     text = text.replace(".zip(y) { *p += q; }", ".zip(y.iter()) { *p += q; }").replace("dst.iter_mut().zip(src) {", "dst.iter_mut().zip(src.iter()) {")
     pat = _re.compile(
         r"for i in 0\.\.n \{ gemm::<I>\((\d+), k, k, &([\w]+\[\d+\])\[i \* \d+ \* k\.\.\], k, &(w|wt)\[(\d+) \+ species\[i\] \* k \* k\.\.\], k, &mut ([\w]+\[\d+\])\[i \* \d+ \* k\.\.\], k\); \}"
@@ -83,6 +84,15 @@ def _postprocess(text: str) -> str:
     spat = _re.compile(r"for blk in (\w+)\.iter_mut\(\) \{ for v in blk\.iter_mut\(\) \{ \*v \*= ([0-9.e\-+]+)_f64; \} \}")
     n_scale = len(spat.findall(text))
     text = spat.sub(r"pscale(&par, &mut \1, \2_f64);", text)
+    # Element type: inside the per-ISA macro body every f64 becomes F except
+    # the quantities marked f64x (timers, energies, geometry, forces).
+    a0 = text.index("macro_rules! kernel_body {")
+    a1 = text.index("\n#[cfg(target_arch", a0)
+    body = text[a0:a1]
+    body = _re.sub(r"(\d)_f64(?!x)\b", r"\1", body)
+    body = _re.sub(r"\bf64\b(?!x)", "F", body)
+    text = text[:a0] + body + text[a1:]
+    text = text.replace("f64x", "f64")
     return text.replace("// stats:", f"// postprocess: {n_vec} pooled buffers, {n_node} parallel per-atom linears, {n_scale} parallel scalings\n// stats:", 1)
 
 # Row-parallel GEMM; defined inside the per-ISA macro body so that the
@@ -244,14 +254,14 @@ class KernelGen:
 
         fwd = [
             "#[inline(always)]",
-            "fn sh(u: [f64; 3], out: &mut [f64]) {",
+            "fn sh<T: Real>(u: [f64; 3], out: &mut [T]) {",
             "    let (x, y, z) = (u[0], u[1], u[2]);",
             "    let _ = (x, y, z);",
         ]
         fwd += ["    " + s for s in mono_defs(monos)]
         for comp, terms in comps:
             expr = " + ".join(f"{f64(c)} * {mono_name(p)}" for c, p in terms) or "0.0"
-            fwd.append(f"    out[{comp}] = {expr};")
+            fwd.append(f"    out[{comp}] = T::from_f64({expr});")
         fwd.append("}")
 
         # gradient wrt u: d/dx x^a y^b z^c = a x^(a-1) y^b z^c
@@ -269,7 +279,7 @@ class KernelGen:
                     gmonos.add(q)
         bwd = [
             "#[inline(always)]",
-            "fn sh_grad(u: [f64; 3], g: &[f64]) -> [f64; 3] {",
+            "fn sh_grad<T: Real>(u: [f64; 3], g: &[T]) -> [f64; 3] {",
             "    let (x, y, z) = (u[0], u[1], u[2]);",
             "    let _ = (x, y, z);",
         ]
@@ -278,7 +288,7 @@ class KernelGen:
             parts = []
             for comp, lst in sorted(grad_terms[ax].items()):
                 inner = " + ".join(f"{f64(c)} * {mono_name(q)}" for c, q in lst)
-                parts.append(f"g[{comp}] * ({inner})")
+                parts.append(f"g[{comp}].to_f64() * ({inner})")
             bwd.append(f"    let g{ax} = {' + '.join(parts) or '0.0'};")
         bwd.append("    [g0, g1, g2]")
         bwd.append("}")
@@ -682,18 +692,18 @@ class KernelGen:
             a(f"            for b in {name}.iter_mut() {{ for v in b.iter_mut() {{ *v = 0.0; }} }}")
 
         a(f"        // ---- layer {t}: fused forward + backward, one block of receivers at a time")
-        a(f"        let avg_deg = (ne as f64 / n.max(1) as f64).max(1.0);")
-        a(f"        let rb = ((fused_block_bytes() / (avg_deg * {numel} as f64 * 8.0)) as usize).clamp(1, 64);")
+        a(f"        let avg_deg = (ne as f64x / n.max(1) as f64x).max(1.0);")
+        a(f"        let rb = ((fused_block_bytes() / (avg_deg * {numel} as f64x * 8.0)) as usize).clamp(1, 64);")
         a(f"        let mut ghup: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in ub)}];")
         a(f"        let mut gh_out: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in hb)}];")
         a("        let parts = split_by_offsets(offsets, n, par.parts());")
         a("        let nparts = parts.len() - 1;")
         a(f"        let mut ghup_parts: Vec<Vec<Vec<f64>>> = (1..nparts).map(|_| vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in ub)}]).collect();")
-        a("        let mut ghup_pp: Vec<Vec<SyncPtr>> = vec![ptrs(&mut ghup)];")
+        a("        let mut ghup_pp: Vec<Vec<SyncPtr<F>>> = vec![ptrs(&mut ghup)];")
         a("        for g in ghup_parts.iter_mut() { ghup_pp.push(ptrs(g)); }")
         a("        let gh_out_p = ptrs(&mut gh_out);")
         a("        let (ni_p, gys_p, gfs_p, gcut_p) = (SyncPtr::new(&mut node_inter), SyncPtr::new(&mut gys), SyncPtr::new(&mut gfs), SyncPtr::new(&mut gcut));")
-        a("        let mut tparts = vec![0.0_f64; nparts * 4];")
+        a("        let mut tparts = vec![0.0_f64x; nparts * 4];")
         a("        let tparts_p = SyncPtr::new(&mut tparts);")
         a("        par.run(nparts, |pi| {")
         a("        let mut ghup_me: Vec<&mut [f64]> = ghup_pp[pi].iter().map(|p| unsafe { p.all() }).collect();")
@@ -714,7 +724,7 @@ class KernelGen:
         a(f"        let mut act = vec![0.0_f64; max_be * L{t}_HID];")
         a("        let mut gf = vec![0.0_f64; max_be * NB];")
         a(f"        let mut twe = [0.0_f64; {numel}];")
-        a("        let (mut t_mlp, mut t_tp, mut t_node, mut t_mlpb) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);")
+        a("        let (mut t_mlp, mut t_tp, mut t_node, mut t_mlpb) = (0.0_f64x, 0.0_f64x, 0.0_f64x, 0.0_f64x);")
         a("        let mut i0 = plo;")
         a("        while i0 < phi {")
         a("            let i1 = (i0 + rb).min(phi);")
@@ -833,7 +843,7 @@ class KernelGen:
         a("        unsafe { let tp = tparts_p.slice(pi * 4, 4); tp[0] = t_mlp; tp[1] = t_tp; tp[2] = t_node; tp[3] = t_mlpb; }")
         a("        });")
         a("        for g in ghup_parts.iter() { for (dst, src) in ghup.iter_mut().zip(g) { for (x, y) in dst.iter_mut().zip(src) { *x += y; } } }")
-        a("        let tsum = |c: usize| (0..nparts).map(|p| tparts[p * 4 + c]).sum::<f64>();")
+        a("        let tsum = |c: usize| (0..nparts).map(|p| tparts[p * 4 + c]).sum::<f64x>();")
         a(f"        tm.push(\"l{t}.fused.mlp_fwd (cpu)\", tsum(0));")
         a(f"        tm.push(\"l{t}.fused.tp (cpu)\", tsum(1));")
         a(f"        tm.push(\"l{t}.fused.node (cpu)\", tsum(2));")
@@ -901,7 +911,7 @@ class KernelGen:
         a("        let parts = split_by_offsets(offsets, n, par.parts());")
         a("        let nparts = parts.len() - 1;")
         a("        let msg_p = ptrs(&mut msg);")
-        a("        let mut tparts = vec![0.0_f64; nparts * 2];")
+        a("        let mut tparts = vec![0.0_f64x; nparts * 2];")
         a("        let tparts_p = SyncPtr::new(&mut tparts);")
         a(f"        let bm = &bm_{t};")
         a(f"        let zl = &zloc_{t};")
@@ -911,7 +921,7 @@ class KernelGen:
         a("        { let mut i0 = plo; while i0 < phi { let i1 = (i0 + rb).min(phi); max_be = max_be.max(offsets[i1] - offsets[i0]); i0 = i1; } }")
         a(f"        let mut sp: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; rb * {d3} * zq]' for _, d3, _, _ in paths)}];")
         a(f"        let mut act = vec![0.0_f64; max_be * L{t}_HID];")
-        a("        let (mut t_mlp, mut t_tp) = (0.0_f64, 0.0_f64);")
+        a("        let (mut t_mlp, mut t_tp) = (0.0_f64x, 0.0_f64x);")
         a("        let mut i0 = plo;")
         a("        while i0 < phi {")
         a("            let i1 = (i0 + rb).min(phi);")
@@ -948,8 +958,8 @@ class KernelGen:
         a("        }")
         a("        unsafe { let tp = tparts_p.slice(pi * 2, 2); tp[0] = t_mlp; tp[1] = t_tp; }")
         a("        });")
-        a(f"        tm.push(\"l{t}.fwd.edges.mlp (cpu)\", (0..nparts).map(|p| tparts[2 * p]).sum());")
-        a(f"        tm.push(\"l{t}.fwd.edges.factorised (cpu)\", (0..nparts).map(|p| tparts[2 * p + 1]).sum());")
+        a(f"        tm.push(\"l{t}.fwd.edges.mlp (cpu)\", (0..nparts).map(|p| tparts[2 * p]).sum::<f64x>());")
+        a(f"        tm.push(\"l{t}.fwd.edges.factorised (cpu)\", (0..nparts).map(|p| tparts[2 * p + 1]).sum::<f64x>());")
         a("    }")
         return L
 
@@ -968,7 +978,7 @@ class KernelGen:
         a("        let parts = split_by_offsets(offsets, n, par.parts());")
         a("        let nparts = parts.len() - 1;")
         a("        let (gys_p, gfs_p, gcut_p) = (SyncPtr::new(&mut gys), SyncPtr::new(&mut gfs), SyncPtr::new(&mut gcut));")
-        a("        let mut tparts = vec![0.0_f64; nparts * 3];")
+        a("        let mut tparts = vec![0.0_f64x; nparts * 3];")
         a("        let tparts_p = SyncPtr::new(&mut tparts);")
         a(f"        let zl = &zloc_{t};")
         a("        let bmt = &bmt;")
@@ -980,7 +990,7 @@ class KernelGen:
         a(f"        let mut act = vec![0.0_f64; max_be * L{t}_HID];")
         a(f"        let mut gh = vec![0.0_f64; max_be * L{t}_HW];")
         a("        let mut gf = vec![0.0_f64; max_be * NB];")
-        a("        let (mut t_mlp, mut t_tp, mut t_mlpb) = (0.0_f64, 0.0_f64, 0.0_f64);")
+        a("        let (mut t_mlp, mut t_tp, mut t_mlpb) = (0.0_f64x, 0.0_f64x, 0.0_f64x);")
         a("        let mut i0 = plo;")
         a("        while i0 < phi {")
         a("            let i1 = (i0 + rb).min(phi);")
@@ -1005,7 +1015,7 @@ class KernelGen:
         a(f"                    let h = &act[hpos + j * L{t}_HW..hpos + (j + 1) * L{t}_HW];")
         a(f"                    let ghe = &mut gh[j * L{t}_HW..(j + 1) * L{t}_HW];")
         a("                    let (y, gy) = (&ys[e * NSH..(e + 1) * NSH], unsafe { gys_p.slice(e * NSH, NSH) });")
-        a("                    let mut gc = 0.0_f64;")
+        a("                    let mut gc: F = 0.0;")
         for pi, (_, d3, _, g) in enumerate(paths):
             for c, terms in enumerate(g):
                 if not terms:
@@ -1035,9 +1045,9 @@ class KernelGen:
         a("        }")
         a("        unsafe { let tp = tparts_p.slice(pi * 3, 3); tp[0] = t_mlp; tp[1] = t_tp; tp[2] = t_mlpb; }")
         a("        });")
-        a(f"        tm.push(\"l{t}.bwd.edges.mlp_recompute (cpu)\", (0..nparts).map(|p| tparts[3 * p]).sum());")
-        a(f"        tm.push(\"l{t}.bwd.edges.factorised (cpu)\", (0..nparts).map(|p| tparts[3 * p + 1]).sum());")
-        a(f"        tm.push(\"l{t}.bwd.edges.mlp_bwd (cpu)\", (0..nparts).map(|p| tparts[3 * p + 2]).sum());")
+        a(f"        tm.push(\"l{t}.bwd.edges.mlp_recompute (cpu)\", (0..nparts).map(|p| tparts[3 * p]).sum::<f64x>());")
+        a(f"        tm.push(\"l{t}.bwd.edges.factorised (cpu)\", (0..nparts).map(|p| tparts[3 * p + 1]).sum::<f64x>());")
+        a(f"        tm.push(\"l{t}.bwd.edges.mlp_bwd (cpu)\", (0..nparts).map(|p| tparts[3 * p + 2]).sum::<f64x>());")
         a("    }")
         a(f"    tm.lap(\"l{t}.bwd.edges\");")
         return L
@@ -1049,20 +1059,21 @@ class KernelGen:
         a("/// Energy (and forces) on a receiver-grouped edge list.")
         a("$(#[$m])*")
         a("#[allow(clippy::too_many_arguments, unused_variables, unused_mut, non_snake_case)]")
-        a("pub unsafe fn compute(w: &[f64], pos: &[[f64; 3]], species: &[usize], offsets: &[usize], sender: &[u32], shifts: &[[f64; 3]], want_forces: bool, threads: usize) -> KernelOut {")
+        a("pub unsafe fn compute(w64: &[f64x], pos: &[[f64x; 3]], species: &[usize], offsets: &[usize], sender: &[u32], shifts: &[[f64x; 3]], want_forces: bool, threads: usize) -> KernelOut {")
         a(f"    {self.kdecl()}")
         a("    let mut tm = Timer::new();")
         a("    let par = Par::new(threads);")
-        a("    let wt = wt();")
+        a("    let w: &[F] = <F as Wts>::w();")
+        a("    let wt: &[F] = <F as Wts>::wt();")
         a("    let n = pos.len();")
         a("    let ne = sender.len();")
-        a("    let bw = &w[BESSEL_OFF..BESSEL_OFF + NB];")
+        a("    let bw = &w64[BESSEL_OFF..BESSEL_OFF + NB];")
         a("    // edge geometry")
-        a("    let mut ev = vec![0.0_f64; ne * 3];")
-        a("    let mut el = vec![0.0_f64; ne];")
+        a("    let mut ev = vec![0.0_f64x; ne * 3];")
+        a("    let mut el = vec![0.0_f64x; ne];")
         a("    let mut ys = vec![0.0_f64; ne * NSH];")
         a("    let mut fs = vec![0.0_f64; ne * NB];")
-        a("    let mut tc = vec![1.0_f64; ne];")
+        a("    let mut tc: Vec<F> = vec![F::ONE; ne];")
         a("    {")
         a("        let parts = split_by_offsets(offsets, n, par.parts());")
         a("        let (evp, elp, ysp, fsp, tcp) = (SyncPtr::new(&mut ev), SyncPtr::new(&mut el), SyncPtr::new(&mut ys), SyncPtr::new(&mut fs), SyncPtr::new(&mut tc));")
@@ -1076,7 +1087,7 @@ class KernelGen:
         a("                    sh([v[0] * inv, v[1] * inv, v[2] * inv], unsafe { ysp.slice(e * NSH, NSH) });")
         a("                    let (u, _) = radial_features(r, bw, BESSEL_PREF, R_MAX, CUT_P, CUT_ON_FEATS, unsafe { fsp.slice(e * NB, NB) }, None);")
         a("                    unsafe {")
-        a("                        if !CUT_ON_FEATS { *tcp.at(e) = u; }")
+        a("                        if !CUT_ON_FEATS { *tcp.at(e) = u as F; }")
         a("                        evp.slice(3 * e, 3).copy_from_slice(&v);")
         a("                        *elp.at(e) = r;")
         a("                    }")
@@ -1125,7 +1136,7 @@ class KernelGen:
             a("    {")
             a(f"        let mut tw = vec![0.0_f64; if {str(self.can_factorise(t)).lower()} {{ 0 }} else {{ maxdeg * {numel} }}];")
             a(f"        let mut act = vec![0.0_f64; if {str(self.can_factorise(t)).lower()} {{ 0 }} else {{ maxdeg * L{t}_HID }}];")
-            a("        let (mut t_mlp, mut t_tp) = (0.0_f64, 0.0_f64);")
+            a("        let (mut t_mlp, mut t_tp) = (0.0_f64x, 0.0_f64x);")
             a(f"        for i in 0..(if {str(self.can_factorise(t)).lower()} {{ 0 }} else {{ n }}) {{")
             a("            let (e0, e1) = (offsets[i], offsets[i + 1]);")
             a("            let m = e1 - e0;")
@@ -1192,14 +1203,14 @@ class KernelGen:
             if fused_here:
                 a("    }")
         # energies
-        a("    let mut node_energy: Vec<f64> = vec![0.0; n];")
-        a("    let (mut e0s, mut es) = (0.0_f64, 0.0_f64);")
+        a("    let mut node_energy: Vec<f64x> = vec![0.0; n];")
+        a("    let (mut e0s, mut es) = (0.0_f64x, 0.0_f64x);")
         a("    for i in 0..n {")
-        a("        let e0 = w[E0_OFF + species[i]];")
+        a("        let e0 = w64[E0_OFF + species[i]];")
         if spec.model_class == "ScaleShiftMACE":
-            a(f"        let inter = {f64(spec.scale)} * node_inter[i] + {f64(spec.shift)};")
+            a(f"        let inter = {f64(spec.scale)}x * (node_inter[i] as f64x) + {f64(spec.shift)}x;")
         else:
-            a("        let inter = node_inter[i];")
+            a("        let inter = node_inter[i] as f64x;")
         a("        node_energy[i] = e0 + inter;")
         a("        e0s += e0;")
         a("        es += inter;")
@@ -1268,7 +1279,7 @@ class KernelGen:
             a(f"        let mut gtw = vec![0.0_f64; maxdeg * {numel}];")
             a(f"        let mut act = vec![0.0_f64; maxdeg * L{t}_HID];")
             a("        let mut gf = vec![0.0_f64; maxdeg * NB];")
-            a("        let (mut t_mlp, mut t_tp, mut t_mlpb) = (0.0_f64, 0.0_f64, 0.0_f64);")
+            a("        let (mut t_mlp, mut t_tp, mut t_mlpb) = (0.0_f64x, 0.0_f64x, 0.0_f64x);")
             a("        for i in 0..n {")
             a("            let (e0, e1) = (offsets[i], offsets[i + 1]);")
             a("            let m = e1 - e0;")
@@ -1320,14 +1331,14 @@ class KernelGen:
             a(f"    tm.lap(\"l{t}.bwd.node_pre\");")
         # forces
         a("    // ================= edge vectors -> forces")
-        a("    let mut forces = vec![[0.0_f64; 3]; n];")
-        a("    let mut gvs = vec![0.0_f64; ne * 3];")
+        a("    let mut forces = vec![[0.0_f64x; 3]; n];")
+        a("    let mut gvs = vec![0.0_f64x; ne * 3];")
         a("    {")
         a("    let parts = split_by_offsets(offsets, n, par.parts());")
         a("    let gvp = SyncPtr::new(&mut gvs);")
         a("    par.run(parts.len() - 1, |pi| {")
-        a("    let mut df = [0.0_f64; NB];")
-        a("    let mut f = [0.0_f64; NB];")
+        a("    let mut df = [0.0_f64x; NB];")
+        a("    let mut f = [0.0_f64x; NB];")
         a("    for i in parts[pi]..parts[pi + 1] {")
         a("        for e in offsets[i]..offsets[i + 1] {")
         a("            let v = [ev[3 * e], ev[3 * e + 1], ev[3 * e + 2]];")
@@ -1336,8 +1347,8 @@ class KernelGen:
         a("            let uu = [v[0] * inv, v[1] * inv, v[2] * inv];")
         a("            let gu = sh_grad(uu, &gys[e * NSH..(e + 1) * NSH]);")
         a("            let (_, du) = radial_features(r, bw, BESSEL_PREF, R_MAX, CUT_P, CUT_ON_FEATS, &mut f, Some(&mut df));")
-        a("            let mut glen = gcut[e] * du;")
-        a("            for q in 0..NB { glen += gfs[e * NB + q] * df[q]; }")
+        a("            let mut glen = (gcut[e] as f64x) * du;")
+        a("            for q in 0..NB { glen += (gfs[e * NB + q] as f64x) * df[q]; }")
         a("            let gv = edge_vector_grad(uu, inv, gu, glen);")
         a("            unsafe { gvp.slice(3 * e, 3).copy_from_slice(&gv); }")
         a("        }")
@@ -1384,7 +1395,7 @@ class KernelGen:
             f"// const_dims={self.const_dims} unroll={self.unroll}",
             f"// stats: {stats}",
             "use crate::kern::*;",
-            "use crate::simd::{gemm, Isa, IsaKind};",
+            "use crate::simd::{gemm, Isa, IsaKind, Real};",
             "",
             f"const K_: usize = {self.K};",
             f"const NB: usize = {spec.bessel_weights.size};",
@@ -1410,6 +1421,26 @@ class KernelGen:
             "    WT.get_or_init(|| build_transposed(super::weights(), WT_REGIONS, WT_LEN))",
             "}",
             "",
+            "/// Weights (and their transposed copies) in the kernel's element type.",
+            "trait Wts: Sized + 'static {",
+            "    fn w() -> &'static [Self];",
+            "    fn wt() -> &'static [Self];",
+            "}",
+            "impl Wts for f64 {",
+            "    fn w() -> &'static [f64] { super::weights() }",
+            "    fn wt() -> &'static [f64] { wt() }",
+            "}",
+            "impl Wts for f32 {",
+            "    fn w() -> &'static [f32] {",
+            "        static W: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();",
+            "        W.get_or_init(|| to_f32_flushed(super::weights()))",
+            "    }",
+            "    fn wt() -> &'static [f32] {",
+            "        static W: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();",
+            "        W.get_or_init(|| to_f32_flushed(wt()))",
+            "    }",
+            "}",
+            "",
             "macro_rules! kernel_body {",
             "    ($(#[$m:meta])*) => {",
             *body,
@@ -1420,27 +1451,55 @@ class KernelGen:
             "mod k_avx512 {",
             "    use super::*;",
             "    type I = crate::simd::Avx512;",
+            "    type F = f64;",
+            "    kernel_body!(#[target_feature(enable = \"avx512f,avx512dq,avx2,fma\")]);",
+            "}",
+            "#[cfg(target_arch = \"x86_64\")]",
+            "mod k_avx512_f32 {",
+            "    use super::*;",
+            "    type I = crate::simd::Avx512F32;",
+            "    type F = f32;",
             "    kernel_body!(#[target_feature(enable = \"avx512f,avx512dq,avx2,fma\")]);",
             "}",
             "#[cfg(target_arch = \"x86_64\")]",
             "mod k_avx2 {",
             "    use super::*;",
             "    type I = crate::simd::Avx2;",
+            "    type F = f64;",
+            "    kernel_body!(#[target_feature(enable = \"avx2,fma\")]);",
+            "}",
+            "#[cfg(target_arch = \"x86_64\")]",
+            "mod k_avx2_f32 {",
+            "    use super::*;",
+            "    type I = crate::simd::Avx2F32;",
+            "    type F = f32;",
             "    kernel_body!(#[target_feature(enable = \"avx2,fma\")]);",
             "}",
             "mod k_scalar {",
             "    use super::*;",
             "    type I = crate::simd::Scalar;",
+            "    type F = f64;",
+            "    kernel_body!();",
+            "}",
+            "mod k_scalar_f32 {",
+            "    use super::*;",
+            "    type I = crate::simd::ScalarF32;",
+            "    type F = f32;",
             "    kernel_body!();",
             "}",
             "",
-            "/// Dispatch to the best instruction set (see `crate::simd::detect`).",
-            f"pub fn compute({sig}) -> KernelOut {{",
-            "    match crate::simd::detect() {",
+            "/// Dispatch on precision and the best instruction set (`crate::simd::detect`).",
+            f"pub fn compute({sig}, precision: Precision) -> KernelOut {{",
+            "    match (precision, crate::simd::detect()) {",
             "        #[cfg(target_arch = \"x86_64\")]",
-            f"        IsaKind::Avx512 => unsafe {{ k_avx512::compute({args}) }},",
+            f"        (Precision::F64, IsaKind::Avx512) => unsafe {{ k_avx512::compute({args}) }},",
             "        #[cfg(target_arch = \"x86_64\")]",
-            f"        IsaKind::Avx2 => unsafe {{ k_avx2::compute({args}) }},",
+            f"        (Precision::F32, IsaKind::Avx512) => unsafe {{ k_avx512_f32::compute({args}) }},",
+            "        #[cfg(target_arch = \"x86_64\")]",
+            f"        (Precision::F64, IsaKind::Avx2) => unsafe {{ k_avx2::compute({args}) }},",
+            "        #[cfg(target_arch = \"x86_64\")]",
+            f"        (Precision::F32, IsaKind::Avx2) => unsafe {{ k_avx2_f32::compute({args}) }},",
+            f"        (Precision::F32, _) => unsafe {{ k_scalar_f32::compute({args}) }},",
             f"        _ => unsafe {{ k_scalar::compute({args}) }},",
             "    }",
             "}",
