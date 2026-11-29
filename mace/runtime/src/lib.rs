@@ -57,13 +57,14 @@ pub fn species(desc: &desc::ModelDesc, numbers: &[u32]) -> Result<Vec<usize>, Er
 #[derive(Clone, Debug)]
 pub struct Output {
     pub energy: f64,
+    pub interaction_energy: f64,
     pub node_energy: Vec<f64>,
     pub forces: Option<Vec<[f64; 3]>>,
     pub n_edges: usize,
 }
 
 /// Neighbour list + generic engine (the reference path).
-pub fn compute_generic(entry: &ModelEntry, sys: &System) -> Result<Output, Error> {
+pub fn compute_generic(entry: &ModelEntry, sys: &System, forces: bool) -> Result<Output, Error> {
     if sys.positions.len() != sys.numbers.len() {
         return Err(Error::Shape("positions and numbers differ in length"));
     }
@@ -73,5 +74,6 @@ pub fn compute_generic(entry: &ModelEntry, sys: &System) -> Result<Output, Error
     let edges = neighbor::build(sys.positions, &sys.cell, sys.pbc, d.r_max);
     let shifts = neighbor::shifts(&edges, &sys.cell);
     let f = generic::forward(d, w, sys.positions, &sp, &edges, &shifts);
-    Ok(Output { energy: f.energy, node_energy: f.node_energy, forces: None, n_edges: edges.len() })
+    let forces = forces.then(|| generic::backward(d, w, sys.positions, &sp, &edges, &f));
+    Ok(Output { energy: f.energy, interaction_energy: f.interaction_energy, node_energy: f.node_energy, forces, n_edges: edges.len() })
 }

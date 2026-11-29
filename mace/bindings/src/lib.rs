@@ -3,6 +3,7 @@ use mace_runtime::{find_model, generic, models, neighbor};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 fn vec3(py: Python<'_>, obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<[f64; 3]>> {
     let buf: PyBuffer<f64> = PyBuffer::get(obj)?;
@@ -32,6 +33,16 @@ fn neighbor_list(py: Python<'_>, positions: &Bound<'_, PyAny>, cell: Vec<f64>, p
     let pos = vec3(py, positions, "positions")?;
     let e = neighbor::build(&pos, &cell3(cell)?, pbc, cutoff);
     Ok((e.sender, e.receiver, e.unit_shift.into_iter().flatten().collect()))
+}
+
+fn output_dict(py: Python<'_>, out: mace_runtime::Output) -> PyResult<Bound<'_, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("energy", out.energy)?;
+    d.set_item("interaction_energy", out.interaction_energy)?;
+    d.set_item("node_energy", out.node_energy)?;
+    d.set_item("forces", out.forces.map(|f| f.into_iter().flatten().collect::<Vec<f64>>()))?;
+    d.set_item("n_edges", out.n_edges)?;
+    Ok(d)
 }
 
 #[pyclass(frozen)]
@@ -80,14 +91,25 @@ impl Model {
         Ok((f.energy, f.node_energy))
     }
 
-    /// Full pipeline (Rust neighbour list + generic engine): `(energy, node_energy, n_edges)`.
-    fn compute_generic(&self, py: Python<'_>, positions: &Bound<'_, PyAny>, numbers: Vec<u32>, cell: Vec<f64>, pbc: [bool; 3]) -> PyResult<(f64, Vec<f64>, usize)> {
+    /// Full pipeline (Rust neighbour list + generic engine) as a dict with
+    /// `energy`, `interaction_energy`, `node_energy`, `forces` (flat, or
+    /// None) and `n_edges`.
+    #[pyo3(signature = (positions, numbers, cell, pbc, forces=true))]
+    fn compute_generic<'py>(
+        &self,
+        py: Python<'py>,
+        positions: &Bound<'py, PyAny>,
+        numbers: Vec<u32>,
+        cell: Vec<f64>,
+        pbc: [bool; 3],
+        forces: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
         let pos = vec3(py, positions, "positions")?;
         let cell = cell3(cell)?;
         let out = py
-            .detach(|| mace_runtime::compute_generic(self.entry, &mace_runtime::System { positions: &pos, numbers: &numbers, cell, pbc }))
+            .detach(|| mace_runtime::compute_generic(self.entry, &mace_runtime::System { positions: &pos, numbers: &numbers, cell, pbc }, forces))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        Ok((out.energy, out.node_energy, out.n_edges))
+        output_dict(py, out)
     }
 }
 

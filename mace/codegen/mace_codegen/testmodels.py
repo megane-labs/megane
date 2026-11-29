@@ -103,7 +103,7 @@ def build_random_model(cfg: RandomModelConfig):
         )
         if cfg.scale_shift:
             model = modules.ScaleShiftMACE(
-                atomic_inter_scale=1.37, atomic_inter_shift=-0.21, **kwargs
+                atomic_inter_scale=21.0, atomic_inter_shift=-0.21, **kwargs
             )
         else:
             model = modules.MACE(**kwargs)

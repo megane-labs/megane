@@ -96,11 +96,13 @@ def test_end_to_end_energy(name):
     for sys_name, atoms in systems_for(name).items():
         g = build_graph(atoms, rm.r_max)
         out_t, _ = run_torch(model, atoms, g, capture=False, compute_force=False)
-        e, _, n_edges = rm.compute_generic(
+        out = rm.compute_generic(
             np.ascontiguousarray(atoms.positions),
             atoms.numbers.tolist(),
             np.asarray(atoms.cell.array, dtype=float).ravel().tolist(),
             [bool(x) for x in atoms.pbc],
+            forces=False,
         )
+        e, n_edges = out["energy"], out["n_edges"]
         assert n_edges == g["edge_index"].shape[1], sys_name
         assert abs(e - out_t["energy"]) / abs(out_t["energy"]) < REL_TOL, sys_name
