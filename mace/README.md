@@ -38,7 +38,8 @@ Anything else is rejected at extraction with an explicit error.
 1. NumPy forward from extracted parameters, every module within 1e-12 of torch — done
 2. Rust energy (f64), relative error within 1e-10 of torch — done
 3. Forces by a hand-written backward pass, within 1e-8 eV/Å of torch — done
-4. Optimizations, measured one at a time — done (docs/phase4-optimizations.md)
+4. Optimizations, measured one at a time — done (docs/phase4-optimizations.md;
+   how far to unroll the contraction: docs/unrolling.md)
 5. PyO3 ASE calculator, `wasm32` build with SIMD128 — done (docs/phase5-exit.md)
 
 See `docs/` for the findings of each phase.

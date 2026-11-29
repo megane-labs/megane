@@ -88,3 +88,28 @@ def test_threads_agree(name):
         assert abs(a["energy"] - ref["energy"]) <= 1e-12 * abs(ref["energy"])
         fa, fr = np.array(a["forces"]), np.array(ref["forces"])
         assert np.max(np.abs(fa - fr)) <= 1e-12 * max(1.0, np.max(np.abs(fr)))
+
+
+def _variant_params():
+    """Generator variants compiled in: ``MODEL@tag`` (``mace-codegen generate
+    --name MODEL@tag`` with optimisation flags switched off, e.g.
+    ``--no-unroll``). Every flag keeps a code path alive; CI compiles
+    ``@tab`` / ``@plain`` variants of random models so none of them rots."""
+    names = [n for n in mace_rs.available_models() if "@" in n]
+    return names or [pytest.param("none", marks=pytest.mark.skip(reason="no generator variants compiled in"))]
+
+
+@pytest.mark.parametrize("name", _variant_params())
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_generator_variant_matches_generic(name, dtype):
+    rm = mace_rs.Model(name)
+    e_tol, f_tol = (1e-12, 1e-12) if dtype == "float64" else (5e-6, 2e-4)
+    for sys_name, atoms in systems_for(name.split("@")[0]).items():
+        a, b = run(rm, atoms, dtype=dtype), run(rm, atoms, "compute_generic")
+        n = len(atoms)
+        if dtype == "float64":
+            assert abs(a["energy"] - b["energy"]) <= e_tol * abs(b["energy"]), sys_name
+        else:
+            assert abs(a["energy"] - b["energy"]) / n <= e_tol, sys_name
+        fa, fb = np.array(a["forces"]), np.array(b["forces"])
+        assert np.max(np.abs(fa - fb)) <= f_tol * max(1.0, np.max(np.abs(fb))), sys_name

@@ -42,7 +42,8 @@ jobs:
         # the kernels of every model are compiled into one extension; split
         # the models over two runners to keep the build time per job down
         models:
-          - "rand-l0-res,rand-l0-plain,rand-l1-res,rand-l1-plain,rand-l1-res-mace,rand-l1-res-p6,mace-off23-small"
+          # (@tab / @plain: generator flags switched off, tests/test_phase4_kernel.py)
+          - "rand-l0-res,rand-l0-plain,rand-l1-res,rand-l1-plain,rand-l1-res-mace,rand-l1-res-p6,mace-off23-small,rand-l1-res@tab,rand-l1-res@plain,rand-l0-plain@plain"
           - "mace-mp-0-small,mace-mp-0-medium"
     env:
       MACE_MODELS: ${{ matrix.models }}
@@ -66,7 +67,13 @@ jobs:
       - name: Foundation models (checksum-pinned)
         run: bash scripts/fetch_models.sh
       - name: Generate kernels (random test models + foundation models)
-        run: PYTHONPATH=codegen .venv/bin/python -m mace_codegen test-models --foundation
+        run: |
+          PYTHONPATH=codegen .venv/bin/python -m mace_codegen test-models --foundation
+          # the code paths behind each optimisation flag
+          gen() { PYTHONPATH=codegen .venv/bin/python -m mace_codegen generate "models/$1.model" --name "$1@$2" "${@:3}"; }
+          gen rand-l1-res tab --no-unroll
+          gen rand-l1-res plain --no-const-dims --no-unroll --no-fuse --no-elem-fact
+          gen rand-l0-plain plain --no-const-dims --no-unroll --no-fuse --no-elem-fact
       - name: Build the Python extension
         working-directory: mace/bindings
         run: VIRTUAL_ENV=$GITHUB_WORKSPACE/mace/.venv $GITHUB_WORKSPACE/mace/.venv/bin/maturin develop --release --uv
