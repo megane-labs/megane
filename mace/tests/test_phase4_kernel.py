@@ -52,3 +52,22 @@ def test_kernel_matches_generic(name):
         assert abs(a["energy"] - b["energy"]) <= 1e-12 * abs(b["energy"]), sys_name
         fa, fb = np.array(a["forces"]), np.array(b["forces"])
         assert np.max(np.abs(fa - fb)) <= 1e-12 * max(1.0, np.max(np.abs(fb))), sys_name
+
+
+@pytest.mark.parametrize("name", model_params(["rand-l1-res", "mace-mp-0-small"]))
+def test_session_reuses_neighbor_list(name):
+    """A skin list reused along a trajectory gives the fresh-list results."""
+    rust_model(name)
+    from mace_codegen import systems
+
+    atoms = systems.water_box(27, seed=9)
+    sess = mace_rs.Session(name, skin=0.8)
+    rm = mace_rs.Model(name)
+    rng = np.random.default_rng(1)
+    for _ in range(12):
+        atoms.positions += rng.normal(scale=0.04, size=atoms.positions.shape)
+        a, b = run(sess, atoms), run(rm, atoms)
+        assert a["n_edges"] == b["n_edges"]
+        assert abs(a["energy"] - b["energy"]) <= 1e-12 * abs(b["energy"])
+        assert np.max(np.abs(np.array(a["forces"]) - np.array(b["forces"]))) < 1e-12
+    assert sess.reuses > 0 and sess.rebuilds >= 1

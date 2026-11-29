@@ -23,6 +23,16 @@ reference: OFF23-small 1.25 s, MP-0 small 3.40 s, MP-0 medium 8.77 s on
 | S3 … same build forced to the scalar path | 415 | 1775 | 1771 |
 | S3b + subnormal weights flushed to zero | 177 | 389 | 644 |
 | S3c + vectorised exp / SiLU | 120 | 335 | 510 |
+| S4 + skin neighbour list reused (MD loop, see below) | no change in kernel time | | |
+| S5 + last layer's backward fused into its forward *(interleaved A/B, median of 5)* | 109 (vs 119) | 262 (vs 284) | 471 (vs 531) |
+| E2 + layer 0 factorised by element *(interleaved, same rounds)* | 95 | 235 | 439 |
+
+From S5 on, single measurements on this VM spread by 5–35 % between
+processes, more than the effect of a step. Those steps were therefore
+measured with `bench/ab.py`: the variants are generated under different
+names (`--name MODEL@v1 --no-elem-fact`, …), compiled into one binary and
+run interleaved in fresh processes for 5 rounds; the table gives the median
+of each process's best step. Raw rounds: `bench/out/ab.jsonl`.
 
 ## S1: specialised kernel (`codegen/mace_codegen/kernelgen.py`)
 
@@ -92,3 +102,64 @@ degree 13 on `|r| ≤ ln2/2` (truncation < 5e-18) and scales by `2^n`
 (`vscalefpd` on AVX-512, exponent bits on AVX2); measured error vs libm on
 [-40, 40]: < 1e-15 relative (`simd::tests::vector_exp_is_accurate`). The
 scalar path keeps libm. Gain 1.15–1.5x.
+
+## S4: skin neighbour list (`runtime/src/verlet.rs`, `mace_rs.Session`)
+
+The list is built with `r_max + skin` (default 1 Å) and reused while no atom
+has moved more than `skin/2` and the cell, the periodicity and the atom
+count are unchanged; every call extracts the active edges (`|v| < r_max`,
+exactly the set a fresh build returns — `verlet::tests` checks this along a
+random walk, `test_session_reuses_neighbor_list` checks energies and forces)
+so the kernel never sees the skin edges. MD-like loop (`bench/bench_md.py`,
+0.01 Å RMS displacement per step, MP-0 small): the neighbour-list share of a
+step falls from 0.70 to 0.39 ms (192 atoms) and from 5.4 to 3.9 ms (1536
+atoms), i.e. below 0.3 % of the step either way, invisible in the step time
+(296 vs 284 ms and 2381 vs 2411 ms, within noise). Kept because it is free
+and becomes relevant once the kernel is threaded; not a speed-up today.
+
+## S5: fusing the last layer's backward into its forward
+
+Everything downstream of the last layer's message sum (linear, contraction,
+product, readout) is local to the receiving atom. Since the edges are
+grouped by receiver, the kernel processes a block of receivers, finishes
+their energies, immediately computes `dE/d(message)` for them, and runs the
+edge backward while the block's TP weights are still in cache. The last
+layer's radial MLP is evaluated once instead of twice (forward + recompute
+in the backward). Earlier layers cannot be fused: their gradient depends on
+the later layers.
+
+Doing this one atom at a time made OFF23 small *slower* (120 → 128 ms):
+the node-local linears became matrix-vector products that re-read every
+weight per atom. Receivers are therefore processed in blocks sized so that
+the block's TP weights take a fixed number of bytes; measured (E2 build,
+1 thread):
+
+| block budget | OFF23 small | MP-0 medium |
+| ------------ | ----------- | ----------- |
+| 0.5 MB | 82 ms | 448 ms |
+| 1 MB   | 77 | 426 |
+| **2 MB (default)** | **76** | 409 |
+| 4 MB   | 94 | 393 |
+| 8 MB   | 94 | 396 |
+
+2 MB (= the per-core L2 of this CPU) is the default (`MACE_RS_FUSED_BYTES`
+overrides): within 4 % of the best for MP-0 medium, 19 % better than 4 MB for
+OFF23 small.
+
+## E2 (additional): layer 0 factorised by element
+
+Layer 0's node features are the element embedding, so the sender's
+features depend only on its element `z`. With `w_e = H_e W3` (`H_e` the last
+hidden activation of the radial MLP) the message of path `p` becomes
+
+    msg_i[p, m, u] = sum_{z, q} S_i[z, q, p, m] (W3[q, p, u] x_z[u]),
+    S_i[z, q, p, m] = sum_{e -> i, z_s = z} c_e H_e[q] G_e[p, m]
+
+with `G_e[p, m]` the CG-contracted spherical harmonics. Per edge only
+`64 x 16` multiply-adds remain; the last radial layer becomes one GEMM per
+path over all nodes with inner dimension `64 x (number of elements
+present)` (water: 128). Its backward is the transpose, and because layer 0's
+input is constant no gradient flows back to the senders at all. Exact up to
+round-off (same tests as every other step). Not in the original list of
+optimisations; included because it removes the largest remaining per-edge
+cost of layer 0 (`--no-elem-fact` disables it).

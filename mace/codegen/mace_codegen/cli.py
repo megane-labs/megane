@@ -43,8 +43,10 @@ def main(argv=None):
     for p in (g, t):
         p.add_argument("--no-const-dims", action="store_true", help="read the channel count at run time")
         p.add_argument("--no-unroll", action="store_true", help="table-driven contraction instead of straight-line code")
+        p.add_argument("--no-fuse", action="store_true", help="do not fuse the last layer's backward into its forward")
+        p.add_argument("--no-elem-fact", action="store_true", help="do not factorise layer 0 by element")
     args = ap.parse_args(argv)
-    GEN_OPTS.update(const_dims=not args.no_const_dims, unroll=not args.no_unroll)
+    GEN_OPTS.update(const_dims=not args.no_const_dims, unroll=not args.no_unroll, fuse_last=not args.no_fuse, elem_fact=not args.no_elem_fact)
 
     if args.cmd == "generate":
         _generate(args.model, args.name, args.out)

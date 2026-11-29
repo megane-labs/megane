@@ -121,7 +121,27 @@ pub struct Timer {
     pub laps: Vec<(&'static str, f64)>,
 }
 
+/// Seconds since an arbitrary origin (0 on wasm32).
+#[inline]
+pub fn now() -> f64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::OnceLock;
+        static T0: OnceLock<std::time::Instant> = OnceLock::new();
+        T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0.0
+    }
+}
+
 impl Timer {
+    /// Record an accumulated sub-phase without moving the lap mark.
+    pub fn push(&mut self, name: &'static str, secs: f64) {
+        self.laps.push((name, secs));
+    }
+
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Timer {
@@ -222,3 +242,12 @@ pub fn build_transposed(w: &[f64], regions: &[(usize, usize, usize, usize, usize
     }
     out
 }
+
+/// Target size (bytes) of the per-block TP-weight buffer of the fused last
+/// layer (`MACE_RS_FUSED_BYTES` overrides; see docs/phase4-optimizations.md).
+pub fn fused_block_bytes() -> f64 {
+    use std::sync::OnceLock;
+    static B: OnceLock<f64> = OnceLock::new();
+    *B.get_or_init(|| std::env::var("MACE_RS_FUSED_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_FUSED_BYTES))
+}
+pub const DEFAULT_FUSED_BYTES: f64 = 2.0e6;

@@ -158,7 +158,7 @@ def kernel_offsets(spec: S.ModelSpec, blob: Blob) -> dict:
     }
 
 
-def generate(spec: S.ModelSpec, out_dir: str | Path, const_dims: bool = True, unroll: bool = True) -> Path:
+def generate(spec: S.ModelSpec, out_dir: str | Path, const_dims: bool = True, unroll: bool = True, fuse_last: bool = True, elem_fact: bool = True) -> Path:
     """Write ``<out_dir>/{model.rs,kernel.rs,weights.bin}``; returns the directory."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -223,7 +223,7 @@ pub static MODEL: ModelDesc = ModelDesc {{
 """
     from .kernelgen import KernelGen
 
-    kernel = KernelGen(spec, kernel_offsets(spec, blob), const_dims=const_dims, unroll=unroll).generate()
+    kernel = KernelGen(spec, kernel_offsets(spec, blob), const_dims=const_dims, unroll=unroll, fuse_last=fuse_last, elem_fact=elem_fact).generate()
     (out / "weights.bin").write_bytes(data)
     (out / "model.rs").write_text(src)
     (out / "kernel.rs").write_text(kernel)

@@ -137,10 +137,63 @@ impl Model {
     }
 }
 
+/// A model plus a skin neighbour list kept between calls (for MD).
+#[pyclass]
+struct Session {
+    entry: &'static mace_runtime::ModelEntry,
+    cache: std::sync::Mutex<mace_runtime::verlet::NeighborCache>,
+}
+
+#[pymethods]
+impl Session {
+    #[new]
+    #[pyo3(signature = (name, skin=1.0))]
+    fn new(name: &str, skin: f64) -> PyResult<Self> {
+        let entry = find_model(name).ok_or_else(|| PyKeyError::new_err(format!("model {name:?} is not compiled in")))?;
+        if !(skin >= 0.0) {
+            return Err(PyValueError::new_err("skin must be >= 0"));
+        }
+        Ok(Session { entry, cache: std::sync::Mutex::new(mace_runtime::verlet::NeighborCache::new(skin)) })
+    }
+    #[getter]
+    fn rebuilds(&self) -> usize {
+        self.cache.lock().unwrap().rebuilds
+    }
+    #[getter]
+    fn reuses(&self) -> usize {
+        self.cache.lock().unwrap().reuses
+    }
+    #[pyo3(signature = (positions, numbers, cell, pbc, forces=true, threads=1))]
+    #[allow(clippy::too_many_arguments)]
+    fn compute<'py>(
+        &self,
+        py: Python<'py>,
+        positions: &Bound<'py, PyAny>,
+        numbers: Vec<u32>,
+        cell: Vec<f64>,
+        pbc: [bool; 3],
+        forces: bool,
+        threads: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let _ = threads;
+        let pos = vec3(py, positions, "positions")?;
+        let cell = cell3(cell)?;
+        let entry = self.entry;
+        let out = py
+            .detach(|| {
+                let mut cache = self.cache.lock().unwrap();
+                mace_runtime::compute_cached(entry, &mace_runtime::System { positions: &pos, numbers: &numbers, cell, pbc }, forces, &mut cache)
+            })
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        output_dict(py, out)
+    }
+}
+
 #[pymodule]
 fn _mace_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(available_models, m)?)?;
     m.add_function(wrap_pyfunction!(neighbor_list, m)?)?;
     m.add_class::<Model>()?;
+    m.add_class::<Session>()?;
     Ok(())
 }

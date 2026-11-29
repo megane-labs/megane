@@ -633,3 +633,38 @@ mod tests {
         unsafe { check_avx512_inner(m, n, k) }
     }
 }
+
+/// `y += a * x` over a slice.
+#[inline(always)]
+pub unsafe fn axpy<I: Isa>(y: &mut [f64], a: f64, x: &[f64]) {
+    let n = y.len().min(x.len());
+    let av = I::splat(a);
+    let mut i = 0;
+    while i + I::W <= n {
+        let p = y.as_mut_ptr().add(i);
+        I::store(p, I::fma(av, I::load(x.as_ptr().add(i)), I::load(p)));
+        i += I::W;
+    }
+    while i < n {
+        y[i] += a * x[i];
+        i += 1;
+    }
+}
+
+/// `sum_i a[i] b[i]`.
+#[inline(always)]
+pub unsafe fn dot<I: Isa>(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    let mut acc = I::zero();
+    let mut i = 0;
+    while i + I::W <= n {
+        acc = I::fma(I::load(a.as_ptr().add(i)), I::load(b.as_ptr().add(i)), acc);
+        i += I::W;
+    }
+    let mut s = I::hsum(acc);
+    while i < n {
+        s += a[i] * b[i];
+        i += 1;
+    }
+    s
+}

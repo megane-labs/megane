@@ -10,6 +10,7 @@ pub mod generic;
 pub mod kern;
 pub mod neighbor;
 pub mod simd;
+pub mod verlet;
 
 /// Signature of a generated kernel's `compute`.
 pub type KernelFn = fn(&[f64], &[[f64; 3]], &[usize], &[usize], &[u32], &[[f64; 3]], bool) -> kern::KernelOut;
@@ -96,6 +97,23 @@ pub fn compute(entry: &ModelEntry, sys: &System, forces: bool) -> Result<Output,
     let mut tm = kern::Timer::new();
     let edges = neighbor::build(sys.positions, &sys.cell, sys.pbc, d.r_max);
     let shifts = neighbor::shifts(&edges, &sys.cell);
+    tm.lap("neighbor_list");
+    let k = (entry.kernel)(w, sys.positions, &sp, &edges.offsets, &edges.sender, &shifts, forces);
+    let mut timings = tm.laps;
+    timings.extend(k.timings);
+    Ok(Output { energy: k.energy, interaction_energy: k.interaction_energy, node_energy: k.node_energy, forces: k.forces, n_edges: edges.len(), timings })
+}
+
+/// Like [`compute`], reusing a skin neighbour list across calls.
+pub fn compute_cached(entry: &ModelEntry, sys: &System, forces: bool, cache: &mut verlet::NeighborCache) -> Result<Output, Error> {
+    if sys.positions.len() != sys.numbers.len() {
+        return Err(Error::Shape("positions and numbers differ in length"));
+    }
+    let d = entry.desc;
+    let w = (entry.weights)();
+    let sp = species(d, sys.numbers)?;
+    let mut tm = kern::Timer::new();
+    let (edges, shifts) = cache.active(sys.positions, &sys.cell, sys.pbc, d.r_max);
     tm.lap("neighbor_list");
     let k = (entry.kernel)(w, sys.positions, &sp, &edges.offsets, &edges.sender, &shifts, forces);
     let mut timings = tm.laps;
