@@ -107,6 +107,11 @@ def _block_linear_from_matrix(M, irreps_in, irreps_out, checks, what):
     return paths, weights
 
 
+def _expand(irreps) -> list[tuple[int, int]]:
+    """One (l, p) entry per channel: equal iff the flat layouts are equal."""
+    return [(i.l, i.p) for i in irreps for _ in range(i.mul)]
+
+
 def probe_block_linear(fn: Callable, irreps_in, irreps_out, checks, what) -> S.BlockLinear:
     dim_in = S.irreps_dim(irreps_in)
     M = fn(np.eye(dim_in))
@@ -538,7 +543,13 @@ def extract(model, name: str = "model") -> S.ModelSpec:
         radial = read_radial_mlp(inter.conv_tp_weights, checks, f"{what}.radial")
         lin = inter.linear
         target = _irreps(lin.irreps_out)
-        linear = probe_block_linear(_torch_fn(lin), _irreps(lin.irreps_in), target, checks, f"{what}.linear")
+        # Older checkpoints store this Linear's input irreps simplified
+        # ("256x0e+384x1o+..."), newer ones one block per TP path. The flat
+        # mul_ir layout is the same, so probe against the TP's per-path
+        # blocks to give every model the same block structure.
+        if _expand(_irreps(lin.irreps_in)) != _expand(tp.irreps_out):
+            raise ExtractionError(f"{what}: linear input irreps do not match the TP output")
+        linear = probe_block_linear(_torch_fn(lin), tp.irreps_out, target, checks, f"{what}.linear")
         sk = inter.skip_tp
         skip = probe_element_linear(sk, _irreps(sk.irreps_in1), _irreps(sk.irreps_out), n_elem, checks, f"{what}.skip_tp")
         if kind == "plain" and [str(i) for i in skip.irreps_in] != [str(i) for i in target]:

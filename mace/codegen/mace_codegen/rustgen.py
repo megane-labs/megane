@@ -23,13 +23,18 @@ class Blob:
     def __init__(self):
         self.parts: list[np.ndarray] = []
         self.size = 0
+        self._by_id: dict[int, tuple[int, np.ndarray]] = {}
 
     def add(self, arr: np.ndarray) -> int:
         a = np.ascontiguousarray(arr, dtype="<f8").ravel()
         off = self.size
         self.parts.append(a)
         self.size += a.size
+        self._by_id[id(arr)] = (off, arr)  # keep arr alive so ids stay unique
         return off
+
+    def offset_of(self, arr: np.ndarray) -> int:
+        return self._by_id[id(arr)][0]
 
     def bytes(self) -> bytes:
         return b"".join(p.tobytes() for p in self.parts)
@@ -124,8 +129,25 @@ def _layer(layer: S.Layer, blob: Blob) -> str:
     )
 
 
-def generate(spec: S.ModelSpec, out_dir: str | Path) -> Path:
-    """Write ``<out_dir>/model.rs`` and ``weights.bin``; returns the directory."""
+def kernel_offsets(spec: S.ModelSpec, blob: Blob) -> dict:
+    o = blob.offset_of
+    return {
+        "e0": o(spec.e0),
+        "bessel": o(spec.bessel_weights),
+        "embedding": o(spec.embedding),
+        "skip": [[o(w) for w in layer.skip.weights] for layer in spec.layers],
+        "linear_up": [[o(w) for w in layer.linear_up.weights] for layer in spec.layers],
+        "linear": [[o(w) for w in layer.linear.weights] for layer in spec.layers],
+        "product_linear": [[o(w) for w in layer.product_linear.weights] for layer in spec.layers],
+        "radial": [[o(w) for w in layer.radial.weights] for layer in spec.layers],
+        "contraction_w": [[[o(w) for w in c.w] for c in layer.contractions] for layer in spec.layers],
+        "readout1": [[o(w) for w in ro.linear1.weights] for ro in spec.readouts],
+        "readout2": [[o(w) for w in ro.linear2.weights] if ro.linear2 is not None else [] for ro in spec.readouts],
+    }
+
+
+def generate(spec: S.ModelSpec, out_dir: str | Path, const_dims: bool = True, unroll: bool = True) -> Path:
+    """Write ``<out_dir>/{model.rs,kernel.rs,weights.bin}``; returns the directory."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     blob = Blob()
@@ -186,6 +208,10 @@ pub static MODEL: ModelDesc = ModelDesc {{
     source_sha256: {json.dumps(spec.source.get("state_sha256", ""))},
 }};
 """
+    from .kernelgen import KernelGen
+
+    kernel = KernelGen(spec, kernel_offsets(spec, blob), const_dims=const_dims, unroll=unroll).generate()
     (out / "weights.bin").write_bytes(data)
     (out / "model.rs").write_text(src)
+    (out / "kernel.rs").write_text(kernel)
     return out

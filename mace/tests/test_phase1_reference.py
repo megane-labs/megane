@@ -79,3 +79,14 @@ def test_extraction_confirms_layout(name):
     assert checks["sh_fit_residual"] < 1e-14
     assert checks["max_block_residual"] < 1e-13
     assert checks["max_module_error"] < 1e-13
+
+
+@pytest.mark.parametrize("name", model_params())
+def test_spec_blocks_are_per_path(name):
+    """`linear` consumes the TP output block by block, whatever the
+    checkpoint stored (older ones store the irreps simplified)."""
+    spec = load_spec(name)
+    for layer in spec.layers:
+        assert [str(i) for i in layer.linear.irreps_in] == [str(i) for i in layer.tp.irreps_out]
+        K = layer.tp.irreps_out[0].mul
+        assert all(i.mul == K for i in layer.linear.irreps_in)

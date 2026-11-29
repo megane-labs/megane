@@ -1,0 +1,787 @@
+"""Generate a model-specialised Rust kernel (``kernel.rs``) from a ModelSpec.
+
+Data layout inside the kernel ("block-major, channel-minor"): every irreps
+block of every per-node quantity is its own array ``[N][2l+1][K]``. With this
+layout all equivariant linear maps are plain GEMMs over ``N*(2l+1)`` rows,
+the e3nn ``reshape_irreps`` disappears (the interaction output already is
+``A[ell][channel]``) and the channel-wise tensor product and symmetric
+contraction are elementwise over contiguous channels.
+
+What is specialised (baked into the code as constants):
+
+* spherical harmonics: the fitted polynomial, monomials shared;
+* conv_tp: per path, only the non-zero Clebsch-Gordan entries;
+* symmetric contraction: only the non-zero entries of the U tensors after
+  symmetrising over their (interchangeable) ``i`` indices, as straight-line
+  polynomial code over the needed monomials ``A_a``, ``A_a A_b``,
+  ``A_a A_b A_c`` (``unroll=True``) or as a static term table walked by a
+  loop (``unroll=False``; see docs/unrolling.md for the measurement);
+* every dimension and weight offset (``const_dims=False`` reads the channel
+  count through ``black_box`` to measure what constant dimensions buy).
+"""
+
+from __future__ import annotations
+
+import itertools
+from collections import defaultdict
+
+import numpy as np
+
+from . import spec as S
+from .rustgen import f64
+
+CHUNK = 8  # channels per contraction step (one AVX-512 f64 vector)
+
+
+def _blocks(irreps):
+    return [(i.l, 2 * i.l + 1) for i in irreps]
+
+
+def _model_k(spec: S.ModelSpec) -> int:
+    ks = {spec.embedding.shape[1]}
+    for layer in spec.layers:
+        for irreps in (layer.irreps_in, layer.target_irreps, layer.hidden_irreps_out, layer.tp.irreps_out):
+            ks |= {i.mul for i in irreps}
+    if len(ks) != 1:
+        raise ValueError(f"kernel generator needs one channel count, got {sorted(ks)}")
+    (k,) = ks
+    if k % CHUNK:
+        raise ValueError(f"channel count {k} is not a multiple of {CHUNK}")
+    return k
+
+
+class Terms:
+    """Symmetrised sparse form of one layer's symmetric contraction."""
+
+    def __init__(self, layer: S.Layer, rel_tol=1e-13):
+        self.n_ell = sum(2 * i.l + 1 for i in layer.target_irreps)
+        self.monos: list[tuple[int, ...]] = [(j,) for j in range(self.n_ell)]
+        self.index: dict[tuple[int, ...], int] = {m: i for i, m in enumerate(self.monos)}
+        # outputs[L_idx][M] = list of (nu, k, [(mono_idx, coef)])
+        self.outputs = []
+        self.dropped = 0.0
+        for c in layer.contractions:
+            d = 2 * c.l + 1
+            per_m = [[] for _ in range(d)]
+            for nu, U in enumerate(c.u, start=1):
+                scale = float(np.max(np.abs(U))) if U.size else 0.0
+                n_params = U.shape[-1]
+                sym = defaultdict(float)
+                nz = np.nonzero(U)
+                for idx in zip(*nz):
+                    M, ii, kk = idx[0], tuple(sorted(idx[1 : 1 + nu])), idx[-1]
+                    sym[(M, ii, kk)] += float(U[idx])
+                for M in range(d):
+                    for kk in range(n_params):
+                        terms = []
+                        for (MM, ii, k2), v in sorted(sym.items()):
+                            if MM != M or k2 != kk:
+                                continue
+                            if abs(v) <= rel_tol * scale:
+                                self.dropped = max(self.dropped, abs(v) / max(scale, 1e-300))
+                                continue
+                            terms.append((self._mono(ii), v))
+                        if terms:
+                            per_m[M].append((nu, kk, terms))
+            self.outputs.append(per_m)
+
+    def _mono(self, ii: tuple[int, ...]) -> int:
+        if ii in self.index:
+            return self.index[ii]
+        if len(ii) > 1:
+            self._mono(ii[:-1])  # prefix computed first
+        self.index[ii] = len(self.monos)
+        self.monos.append(ii)
+        return self.index[ii]
+
+    @property
+    def n_terms(self) -> int:
+        return sum(len(t) for per_m in self.outputs for m in per_m for _, _, t in m)
+
+
+class KernelGen:
+    def __init__(self, spec: S.ModelSpec, offsets: dict, const_dims: bool = True, unroll: bool = True):
+        self.spec = spec
+        self.off = offsets  # weight offsets computed by rustgen (same blob)
+        self.const_dims = const_dims
+        self.unroll = unroll
+        self.K = _model_k(spec)
+        self.lines: list[str] = []
+        self.terms = [Terms(layer) for layer in spec.layers]
+
+    # -- small helpers -------------------------------------------------
+    def kdecl(self) -> str:
+        if self.const_dims:
+            return "let k: usize = K_;"
+        return "let k: usize = std::hint::black_box(K_);"
+
+    # -- spherical harmonics --------------------------------------------
+    def gen_sh(self) -> str:
+        spec = self.spec
+        monos = set()
+        comps = []  # (comp, [(coef, (a,b,c))])
+        off = 0
+        for l, (mono, coef) in enumerate(zip(spec.sh_monomials, spec.sh_coeffs)):  # noqa: E741
+            for m in range(2 * l + 1):
+                terms = [(coef[m, j], tuple(int(x) for x in mono[j])) for j in range(mono.shape[0]) if coef[m, j] != 0.0]
+                comps.append((off + m, terms))
+                for _, p in terms:
+                    monos.add(p)
+            off += 2 * l + 1
+        nsh = off
+
+        def mono_name(p):
+            return "one" if p == (0, 0, 0) else f"m{p[0]}{p[1]}{p[2]}"
+
+        def mono_defs(needed):
+            out = ["let one = 1.0_f64;"]
+            done = {(0, 0, 0)}
+            for deg in range(1, 1 + max((sum(p) for p in needed), default=0)):
+                for p in sorted(x for x in needed if sum(x) == deg):
+                    pass
+            # build all monomials up to the needed degree by chains x, y, z
+            allp = set()
+            for p in needed:
+                a, b, c = p
+                for i in range(a + 1):
+                    allp.add((i, 0, 0))
+                for j in range(b + 1):
+                    allp.add((a, j, 0))
+                for kk in range(c + 1):
+                    allp.add((a, b, kk))
+            for p in sorted(allp, key=lambda q: (sum(q), q)):
+                if p in done:
+                    continue
+                a, b, c = p
+                if c > 0:
+                    prev, v = (a, b, c - 1), "z"
+                elif b > 0:
+                    prev, v = (a, b - 1, c), "y"
+                else:
+                    prev, v = (a - 1, b, c), "x"
+                out.append(f"let {mono_name(p)} = {mono_name(prev)} * {v};")
+                done.add(p)
+            return out
+
+        fwd = [
+            "#[inline(always)]",
+            "fn sh(u: [f64; 3], out: &mut [f64]) {",
+            "    let (x, y, z) = (u[0], u[1], u[2]);",
+            "    let _ = (x, y, z);",
+        ]
+        fwd += ["    " + s for s in mono_defs(monos)]
+        for comp, terms in comps:
+            expr = " + ".join(f"{f64(c)} * {mono_name(p)}" for c, p in terms) or "0.0"
+            fwd.append(f"    out[{comp}] = {expr};")
+        fwd.append("}")
+
+        # gradient wrt u: d/dx x^a y^b z^c = a x^(a-1) y^b z^c
+        grad_terms = {0: defaultdict(list), 1: defaultdict(list), 2: defaultdict(list)}
+        gmonos = set()
+        for comp, terms in comps:
+            for c, p in terms:
+                for ax in range(3):
+                    if p[ax] == 0:
+                        continue
+                    q = list(p)
+                    q[ax] -= 1
+                    q = tuple(q)
+                    grad_terms[ax][comp].append((c * p[ax], q))
+                    gmonos.add(q)
+        bwd = [
+            "#[inline(always)]",
+            "fn sh_grad(u: [f64; 3], g: &[f64]) -> [f64; 3] {",
+            "    let (x, y, z) = (u[0], u[1], u[2]);",
+            "    let _ = (x, y, z);",
+        ]
+        bwd += ["    " + s for s in mono_defs(gmonos)]
+        for ax in range(3):
+            parts = []
+            for comp, lst in sorted(grad_terms[ax].items()):
+                inner = " + ".join(f"{f64(c)} * {mono_name(q)}" for c, q in lst)
+                parts.append(f"g[{comp}] * ({inner})")
+            bwd.append(f"    let g{ax} = {' + '.join(parts) or '0.0'};")
+        bwd.append("    [g0, g1, g2]")
+        bwd.append("}")
+        return "\n".join(fwd + [""] + bwd), nsh
+
+    # -- tensor product ---------------------------------------------------
+    def gen_tp(self, t: int) -> str:
+        layer = self.spec.layers[t]
+        tp = layer.tp
+        n_in = len(tp.irreps_in1)
+        n_out = len(tp.irreps_out)
+        sig_x = ", ".join(f"x{b}: &[f64]" for b in range(n_in))
+        sig_gx = ", ".join(f"gx{b}: &mut [f64]" for b in range(n_in))
+        sig_o = ", ".join(f"o{p}: &mut [f64]" for p in range(n_out))
+        sig_g = ", ".join(f"g{p}: &[f64]" for p in range(n_out))
+        fwd = [
+            "#[inline(always)]",
+            "#[allow(clippy::too_many_arguments, unused_variables)]",
+            f"fn l{t}_tp_fwd(tw: &[f64], y: &[f64], {sig_x}, {sig_o}) {{",
+            f"    {self.kdecl()}",
+        ]
+        bwd = [
+            "#[inline(always)]",
+            "#[allow(clippy::too_many_arguments, unused_variables, unused_mut)]",
+            f"fn l{t}_tp_bwd(tw: &[f64], gtw: &mut [f64], y: &[f64], gy: &mut [f64], {sig_x}, {sig_gx}, {sig_g}) {{",
+            f"    {self.kdecl()}",
+        ]
+        off2 = S.irreps_offsets(tp.irreps_in2)
+        for pi, p in enumerate(tp.paths):
+            i1, i2, io = tp.irreps_in1[p.i_in1], tp.irreps_in2[p.i_in2], tp.irreps_out[p.i_out]
+            d1, d2, d3 = 2 * i1.l + 1, 2 * i2.l + 1, 2 * io.l + 1
+            cg = p.cg
+            scale = float(np.max(np.abs(cg)))
+            nzs = [(a, b, c, float(cg[a, b, c])) for a in range(d1) for b in range(d2) for c in range(d3) if abs(cg[a, b, c]) > 1e-14 * scale]
+            # G[m1][m3] = sum_m2 cg[m1,m2,m3] y[m2]
+            g_expr = defaultdict(list)
+            for a, b, c, v in nzs:
+                g_expr[(a, c)].append(f"{f64(v)} * y[{off2[p.i_in2] + b}]")
+            pairs = sorted(g_expr)
+            gdefs = [f"    let g_{a}_{c} = {' + '.join(e)};" for (a, c), e in sorted(g_expr.items())]
+            woff = p.weight_offset
+            fwd.append(f"    // path {pi}: {i1} x {i2} -> {io}, {len(nzs)} non-zero CG")
+            fwd.append("    {")
+            fwd += ["    " + s for s in gdefs]
+            fwd.append(f"        let w = &tw[{woff}..{woff} + k];")
+            fwd.append(f"        let x = &x{p.i_in1}[..{d1} * k];")
+            fwd.append(f"        let o = &mut o{p.i_out}[..{d3} * k];")
+            for c in range(d3):
+                terms = [f"g_{a}_{c} * x[{a} * k + u]" for a in range(d1) if (a, c) in g_expr]
+                if not terms:
+                    continue
+                fwd.append(f"        for u in 0..k {{ o[{c} * k + u] += w[u] * ({' + '.join(terms)}); }}")
+            fwd.append("    }")
+            # backward
+            bwd.append(f"    // path {pi}: {i1} x {i2} -> {io}")
+            bwd.append("    {")
+            bwd += ["    " + s for s in gdefs]
+            for a, c in pairs:
+                bwd.append(f"        let mut q_{a}_{c} = 0.0_f64;")
+            bwd.append(f"        let w = &tw[{woff}..{woff} + k];")
+            bwd.append(f"        let gw = &mut gtw[{woff}..{woff} + k];")
+            bwd.append(f"        let x = &x{p.i_in1}[..{d1} * k];")
+            bwd.append(f"        let gx = &mut gx{p.i_in1}[..{d1} * k];")
+            bwd.append(f"        let g = &g{p.i_out}[..{d3} * k];")
+            bwd.append("        for u in 0..k {")
+            for a in range(d1):
+                bwd.append(f"            let xa{a} = x[{a} * k + u];")
+            for c in range(d3):
+                bwd.append(f"            let gc{c} = g[{c} * k + u];")
+            bwd.append("            let wu = w[u];")
+            gw_terms = []
+            for c in range(d3):
+                terms = [f"g_{a}_{c} * xa{a}" for a in range(d1) if (a, c) in g_expr]
+                if terms:
+                    gw_terms.append(f"gc{c} * ({' + '.join(terms)})")
+            bwd.append(f"            gw[u] += {' + '.join(gw_terms)};")
+            for a in range(d1):
+                terms = [f"g_{a}_{c} * gc{c}" for c in range(d3) if (a, c) in g_expr]
+                if terms:
+                    bwd.append(f"            gx[{a} * k + u] += wu * ({' + '.join(terms)});")
+            for a, c in pairs:
+                bwd.append(f"            q_{a}_{c} += wu * xa{a} * gc{c};")
+            bwd.append("        }")
+            gy_terms = defaultdict(list)
+            for a, b, c, v in nzs:
+                gy_terms[off2[p.i_in2] + b].append(f"{f64(v)} * q_{a}_{c}")
+            for j, e in sorted(gy_terms.items()):
+                bwd.append(f"        gy[{j}] += {' + '.join(e)};")
+            bwd.append("    }")
+        fwd.append("}")
+        bwd.append("}")
+        return "\n".join(fwd + [""] + bwd)
+
+    # -- symmetric contraction -------------------------------------------
+    def gen_contraction(self, t: int) -> str:
+        layer = self.spec.layers[t]
+        T = self.terms[t]
+        tgt = layer.target_irreps
+        ell_map = []  # ell -> (block, m)
+        for b, ir in enumerate(tgt):
+            for m in range(2 * ir.l + 1):
+                ell_map.append((b, m))
+        nmono = len(T.monos)
+        nb_out = len(layer.contractions)
+        # weight offsets per (L, nu): [n_elem][np][K]
+        woffs = self.off["contraction_w"][t]
+        np_of = [[u.shape[-1] for u in c.u] for c in layer.contractions]
+        sig_a = ", ".join(f"a{b}: &[f64]" for b in range(len(tgt)))
+        sig_ga = ", ".join(f"ga{b}: &mut [f64]" for b in range(len(tgt)))
+        sig_b = ", ".join(f"b{L}: &mut [f64]" for L in range(nb_out))
+        sig_gb = ", ".join(f"gb{L}: &[f64]" for L in range(nb_out))
+        C = CHUNK
+
+        def mono_code(prefix):
+            out = []
+            for j, (b, m) in enumerate(ell_map):
+                out.append(f"{prefix}let mut v = [0.0_f64; {C}]; v.copy_from_slice(&a{b}[{m} * k + c0..{m} * k + c0 + {C}]); mono[{j}] = v;")
+            for idx in range(T.n_ell, nmono):
+                ii = T.monos[idx]
+                pre = T.index[ii[:-1]]
+                out.append(f"{prefix}mono[{idx}] = mul(&mono[{pre}], &mono[{ii[-1]}]);")
+            return out
+
+        fwd = [
+            "#[inline(always)]",
+            "#[allow(clippy::too_many_arguments, unused_variables)]",
+            f"fn l{t}_contract_fwd(w: &[f64], e: usize, {sig_a}, {sig_b}) {{",
+            f"    {self.kdecl()}",
+            f"    let mut mono = [[0.0_f64; {C}]; {nmono}];",
+            f"    for c0 in (0..k).step_by({C}) {{",
+        ]
+        fwd += mono_code("        ")
+        bwd = [
+            "#[inline(always)]",
+            "#[allow(clippy::too_many_arguments, unused_variables)]",
+            f"fn l{t}_contract_bwd(w: &[f64], e: usize, {sig_a}, {sig_ga}, {sig_gb}) {{",
+            f"    {self.kdecl()}",
+            f"    let mut mono = [[0.0_f64; {C}]; {nmono}];",
+            f"    let mut gm = [[0.0_f64; {C}]; {nmono}];",
+            f"    for c0 in (0..k).step_by({C}) {{",
+        ]
+        bwd += mono_code("        ")
+        bwd.append(f"        for g in gm.iter_mut() {{ *g = [0.0; {C}]; }}")
+        tables = []
+        for L, per_m in enumerate(T.outputs):
+            for M, groups in enumerate(per_m):
+                fwd.append(f"        // output L{L} M{M}")
+                fwd.append(f"        let mut acc = [0.0_f64; {C}];")
+                bwd.append(f"        let gbv: [f64; {C}] = gb{L}[{M} * k + c0..{M} * k + c0 + {C}].try_into().unwrap();")
+                for nu, kk, terms in groups:
+                    npar = np_of[L][nu - 1]
+                    wexpr = f"&w[{woffs[L][nu - 1]} + (e * {npar} + {kk}) * k + c0..][..{C}]"
+                    if self.unroll:
+                        fwd.append("        {")
+                        fwd.append(f"            let mut p = [0.0_f64; {C}];")
+                        for mi, v in terms:
+                            fwd.append(f"            axpy(&mut p, {f64(v)}, &mono[{mi}]);")
+                        fwd.append(f"            fma_acc(&mut acc, &p, {wexpr});")
+                        fwd.append("        }")
+                        bwd.append("        {")
+                        bwd.append(f"            let gp = mul_slice(&gbv, {wexpr});")
+                        for mi, v in terms:
+                            bwd.append(f"            axpy(&mut gm[{mi}], {f64(v)}, &gp);")
+                        bwd.append("        }")
+                    else:
+                        name = f"L{t}_T{len(tables)}"
+                        tables.append(
+                            f"static {name}: [(u16, f64); {len(terms)}] = [" + ", ".join(f"({mi}, {f64(v)})" for mi, v in terms) + "];"
+                        )
+                        fwd.append("        {")
+                        fwd.append(f"            let mut p = [0.0_f64; {C}];")
+                        fwd.append(f"            for &(mi, v) in {name}.iter() {{ axpy(&mut p, v, &mono[mi as usize]); }}")
+                        fwd.append(f"            fma_acc(&mut acc, &p, {wexpr});")
+                        fwd.append("        }")
+                        bwd.append("        {")
+                        bwd.append(f"            let gp = mul_slice(&gbv, {wexpr});")
+                        bwd.append(f"            for &(mi, v) in {name}.iter() {{ axpy(&mut gm[mi as usize], v, &gp); }}")
+                        bwd.append("        }")
+                fwd.append(f"        b{L}[{M} * k + c0..{M} * k + c0 + {C}].copy_from_slice(&acc);")
+        # product rule, highest degree first
+        for idx in range(nmono - 1, T.n_ell - 1, -1):
+            ii = T.monos[idx]
+            pre = T.index[ii[:-1]]
+            last = ii[-1]
+            bwd.append(f"        prod_rule(&mut gm, {idx}, {pre}, {last}, &mono);")
+        for j, (b, m) in enumerate(ell_map):
+            bwd.append(f"        add_slice(&mut ga{b}[{m} * k + c0..{m} * k + c0 + {C}], &gm[{j}]);")
+        fwd.append("    }")
+        fwd.append("}")
+        bwd.append("    }")
+        bwd.append("}")
+        return "\n".join(tables + fwd + [""] + bwd)
+
+    # -- orchestration -----------------------------------------------------
+    def gen_compute(self) -> str:
+        spec, off = self.spec, self.off
+        L = []
+        a = L.append
+        a("/// Energy (and forces) on a receiver-grouped edge list.")
+        a("#[allow(clippy::too_many_arguments, unused_variables, unused_mut, non_snake_case)]")
+        a("pub fn compute(w: &[f64], pos: &[[f64; 3]], species: &[usize], offsets: &[usize], sender: &[u32], shifts: &[[f64; 3]], want_forces: bool) -> KernelOut {")
+        a(f"    {self.kdecl()}")
+        a("    let mut tm = Timer::new();")
+        a("    let n = pos.len();")
+        a("    let ne = sender.len();")
+        a("    let bw = &w[BESSEL_OFF..BESSEL_OFF + NB];")
+        a("    // edge geometry")
+        a("    let mut ev = vec![[0.0_f64; 3]; ne];")
+        a("    let mut el = vec![0.0_f64; ne];")
+        a("    let mut ys = vec![0.0_f64; ne * NSH];")
+        a("    let mut fs = vec![0.0_f64; ne * NB];")
+        a("    let mut tc = vec![1.0_f64; ne];")
+        a("    for i in 0..n {")
+        a("        for e in offsets[i]..offsets[i + 1] {")
+        a("            let s = sender[e] as usize;")
+        a("            let v = [pos[i][0] - pos[s][0] + shifts[e][0], pos[i][1] - pos[s][1] + shifts[e][1], pos[i][2] - pos[s][2] + shifts[e][2]];")
+        a("            let r = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();")
+        a("            let inv = 1.0 / r.max(1e-12);")
+        a("            sh([v[0] * inv, v[1] * inv, v[2] * inv], &mut ys[e * NSH..(e + 1) * NSH]);")
+        a("            let (u, _) = radial_features(r, bw, BESSEL_PREF, R_MAX, CUT_P, CUT_ON_FEATS, &mut fs[e * NB..(e + 1) * NB], None);")
+        a("            if !CUT_ON_FEATS { tc[e] = u; }")
+        a("            ev[e] = v;")
+        a("            el[e] = r;")
+        a("        }")
+        a("    }")
+        a("    tm.lap(\"geometry\");")
+        a("    let mut maxdeg = 0;")
+        a("    for i in 0..n { maxdeg = maxdeg.max(offsets[i + 1] - offsets[i]); }")
+        a("    // embedding")
+        a("    let mut h_0: Vec<Vec<f64>> = vec![vec![0.0_f64; n * k]];")
+        a("    for i in 0..n { h_0[0][i * k..(i + 1) * k].copy_from_slice(&w[EMB_OFF + species[i] * k..EMB_OFF + (species[i] + 1) * k]); }")
+        a("    let mut node_inter = vec![0.0_f64; n];")
+        nl = len(spec.layers)
+        for t, layer in enumerate(spec.layers):
+            a(f"    // ================= layer {t} forward")
+            ib = _blocks(layer.irreps_in)
+            hb = _blocks(layer.hidden_irreps_out)
+            tb = _blocks(layer.target_irreps)
+            mb = _blocks(layer.tp.irreps_out)
+            a(f"    let h = &h_{t};")
+            a(f"    let mut sc_{t}: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in _blocks(layer.skip.irreps_out))}];")
+            if layer.kind == "residual":
+                for (pa, pb), wo in zip(layer.skip.paths, off["skip"][t]):
+                    d = ib[pa][1]
+                    a(f"    for i in 0..n {{ gemm_nn({d}, k, k, &h[{pa}][i * {d} * k..], k, &w[{wo} + species[i] * k * k..], k, &mut sc_{t}[{pb}][i * {d} * k..], k); }}")
+            a(f"    let mut hup_{t}: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in _blocks(layer.linear_up.irreps_out))}];")
+            for (pa, pb), wo in zip(layer.linear_up.paths, off["linear_up"][t]):
+                d = ib[pa][1]
+                a(f"    gemm_nn(n * {d}, k, k, &h[{pa}], k, &w[{wo}..], k, &mut hup_{t}[{pb}], k);")
+            a(f"    let mut msg: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in mb)}];")
+            a(f"    tm.lap(\"l{t}.fwd.node_pre\");")
+            numel = layer.tp.weight_numel
+            a("    {")
+            a(f"        let mut tw = vec![0.0_f64; maxdeg * {numel}];")
+            a(f"        let mut act = vec![0.0_f64; maxdeg * L{t}_HID];")
+            a("        for i in 0..n {")
+            a("            let (e0, e1) = (offsets[i], offsets[i + 1]);")
+            a("            let m = e1 - e0;")
+            a("            if m == 0 { continue; }")
+            a(f"            l{t}_mlp_fwd(w, &fs[e0 * NB..e1 * NB], m, &mut tw[..m * {numel}], &mut act[..m * L{t}_HID]);")
+            a("            for e in e0..e1 {")
+            a("                let s = sender[e] as usize;")
+            a(f"                let twe = &mut tw[(e - e0) * {numel}..(e - e0 + 1) * {numel}];")
+            a("                if !CUT_ON_FEATS { let c = tc[e]; for v in twe.iter_mut() { *v *= c; } }")
+            xs = ", ".join(f"&hup_{t}[{b}][s * {d} * k..(s + 1) * {d} * k]" for b, (_, d) in enumerate(_blocks(layer.linear_up.irreps_out)))
+            # split msg into disjoint mutable rows
+            a(f"                let [{', '.join(f'm{p}' for p in range(len(mb)))}] = &mut msg[..] else {{ unreachable!() }};")
+            os_ = ", ".join(f"&mut m{p}[i * {d} * k..(i + 1) * {d} * k]" for p, (_, d) in enumerate(mb))
+            a(f"                l{t}_tp_fwd(twe, &ys[e * NSH..(e + 1) * NSH], {xs}, {os_});")
+            a("            }")
+            a("        }")
+            a("    }")
+            a(f"    tm.lap(\"l{t}.fwd.edges\");")
+            # linear to target
+            a(f"    let mut tgt_{t}: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in tb)}];")
+            for (pa, pb), wo in zip(layer.linear.paths, off["linear"][t]):
+                d = mb[pa][1]
+                a(f"    gemm_nn(n * {d}, k, k, &msg[{pa}], k, &w[{wo}..], k, &mut tgt_{t}[{pb}], k);")
+            a(f"    for blk in tgt_{t}.iter_mut() {{ for v in blk.iter_mut() {{ *v *= {f64(1.0 / layer.avg_num_neighbors)}; }} }}")
+            if layer.kind == "plain":
+                a(f"    {{ let mut sk: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in tb)}];")
+                for (pa, pb), wo in zip(layer.skip.paths, off["skip"][t]):
+                    d = tb[pa][1]
+                    a(f"      for i in 0..n {{ gemm_nn({d}, k, k, &tgt_{t}[{pa}][i * {d} * k..], k, &w[{wo} + species[i] * k * k..], k, &mut sk[{pb}][i * {d} * k..], k); }}")
+                a(f"      tgt_{t} = sk; }}")
+            a(f"    tm.lap(\"l{t}.fwd.linear\");")
+            # contraction
+            cb = [2 * c.l + 1 for c in layer.contractions]
+            a(f"    let mut bb_{t}: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for d in cb)}];")
+            a("    for i in 0..n {")
+            a(f"        let [{', '.join(f'b{L_}' for L_ in range(len(cb)))}] = &mut bb_{t}[..] else {{ unreachable!() }};")
+            as_ = ", ".join(f"&tgt_{t}[{b}][i * {d} * k..(i + 1) * {d} * k]" for b, (_, d) in enumerate(tb))
+            bs_ = ", ".join(f"&mut b{L_}[i * {d} * k..(i + 1) * {d} * k]" for L_, d in enumerate(cb))
+            a(f"        l{t}_contract_fwd(w, species[i], {as_}, {bs_});")
+            a("    }")
+            a(f"    tm.lap(\"l{t}.fwd.contraction\");")
+            a(f"    let mut h_{t + 1}: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in hb)}];")
+            for (pa, pb), wo in zip(layer.product_linear.paths, off["product_linear"][t]):
+                d = cb[pa]
+                a(f"    gemm_nn(n * {d}, k, k, &bb_{t}[{pa}], k, &w[{wo}..], k, &mut h_{t + 1}[{pb}], k);")
+            if layer.kind == "residual" and layer.use_sc:
+                a(f"    for (x, y) in h_{t + 1}.iter_mut().zip(&sc_{t}) {{ for (p, q) in x.iter_mut().zip(y) {{ *p += q; }} }}")
+            # readout
+            a(f"    readout_{t}_fwd(w, &h_{t + 1}, n, &mut node_inter);")
+            a(f"    tm.lap(\"l{t}.fwd.product_readout\");")
+        # energies
+        a("    let mut node_energy = vec![0.0_f64; n];")
+        a("    let (mut e0s, mut es) = (0.0_f64, 0.0_f64);")
+        a("    for i in 0..n {")
+        a("        let e0 = w[E0_OFF + species[i]];")
+        if spec.model_class == "ScaleShiftMACE":
+            a(f"        let inter = {f64(spec.scale)} * node_inter[i] + {f64(spec.shift)};")
+        else:
+            a("        let inter = node_inter[i];")
+        a("        node_energy[i] = e0 + inter;")
+        a("        e0s += e0;")
+        a("        es += inter;")
+        a("    }")
+        a("    let mut out = KernelOut { energy: e0s + es, interaction_energy: es, node_energy, forces: None, timings: Vec::new() };")
+        a("    if !want_forces { out.timings = tm.laps; return out; }")
+        escale = spec.scale if spec.model_class == "ScaleShiftMACE" else 1.0
+        # backward
+        a("    // ================= backward")
+        a("    let mut gys = vec![0.0_f64; ne * NSH];")
+        a("    let mut gfs = vec![0.0_f64; ne * NB];")
+        a("    let mut gcut = vec![0.0_f64; ne];")
+        last_hb = _blocks(spec.layers[-1].hidden_irreps_out)
+        a(f"    let mut gh: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in last_hb)}];")
+        for t in range(nl - 1, -1, -1):
+            layer = spec.layers[t]
+            ib = _blocks(layer.irreps_in)
+            hb = _blocks(layer.hidden_irreps_out)
+            tb = _blocks(layer.target_irreps)
+            mb = _blocks(layer.tp.irreps_out)
+            cb = [2 * c.l + 1 for c in layer.contractions]
+            numel = layer.tp.weight_numel
+            a(f"    // ---- layer {t} backward")
+            a(f"    readout_{t}_bwd(w, &h_{t + 1}, n, {f64(escale)}, &mut gh);")
+            a(f"    let mut gbb: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for d in cb)}];")
+            for (pa, pb), wo in zip(layer.product_linear.paths, off["product_linear"][t]):
+                d = cb[pa]
+                a(f"    gemm_nt(n * {d}, k, k, &gh[{pb}], k, &w[{wo}..], k, &mut gbb[{pa}], k);")
+            a(f"    tm.lap(\"l{t}.bwd.readout_product\");")
+            a(f"    let mut gtgt: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in tb)}];")
+            a("    for i in 0..n {")
+            a(f"        let [{', '.join(f'g{b}' for b in range(len(tb)))}] = &mut gtgt[..] else {{ unreachable!() }};")
+            as_ = ", ".join(f"&tgt_{t}[{b}][i * {d} * k..(i + 1) * {d} * k]" for b, (_, d) in enumerate(tb))
+            gas_ = ", ".join(f"&mut g{b}[i * {d} * k..(i + 1) * {d} * k]" for b, (_, d) in enumerate(tb))
+            gbs_ = ", ".join(f"&gbb[{L_}][i * {d} * k..(i + 1) * {d} * k]" for L_, d in enumerate(cb))
+            a(f"        l{t}_contract_bwd(w, species[i], {as_}, {gas_}, {gbs_});")
+            a("    }")
+            if layer.kind == "plain":
+                a(f"    {{ let mut sk: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in tb)}];")
+                for (pa, pb), wo in zip(layer.skip.paths, off["skip"][t]):
+                    d = tb[pa][1]
+                    a(f"      for i in 0..n {{ gemm_nt({d}, k, k, &gtgt[{pb}][i * {d} * k..], k, &w[{wo} + species[i] * k * k..], k, &mut sk[{pa}][i * {d} * k..], k); }}")
+                a("      gtgt = sk; }")
+            a(f"    for blk in gtgt.iter_mut() {{ for v in blk.iter_mut() {{ *v *= {f64(1.0 / layer.avg_num_neighbors)}; }} }}")
+            a(f"    tm.lap(\"l{t}.bwd.contraction\");")
+            a(f"    let mut gmsg: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in mb)}];")
+            for (pa, pb), wo in zip(layer.linear.paths, off["linear"][t]):
+                d = mb[pa][1]
+                a(f"    gemm_nt(n * {d}, k, k, &gtgt[{pb}], k, &w[{wo}..], k, &mut gmsg[{pa}], k);")
+            a(f"    tm.lap(\"l{t}.bwd.linear\");")
+            ub = _blocks(layer.linear_up.irreps_out)
+            a(f"    let mut ghup: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in ub)}];")
+            a("    {")
+            a(f"        let mut tw = vec![0.0_f64; maxdeg * {numel}];")
+            a(f"        let mut gtw = vec![0.0_f64; maxdeg * {numel}];")
+            a(f"        let mut act = vec![0.0_f64; maxdeg * L{t}_HID];")
+            a("        let mut gf = vec![0.0_f64; maxdeg * NB];")
+            a("        for i in 0..n {")
+            a("            let (e0, e1) = (offsets[i], offsets[i + 1]);")
+            a("            let m = e1 - e0;")
+            a("            if m == 0 { continue; }")
+            a(f"            l{t}_mlp_fwd(w, &fs[e0 * NB..e1 * NB], m, &mut tw[..m * {numel}], &mut act[..m * L{t}_HID]);")
+            a(f"            for v in gtw[..m * {numel}].iter_mut() {{ *v = 0.0; }}")
+            a("            for e in e0..e1 {")
+            a("                let s = sender[e] as usize;")
+            a("                let j = e - e0;")
+            a(f"                let mut twe = [0.0_f64; {numel}];")
+            a(f"                twe.copy_from_slice(&tw[j * {numel}..(j + 1) * {numel}]);")
+            a("                if !CUT_ON_FEATS { let c = tc[e]; for v in twe.iter_mut() { *v *= c; } }")
+            a(f"                let gtwe = &mut gtw[j * {numel}..(j + 1) * {numel}];")
+            xs = ", ".join(f"&hup_{t}[{b}][s * {d} * k..(s + 1) * {d} * k]" for b, (_, d) in enumerate(ub))
+            a(f"                let [{', '.join(f'gu{b}' for b in range(len(ub)))}] = &mut ghup[..] else {{ unreachable!() }};")
+            gxs = ", ".join(f"&mut gu{b}[s * {d} * k..(s + 1) * {d} * k]" for b, (_, d) in enumerate(ub))
+            gs = ", ".join(f"&gmsg[{p}][i * {d} * k..(i + 1) * {d} * k]" for p, (_, d) in enumerate(mb))
+            a(f"                l{t}_tp_bwd(&twe, gtwe, &ys[e * NSH..(e + 1) * NSH], &mut gys[e * NSH..(e + 1) * NSH], {xs}, {gxs}, {gs});")
+            a("                if !CUT_ON_FEATS {")
+            a(f"                    let raw = &tw[j * {numel}..(j + 1) * {numel}];")
+            a("                    gcut[e] += gtwe.iter().zip(raw).map(|(p, q)| p * q).sum::<f64>();")
+            a("                    let c = tc[e]; for v in gtwe.iter_mut() { *v *= c; }")
+            a("                }")
+            a("            }")
+            a(f"            for v in gf[..m * NB].iter_mut() {{ *v = 0.0; }}")
+            a(f"            l{t}_mlp_bwd(w, &act[..m * L{t}_HID], &gtw[..m * {numel}], m, &mut gf[..m * NB]);")
+            a("            for (x, y) in gfs[e0 * NB..e1 * NB].iter_mut().zip(&gf[..m * NB]) { *x += y; }")
+            a("        }")
+            a("    }")
+            a(f"    tm.lap(\"l{t}.bwd.edges\");")
+            a(f"    let mut ghn: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in ib)}];")
+            for (pa, pb), wo in zip(layer.linear_up.paths, off["linear_up"][t]):
+                d = ib[pa][1]
+                a(f"    gemm_nt(n * {d}, k, k, &ghup[{pb}], k, &w[{wo}..], k, &mut ghn[{pa}], k);")
+            if layer.kind == "residual" and layer.use_sc:
+                for (pa, pb), wo in zip(layer.skip.paths, off["skip"][t]):
+                    d = ib[pa][1]
+                    a(f"    for i in 0..n {{ gemm_nt({d}, k, k, &gh[{pb}][i * {d} * k..], k, &w[{wo} + species[i] * k * k..], k, &mut ghn[{pa}][i * {d} * k..], k); }}")
+            a("    gh = ghn;")
+            a(f"    tm.lap(\"l{t}.bwd.node_pre\");")
+        # forces
+        a("    // ================= edge vectors -> forces")
+        a("    let mut forces = vec![[0.0_f64; 3]; n];")
+        a("    let mut df = [0.0_f64; NB];")
+        a("    let mut f = [0.0_f64; NB];")
+        a("    for i in 0..n {")
+        a("        for e in offsets[i]..offsets[i + 1] {")
+        a("            let s = sender[e] as usize;")
+        a("            let v = ev[e];")
+        a("            let r = el[e];")
+        a("            let inv = 1.0 / r.max(1e-12);")
+        a("            let uu = [v[0] * inv, v[1] * inv, v[2] * inv];")
+        a("            let gu = sh_grad(uu, &gys[e * NSH..(e + 1) * NSH]);")
+        a("            let (_, du) = radial_features(r, bw, BESSEL_PREF, R_MAX, CUT_P, CUT_ON_FEATS, &mut f, Some(&mut df));")
+        a("            let mut glen = gcut[e] * du;")
+        a("            for q in 0..NB { glen += gfs[e * NB + q] * df[q]; }")
+        a("            let gv = edge_vector_grad(uu, inv, gu, glen);")
+        a("            for c in 0..3 { forces[i][c] -= gv[c]; forces[s][c] += gv[c]; }")
+        a("        }")
+        a("    }")
+        a("    tm.lap(\"forces\");")
+        a("    out.forces = Some(forces);")
+        a("    out.timings = tm.laps;")
+        a("    out")
+        a("}")
+        return "\n".join(L)
+
+    def gen_mlp(self, t: int) -> str:
+        layer = self.spec.layers[t]
+        r = layer.radial
+        offs = self.off["radial"][t]
+        dims = [r.weights[0].shape[0]] + [w.shape[1] for w in r.weights]
+        hid = dims[1:-1]
+        L = [f"const L{t}_HID: usize = {2 * sum(hid)};  // pre-activations then activations"]
+        L.append("#[allow(clippy::needless_range_loop)]")
+        L.append(f"fn l{t}_mlp_fwd(w: &[f64], f: &[f64], m: usize, out: &mut [f64], act: &mut [f64]) {{")
+        L.append(f"    // dims {dims}")
+        pos = 0
+        prev, prev_ld = "f", dims[0]
+        for li in range(len(hid)):
+            din, dout = dims[li], dims[li + 1]
+            L.append(f"    let base = m * {2 * pos};")
+            L.append(f"    for v in act[base..base + m * {2 * dout}].iter_mut() {{ *v = 0.0; }}")
+            if li == 0:
+                L.append(f"    gemm_nn(m, {dout}, {din}, f, {din}, &w[{offs[li]}..], {dout}, &mut act[base..base + m * {dout}], {dout});")
+            else:
+                pb = 2 * (pos - dims[li])
+                L.append(f"    {{ let (src, dst) = act.split_at_mut(base); let src = &src[m * {pb} + m * {din}..m * {pb} + 2 * m * {din}];")
+                L.append(f"      gemm_nn(m, {dout}, {din}, src, {din}, &w[{offs[li]}..], {dout}, &mut dst[..m * {dout}], {dout}); }}")
+            L.append(f"    {{ let (pre, post) = act[base..base + m * {2 * dout}].split_at_mut(m * {dout});")
+            L.append(f"      for (p, q) in pre.iter().zip(post.iter_mut()) {{ *q = {f64(r.act_scale)} * silu(*p); }} }}")
+            pos += dout
+        din, dout = dims[-2], dims[-1]
+        pb = 2 * (pos - din)
+        L.append(f"    for v in out.iter_mut() {{ *v = 0.0; }}")
+        L.append(f"    gemm_nn(m, {dout}, {din}, &act[m * {pb} + m * {din}..m * {pb} + 2 * m * {din}], {din}, &w[{offs[-1]}..], {dout}, out, {dout});")
+        L.append("}")
+        # backward
+        L.append("#[allow(clippy::needless_range_loop)]")
+        L.append(f"fn l{t}_mlp_bwd(w: &[f64], act: &[f64], gout: &[f64], m: usize, gf: &mut [f64]) {{")
+        maxh = max(hid)
+        L.append(f"    let mut ga = vec![0.0_f64; m * {maxh}];")
+        L.append(f"    let mut gz = vec![0.0_f64; m * {maxh}];")
+        # grad wrt last activation
+        din, dout = dims[-2], dims[-1]
+        L.append(f"    gemm_nt(m, {din}, {dout}, gout, {dout}, &w[{offs[-1]}..], {dout}, &mut ga[..m * {din}], {din});")
+        starts = []
+        p0 = 0
+        for h in hid:
+            starts.append(p0)
+            p0 += h
+        for li in range(len(hid) - 1, -1, -1):
+            h = hid[li]
+            base = 2 * starts[li]
+            L.append(f"    for q in 0..m * {h} {{ let (_, g) = silu_and_grad(act[m * {base} + q]); gz[q] = ga[q] * {f64(r.act_scale)} * g; }}")
+            din_l = dims[li]
+            if li > 0:
+                L.append(f"    for v in ga[..m * {din_l}].iter_mut() {{ *v = 0.0; }}")
+                L.append(f"    gemm_nt(m, {din_l}, {h}, &gz[..m * {h}], {h}, &w[{offs[li]}..], {h}, &mut ga[..m * {din_l}], {din_l});")
+            else:
+                L.append(f"    gemm_nt(m, {din_l}, {h}, &gz[..m * {h}], {h}, &w[{offs[li]}..], {h}, gf, {din_l});")
+        L.append("}")
+        return "\n".join(L)
+
+    def gen_readout(self, t: int) -> str:
+        ro = self.spec.readouts[t]
+        layer = self.spec.layers[t]
+        hb = _blocks(layer.hidden_irreps_out)
+        offs1 = self.off["readout1"][t]
+        L = []
+        if ro.linear2 is None:
+            ((pa, pb),) = ro.linear1.paths
+            assert hb[pa][0] == 0
+            wo = offs1[0]
+            L.append(f"fn readout_{t}_fwd(w: &[f64], h: &[Vec<f64>], n: usize, out: &mut [f64]) {{")
+            L.append(f"    {self.kdecl()}")
+            L.append(f"    let wr = &w[{wo}..{wo} + k];")
+            L.append(f"    for i in 0..n {{ out[i] += h[{pa}][i * k..(i + 1) * k].iter().zip(wr).map(|(a, b)| a * b).sum::<f64>(); }}")
+            L.append("}")
+            L.append(f"fn readout_{t}_bwd(w: &[f64], _h: &[Vec<f64>], n: usize, s: f64, gh: &mut [Vec<f64>]) {{")
+            L.append(f"    {self.kdecl()}")
+            L.append(f"    let wr = &w[{wo}..{wo} + k];")
+            L.append(f"    for i in 0..n {{ for (g, q) in gh[{pa}][i * k..(i + 1) * k].iter_mut().zip(wr) {{ *g += s * q; }} }}")
+            L.append("}")
+        else:
+            ((pa, _),) = ro.linear1.paths
+            hid = ro.linear1.irreps_out[0].mul
+            wo1 = offs1[0]
+            ((_, _),) = ro.linear2.paths
+            wo2 = self.off["readout2"][t][0]
+            L.append(f"fn readout_{t}_fwd(w: &[f64], h: &[Vec<f64>], n: usize, out: &mut [f64]) {{")
+            L.append(f"    {self.kdecl()}")
+            L.append(f"    let mut z = vec![0.0_f64; n * {hid}];")
+            L.append(f"    gemm_nn(n, {hid}, k, &h[{pa}], k, &w[{wo1}..], {hid}, &mut z, {hid});")
+            L.append(f"    for i in 0..n {{ let mut s = 0.0; for q in 0..{hid} {{ s += {f64(ro.act_scale)} * silu(z[i * {hid} + q]) * w[{wo2} + q]; }} out[i] += s; }}")
+            L.append("}")
+            L.append(f"fn readout_{t}_bwd(w: &[f64], h: &[Vec<f64>], n: usize, s: f64, gh: &mut [Vec<f64>]) {{")
+            L.append(f"    {self.kdecl()}")
+            L.append(f"    let mut z = vec![0.0_f64; n * {hid}];")
+            L.append(f"    gemm_nn(n, {hid}, k, &h[{pa}], k, &w[{wo1}..], {hid}, &mut z, {hid});")
+            L.append(f"    for q in 0..n * {hid} {{ let (_, g) = silu_and_grad(z[q]); z[q] = s * w[{wo2} + q % {hid}] * {f64(ro.act_scale)} * g; }}")
+            L.append(f"    gemm_nt(n, k, {hid}, &z, {hid}, &w[{wo1}..], {hid}, &mut gh[{pa}], k);")
+            L.append("}")
+        return "\n".join(L)
+
+    def generate(self) -> str:
+        spec = self.spec
+        sh_code, nsh = self.gen_sh()
+        parts = [
+            f"// @generated by mace-codegen (kernel) from `{spec.name}`. Do not edit.",
+            f"// const_dims={self.const_dims} unroll={self.unroll}",
+            "use crate::kern::*;",
+            "",
+            f"const K_: usize = {self.K};",
+            f"const NB: usize = {spec.bessel_weights.size};",
+            f"const NSH: usize = {nsh};",
+            f"const R_MAX: f64 = {f64(spec.r_max)};",
+            f"const CUT_P: i32 = {spec.cutoff_p};",
+            f"const CUT_ON_FEATS: bool = {str(spec.cutoff_on_features).lower()};",
+            f"const BESSEL_PREF: f64 = {f64(spec.bessel_prefactor)};",
+            f"const BESSEL_OFF: usize = {self.off['bessel']};",
+            f"const E0_OFF: usize = {self.off['e0']};",
+            f"const EMB_OFF: usize = {self.off['embedding']};",
+            "",
+            sh_code,
+            "",
+        ]
+        for t in range(len(spec.layers)):
+            parts += [self.gen_mlp(t), "", self.gen_tp(t), "", self.gen_contraction(t), "", self.gen_readout(t), ""]
+        parts.append(self.gen_compute())
+        stats = {
+            "contraction_terms": [T.n_terms for T in self.terms],
+            "monomials": [len(T.monos) for T in self.terms],
+            "dropped_rel": max(T.dropped for T in self.terms),
+        }
+        parts.insert(2, f"// stats: {stats}")
+        return "\n".join(parts) + "\n"
+
+
+def contraction_dense_equivalent(layer: S.Layer):
+    """For tests: rebuild the symmetrised dense U from the term list."""
+    T = Terms(layer)
+    out = []
+    for c, per_m in zip(layer.contractions, T.outputs):
+        us = [np.zeros_like(u) for u in c.u]
+        for M, groups in enumerate(per_m):
+            for nu, kk, terms in groups:
+                for mi, v in terms:
+                    ii = T.monos[mi]
+                    perms = set(itertools.permutations(ii))
+                    for p in perms:
+                        us[nu - 1][(M,) + p + (kk,)] += v / len(perms)
+        out.append(us)
+    return out

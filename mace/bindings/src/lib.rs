@@ -42,6 +42,7 @@ fn output_dict(py: Python<'_>, out: mace_runtime::Output) -> PyResult<Bound<'_, 
     d.set_item("node_energy", out.node_energy)?;
     d.set_item("forces", out.forces.map(|f| f.into_iter().flatten().collect::<Vec<f64>>()))?;
     d.set_item("n_edges", out.n_edges)?;
+    d.set_item("timings", out.timings)?;
     Ok(d)
 }
 
@@ -89,6 +90,29 @@ impl Model {
         let w = (self.entry.weights)();
         let f = py.detach(|| generic::forward(d, w, &pos, &species, &edges, &sh));
         Ok((f.energy, f.node_energy))
+    }
+
+    /// Neighbour list + the generated, model-specialised kernel. Same
+    /// result dict as `compute_generic`, plus `timings` (seconds).
+    #[pyo3(signature = (positions, numbers, cell, pbc, forces=true, threads=1))]
+    #[allow(clippy::too_many_arguments)]
+    fn compute<'py>(
+        &self,
+        py: Python<'py>,
+        positions: &Bound<'py, PyAny>,
+        numbers: Vec<u32>,
+        cell: Vec<f64>,
+        pbc: [bool; 3],
+        forces: bool,
+        threads: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let _ = threads;
+        let pos = vec3(py, positions, "positions")?;
+        let cell = cell3(cell)?;
+        let out = py
+            .detach(|| mace_runtime::compute(self.entry, &mace_runtime::System { positions: &pos, numbers: &numbers, cell, pbc }, forces))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        output_dict(py, out)
     }
 
     /// Full pipeline (Rust neighbour list + generic engine) as a dict with

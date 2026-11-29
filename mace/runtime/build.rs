@@ -31,8 +31,13 @@ fn main() {
         let m = name.replace(['-', '.'], "_");
         println!("cargo:rerun-if-changed={}", path.join("model.rs").display());
         println!("cargo:rerun-if-changed={}", path.join("weights.bin").display());
-        src.push_str(&format!("#[allow(clippy::all, dead_code)]\npub mod {m} {{ include!({:?}); }}\n", path.join("model.rs")));
-        table.push_str(&format!("    ModelEntry {{ name: {name:?}, desc: &{m}::MODEL, weights: {m}::weights }},\n"));
+        println!("cargo:rerun-if-changed={}", path.join("kernel.rs").display());
+        src.push_str(&format!(
+            "#[allow(clippy::all, dead_code)]\npub mod {m} {{\n    include!({:?});\n    #[allow(unused, clippy::all, non_snake_case)]\n    pub mod kernel {{ include!({:?}); }}\n}}\n",
+            path.join("model.rs"),
+            path.join("kernel.rs")
+        ));
+        table.push_str(&format!("    ModelEntry {{ name: {name:?}, desc: &{m}::MODEL, weights: {m}::weights, kernel: {m}::kernel::compute }},\n"));
     }
     table.push_str("];\n");
     src.push_str(&table);

@@ -13,13 +13,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+GEN_OPTS: dict = {}
+
+
 def _generate(model_path: Path, name: str, out: Path, save_spec: bool = True):
     from . import rustgen, spec as specmod
     from .extract import extract
     from .torchref import load_model
 
     spec = extract(load_model(model_path), name=name)
-    target = rustgen.generate(spec, out / name)
+    target = rustgen.generate(spec, out / name, **GEN_OPTS)
     if save_spec:
         specmod.save_spec(spec, target / "spec.npz")
     print(f"{name}: {target}")
@@ -37,7 +40,11 @@ def main(argv=None):
     t.add_argument("--out", type=Path, default=ROOT / "generated")
     t.add_argument("--foundation", action="store_true", help="also the downloaded foundation models")
     t.add_argument("--models-dir", type=Path, default=ROOT / "models")
+    for p in (g, t):
+        p.add_argument("--no-const-dims", action="store_true", help="read the channel count at run time")
+        p.add_argument("--no-unroll", action="store_true", help="table-driven contraction instead of straight-line code")
     args = ap.parse_args(argv)
+    GEN_OPTS.update(const_dims=not args.no_const_dims, unroll=not args.no_unroll)
 
     if args.cmd == "generate":
         _generate(args.model, args.name, args.out)

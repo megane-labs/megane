@@ -7,13 +7,18 @@
 
 pub mod desc;
 pub mod generic;
+pub mod kern;
 pub mod neighbor;
+
+/// Signature of a generated kernel's `compute`.
+pub type KernelFn = fn(&[f64], &[[f64; 3]], &[usize], &[usize], &[u32], &[[f64; 3]], bool) -> kern::KernelOut;
 
 /// A generated model compiled into this build.
 pub struct ModelEntry {
     pub name: &'static str,
     pub desc: &'static desc::ModelDesc,
     pub weights: fn() -> &'static [f64],
+    pub kernel: KernelFn,
 }
 
 pub mod models {
@@ -58,6 +63,7 @@ pub fn species(desc: &desc::ModelDesc, numbers: &[u32]) -> Result<Vec<usize>, Er
 pub struct Output {
     pub energy: f64,
     pub interaction_energy: f64,
+    pub timings: Vec<(&'static str, f64)>,
     pub node_energy: Vec<f64>,
     pub forces: Option<Vec<[f64; 3]>>,
     pub n_edges: usize,
@@ -75,5 +81,23 @@ pub fn compute_generic(entry: &ModelEntry, sys: &System, forces: bool) -> Result
     let shifts = neighbor::shifts(&edges, &sys.cell);
     let f = generic::forward(d, w, sys.positions, &sp, &edges, &shifts);
     let forces = forces.then(|| generic::backward(d, w, sys.positions, &sp, &edges, &f));
-    Ok(Output { energy: f.energy, interaction_energy: f.interaction_energy, node_energy: f.node_energy, forces, n_edges: edges.len() })
+    Ok(Output { energy: f.energy, interaction_energy: f.interaction_energy, node_energy: f.node_energy, forces, n_edges: edges.len(), timings: Vec::new() })
+}
+
+/// Neighbour list + generated (specialised) kernel.
+pub fn compute(entry: &ModelEntry, sys: &System, forces: bool) -> Result<Output, Error> {
+    if sys.positions.len() != sys.numbers.len() {
+        return Err(Error::Shape("positions and numbers differ in length"));
+    }
+    let d = entry.desc;
+    let w = (entry.weights)();
+    let sp = species(d, sys.numbers)?;
+    let mut tm = kern::Timer::new();
+    let edges = neighbor::build(sys.positions, &sys.cell, sys.pbc, d.r_max);
+    let shifts = neighbor::shifts(&edges, &sys.cell);
+    tm.lap("neighbor_list");
+    let k = (entry.kernel)(w, sys.positions, &sp, &edges.offsets, &edges.sender, &shifts, forces);
+    let mut timings = tm.laps;
+    timings.extend(k.timings);
+    Ok(Output { energy: k.energy, interaction_energy: k.interaction_energy, node_energy: k.node_energy, forces: k.forces, n_edges: edges.len(), timings })
 }
