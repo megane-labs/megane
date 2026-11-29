@@ -1,0 +1,94 @@
+# Phase 4: optimisations, one at a time
+
+Every step below was measured with `bench/run_step.py` (fresh process per
+model, best of 3 steps after one warm-up, energy + forces, f64, one
+thread, neighbour list included) on the same machine: 4-core Intel Xeon
+@ 2.30 GHz (AVX-512F/DQ/BW/VL, FMA), Linux VM. System: periodic water box,
+192 atoms (`systems.water_box(64, seed=0)`). Raw rows: `bench/out/steps.jsonl`.
+Correctness after every step: `tests/test_phase4_kernel.py` (energy vs
+torch < 1e-10 relative, forces < 1e-8 eV/Å, and vs the generic engine
+< 1e-12) for every test model, under each instruction set the step touches.
+
+mace-torch 0.3.17 (CPU, f64, graph built outside the timed region) for
+reference: OFF23-small 1.25 s, MP-0 small 3.40 s, MP-0 medium 8.77 s on
+1 thread; 0.42 / 1.21 / 3.41 s on 4 threads.
+
+| step | OFF23 small | MP-0 small | MP-0 medium |
+| ---- | ----------- | ---------- | ----------- |
+| S0 generic engine (Phase 2/3) | 1269 ms | 3578 ms | 6067 ms |
+| S1 specialised kernel: only non-zero U / CG entries, unrolled | 561 | 2125 | 2496 |
+| S2 + constant dimensions | 574 | 2163 | 2440 |
+| S3 + explicit SIMD, AVX-512 (run-time dispatch) | 179 | 693 | 627 |
+| S3 … same build forced to AVX2 | 182 | 918 | 851 |
+| S3 … same build forced to the scalar path | 415 | 1775 | 1771 |
+| S3b + subnormal weights flushed to zero | 177 | 389 | 644 |
+| S3c + vectorised exp / SiLU | 120 | 335 | 510 |
+
+## S1: specialised kernel (`codegen/mace_codegen/kernelgen.py`)
+
+* Layout: every irreps block of every per-node array is its own
+  `[N][2l+1][K]` array (block-major, channel-minor). All equivariant linear
+  maps become GEMMs over `N(2l+1)` rows and e3nn's `reshape_irreps`
+  disappears.
+* conv_tp: per path only the non-zero CG entries (20–33 % of the dense
+  `(2l1+1)(2l2+1)(2l3+1)` tensor), contracted with Y first into a small
+  `G[m1][m3]` per edge, then one pass over the channels.
+* Symmetric contraction: the U tensors are **not** symmetric in their `i`
+  indices (max asymmetry 0.67), but only their symmetric part contributes
+  (`A ⊗ A ⊗ A` is symmetric), so the generator sums U over the permutations
+  of each sorted index tuple and keeps the non-zero results: for the
+  `0e+1o+2e+3o → 0e` contraction 276 terms over 77 monomials instead of the
+  dense 94 208 entries (`L = 1`: ~1 700 terms over 290 monomials instead of
+  626 688). Terms below 1e-13 of the tensor's largest entry are dropped
+  (largest dropped: 8.9e-16 relative — rounding noise of the symmetrisation).
+  Coefficients are literals in the code; channels are processed 8 at a time.
+
+Gain 1.7–2.4x. The rest of the time was the radial MLP and the scalar
+`gemm_nt` of the backward pass (70 % for MP-0 medium).
+
+## S2: constant dimensions
+
+`const K_` instead of a `black_box`ed run-time value: no measurable change
+(±2 %, within noise). The code was bound by the scalar GEMM loops, whose
+trip counts were already loop-invariant. Kept because S3 relies on it.
+
+## S3: explicit SIMD with run-time dispatch (`runtime/src/simd.rs`)
+
+`Isa` trait with `Scalar`, `Avx2` (+FMA) and `Avx512` implementations
+(`std::arch`); every function of the generated kernel is expanded once per
+ISA by a `macro_rules!` body with the matching `#[target_feature]`, and
+`compute` dispatches on `is_x86_feature_detected!` (cached;
+`MACE_RS_ISA=scalar|avx2|avx512` overrides). The radial MLP and all node
+linears use a register-blocked GEMM (AVX-512: 8 rows × 16 columns, AVX2:
+4 × 8); the backward pass multiplies by transposed copies of the weights
+built once at first use (`WT_REGIONS`), so every GEMM is `A·B` with a
+contiguous inner loop. The TP loops over channels with vectors, the
+contraction works on 8-lane chunks (one zmm / two ymm).
+
+AVX-512 is 2.4–3.9x faster than S2; on OFF23 small AVX2 is as fast as
+AVX-512 (its GEMMs are smaller and it is bound by scalar `exp`, see S3c).
+
+## S3b: subnormal weights (found while profiling S3)
+
+MP-0 small spent 272 ms (38 %) in one 6-MFLOP GEMM. Its checkpoint holds
+**305 800 subnormal float64 weights** (down to 5.9e-320) in the interaction
+`linear` layers; every FMA with a subnormal operand takes a microcode
+assist. Their contribution is ~1e-308 relative to O(1) sums, i.e. not
+representable in a double-precision result, so the generator now writes
+them as 0 into the weight blob (count recorded in `model.rs`;
+`MACE_CODEGEN_KEEP_SUBNORMALS=1` keeps them for the A/B). Changing the
+FPU's flush-to-zero mode instead was rejected: altering MXCSR behind LLVM's
+back is unsound in Rust and would leak into the caller's thread.
+MP-0 medium and OFF23 small have none. mace-torch evaluates the same
+subnormal weights; that its MP-0 small is slower than one would expect
+from its size may have the same cause (not verified).
+
+## S3c: vectorised exp / SiLU
+
+The radial MLP evaluates SiLU (and its derivative) ~1 150 times per edge
+(3 hidden layers × 64 × (forward + recomputed forward + backward) × 2
+layers). `Isa::exp` reduces by `ln 2`, evaluates the Taylor series to
+degree 13 on `|r| ≤ ln2/2` (truncation < 5e-18) and scales by `2^n`
+(`vscalefpd` on AVX-512, exponent bits on AVX2); measured error vs libm on
+[-40, 40]: < 1e-15 relative (`simd::tests::vector_exp_is_accurate`). The
+scalar path keeps libm. Gain 1.15–1.5x.

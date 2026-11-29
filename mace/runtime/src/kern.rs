@@ -204,3 +204,21 @@ pub fn prod_rule(gm: &mut [Chunk], idx: usize, pre: usize, last: usize, mono: &[
         gm[last][i] += g[i] * p[i];
     }
 }
+
+/// Copy of the matrices listed in `regions` (src, rows, cols, count, dst),
+/// each transposed, so that every backward GEMM is a plain `A . B`.
+pub fn build_transposed(w: &[f64], regions: &[(usize, usize, usize, usize, usize)], len: usize) -> Vec<f64> {
+    let mut out = vec![0.0; len];
+    for &(src, rows, cols, count, dst) in regions {
+        for c in 0..count {
+            let s = &w[src + c * rows * cols..src + (c + 1) * rows * cols];
+            let d = &mut out[dst + c * rows * cols..dst + (c + 1) * rows * cols];
+            for i in 0..rows {
+                for j in 0..cols {
+                    d[j * rows + i] = s[i * cols + j];
+                }
+            }
+        }
+    }
+    out
+}

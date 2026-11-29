@@ -9,6 +9,7 @@ pub mod desc;
 pub mod generic;
 pub mod kern;
 pub mod neighbor;
+pub mod simd;
 
 /// Signature of a generated kernel's `compute`.
 pub type KernelFn = fn(&[f64], &[[f64; 3]], &[usize], &[usize], &[u32], &[[f64; 3]], bool) -> kern::KernelOut;

@@ -108,6 +108,8 @@ class KernelGen:
         self.K = _model_k(spec)
         self.lines: list[str] = []
         self.terms = [Terms(layer) for layer in spec.layers]
+        self.tr: dict = {}
+        self.wt_len = 0
 
     # -- small helpers -------------------------------------------------
     def kdecl(self) -> str:
@@ -206,6 +208,16 @@ class KernelGen:
         return "\n".join(fwd + [""] + bwd), nsh
 
     # -- tensor product ---------------------------------------------------
+    # -- transposed copies of matrices used by the backward pass ----------
+    def T(self, src_off: int, rows: int, cols: int, count: int = 1) -> int:
+        """Offset in `wt` of the transpose of `count` [rows x cols] matrices."""
+        key = (src_off, rows, cols, count)
+        if key not in self.tr:
+            self.tr[key] = self.wt_len
+            self.wt_len += rows * cols * count
+        return self.tr[key]
+
+    # -- tensor product ---------------------------------------------------
     def gen_tp(self, t: int) -> str:
         layer = self.spec.layers[t]
         tp = layer.tp
@@ -216,16 +228,18 @@ class KernelGen:
         sig_o = ", ".join(f"o{p}: &mut [f64]" for p in range(n_out))
         sig_g = ", ".join(f"g{p}: &[f64]" for p in range(n_out))
         fwd = [
-            "#[inline(always)]",
+            "$(#[$m])*",
             "#[allow(clippy::too_many_arguments, unused_variables)]",
-            f"fn l{t}_tp_fwd(tw: &[f64], y: &[f64], {sig_x}, {sig_o}) {{",
+            f"unsafe fn l{t}_tp_fwd(tw: &[f64], y: &[f64], {sig_x}, {sig_o}) {{",
             f"    {self.kdecl()}",
+            "    let wd = I::W;",
         ]
         bwd = [
-            "#[inline(always)]",
+            "$(#[$m])*",
             "#[allow(clippy::too_many_arguments, unused_variables, unused_mut)]",
-            f"fn l{t}_tp_bwd(tw: &[f64], gtw: &mut [f64], y: &[f64], gy: &mut [f64], {sig_x}, {sig_gx}, {sig_g}) {{",
+            f"unsafe fn l{t}_tp_bwd(tw: &[f64], gtw: &mut [f64], y: &[f64], gy: &mut [f64], {sig_x}, {sig_gx}, {sig_g}) {{",
             f"    {self.kdecl()}",
+            "    let wd = I::W;",
         ]
         off2 = S.irreps_offsets(tp.irreps_in2)
         for pi, p in enumerate(tp.paths):
@@ -234,55 +248,81 @@ class KernelGen:
             cg = p.cg
             scale = float(np.max(np.abs(cg)))
             nzs = [(a, b, c, float(cg[a, b, c])) for a in range(d1) for b in range(d2) for c in range(d3) if abs(cg[a, b, c]) > 1e-14 * scale]
-            # G[m1][m3] = sum_m2 cg[m1,m2,m3] y[m2]
             g_expr = defaultdict(list)
             for a, b, c, v in nzs:
                 g_expr[(a, c)].append(f"{f64(v)} * y[{off2[p.i_in2] + b}]")
             pairs = sorted(g_expr)
-            gdefs = [f"    let g_{a}_{c} = {' + '.join(e)};" for (a, c), e in sorted(g_expr.items())]
+            gdefs = [f"        let g_{a}_{c} = I::splat({' + '.join(g_expr[(a, c)])});" for (a, c) in pairs]
             woff = p.weight_offset
+            head = [
+                f"        let w = &tw[{woff}..{woff} + k];",
+                f"        let x = &x{p.i_in1}[..{d1} * k];",
+            ]
             fwd.append(f"    // path {pi}: {i1} x {i2} -> {io}, {len(nzs)} non-zero CG")
             fwd.append("    {")
-            fwd += ["    " + s for s in gdefs]
-            fwd.append(f"        let w = &tw[{woff}..{woff} + k];")
-            fwd.append(f"        let x = &x{p.i_in1}[..{d1} * k];")
+            fwd += gdefs + head
             fwd.append(f"        let o = &mut o{p.i_out}[..{d3} * k];")
+            fwd.append("        let (wp, xp, op) = (w.as_ptr(), x.as_ptr(), o.as_mut_ptr());")
+            fwd.append("        let mut u = 0;")
+            fwd.append("        while u < k {")
+            fwd.append("            let wv = I::load(wp.add(u));")
+            for a in range(d1):
+                fwd.append(f"            let xa{a} = I::load(xp.add({a} * k + u));")
             for c in range(d3):
-                terms = [f"g_{a}_{c} * x[{a} * k + u]" for a in range(d1) if (a, c) in g_expr]
+                terms = [a for a in range(d1) if (a, c) in g_expr]
                 if not terms:
                     continue
-                fwd.append(f"        for u in 0..k {{ o[{c} * k + u] += w[u] * ({' + '.join(terms)}); }}")
+                expr = f"I::mul(g_{terms[0]}_{c}, xa{terms[0]})"
+                for a in terms[1:]:
+                    expr = f"I::fma(g_{a}_{c}, xa{a}, {expr})"
+                fwd.append(f"            {{ let q = op.add({c} * k + u); I::store(q, I::fma(wv, {expr}, I::load(q))); }}")
+            fwd.append("            u += wd;")
+            fwd.append("        }")
             fwd.append("    }")
             # backward
             bwd.append(f"    // path {pi}: {i1} x {i2} -> {io}")
             bwd.append("    {")
-            bwd += ["    " + s for s in gdefs]
-            for a, c in pairs:
-                bwd.append(f"        let mut q_{a}_{c} = 0.0_f64;")
-            bwd.append(f"        let w = &tw[{woff}..{woff} + k];")
+            bwd += gdefs + head
             bwd.append(f"        let gw = &mut gtw[{woff}..{woff} + k];")
-            bwd.append(f"        let x = &x{p.i_in1}[..{d1} * k];")
             bwd.append(f"        let gx = &mut gx{p.i_in1}[..{d1} * k];")
             bwd.append(f"        let g = &g{p.i_out}[..{d3} * k];")
-            bwd.append("        for u in 0..k {")
-            for a in range(d1):
-                bwd.append(f"            let xa{a} = x[{a} * k + u];")
-            for c in range(d3):
-                bwd.append(f"            let gc{c} = g[{c} * k + u];")
-            bwd.append("            let wu = w[u];")
-            gw_terms = []
-            for c in range(d3):
-                terms = [f"g_{a}_{c} * xa{a}" for a in range(d1) if (a, c) in g_expr]
-                if terms:
-                    gw_terms.append(f"gc{c} * ({' + '.join(terms)})")
-            bwd.append(f"            gw[u] += {' + '.join(gw_terms)};")
-            for a in range(d1):
-                terms = [f"g_{a}_{c} * gc{c}" for c in range(d3) if (a, c) in g_expr]
-                if terms:
-                    bwd.append(f"            gx[{a} * k + u] += wu * ({' + '.join(terms)});")
+            bwd.append("        let (wp, xp, gwp, gxp, gp) = (w.as_ptr(), x.as_ptr(), gw.as_mut_ptr(), gx.as_mut_ptr(), g.as_ptr());")
             for a, c in pairs:
-                bwd.append(f"            q_{a}_{c} += wu * xa{a} * gc{c};")
+                bwd.append(f"        let mut q_{a}_{c} = I::zero();")
+            bwd.append("        let mut u = 0;")
+            bwd.append("        while u < k {")
+            bwd.append("            let wv = I::load(wp.add(u));")
+            for a in range(d1):
+                bwd.append(f"            let xa{a} = I::load(xp.add({a} * k + u));")
+            for c in range(d3):
+                bwd.append(f"            let gc{c} = I::load(gp.add({c} * k + u));")
+            # gw += sum_c g_c * (sum_a G_ac x_a)
+            gw_expr = "I::load(gwp.add(u))"
+            for c in range(d3):
+                terms = [a for a in range(d1) if (a, c) in g_expr]
+                if not terms:
+                    continue
+                t_expr = f"I::mul(g_{terms[0]}_{c}, xa{terms[0]})"
+                for a in terms[1:]:
+                    t_expr = f"I::fma(g_{a}_{c}, xa{a}, {t_expr})"
+                gw_expr = f"I::fma(gc{c}, {t_expr}, {gw_expr})"
+            bwd.append(f"            I::store(gwp.add(u), {gw_expr});")
+            for a in range(d1):
+                terms = [c for c in range(d3) if (a, c) in g_expr]
+                if not terms:
+                    continue
+                s_expr = f"I::mul(g_{a}_{terms[0]}, gc{terms[0]})"
+                for c in terms[1:]:
+                    s_expr = f"I::fma(g_{a}_{c}, gc{c}, {s_expr})"
+                bwd.append(f"            {{ let q = gxp.add({a} * k + u); I::store(q, I::fma(wv, {s_expr}, I::load(q))); }}")
+            for a in sorted({a for a, _ in pairs}):
+                bwd.append(f"            let wx{a} = I::mul(wv, xa{a});")
+            for a, c in pairs:
+                bwd.append(f"            q_{a}_{c} = I::fma(wx{a}, gc{c}, q_{a}_{c});")
+            bwd.append("            u += wd;")
             bwd.append("        }")
+            for a, c in pairs:
+                bwd.append(f"        let q_{a}_{c} = I::hsum(q_{a}_{c});")
             gy_terms = defaultdict(list)
             for a, b, c, v in nzs:
                 gy_terms[off2[p.i_in2] + b].append(f"{f64(v)} * q_{a}_{c}")
@@ -294,17 +334,17 @@ class KernelGen:
         return "\n".join(fwd + [""] + bwd)
 
     # -- symmetric contraction -------------------------------------------
-    def gen_contraction(self, t: int) -> str:
+    def gen_contraction(self, t: int) -> tuple[str, str]:
+        """Returns (module-level statics, macro-body functions)."""
         layer = self.spec.layers[t]
         T = self.terms[t]
         tgt = layer.target_irreps
-        ell_map = []  # ell -> (block, m)
+        ell_map = []
         for b, ir in enumerate(tgt):
             for m in range(2 * ir.l + 1):
                 ell_map.append((b, m))
         nmono = len(T.monos)
         nb_out = len(layer.contractions)
-        # weight offsets per (L, nu): [n_elem][np][K]
         woffs = self.off["contraction_w"][t]
         np_of = [[u.shape[-1] for u in c.u] for c in layer.contractions]
         sig_a = ", ".join(f"a{b}: &[f64]" for b in range(len(tgt)))
@@ -312,97 +352,197 @@ class KernelGen:
         sig_b = ", ".join(f"b{L}: &mut [f64]" for L in range(nb_out))
         sig_gb = ", ".join(f"gb{L}: &[f64]" for L in range(nb_out))
         C = CHUNK
+        maxw = max(woffs[L][nu - 1] + self.spec.n_elem * np_of[L][nu - 1] * self.K for L in range(nb_out) for nu in range(1, len(np_of[L]) + 1))
 
         def mono_code(prefix):
             out = []
             for j, (b, m) in enumerate(ell_map):
-                out.append(f"{prefix}let mut v = [0.0_f64; {C}]; v.copy_from_slice(&a{b}[{m} * k + c0..{m} * k + c0 + {C}]); mono[{j}] = v;")
+                out.append(f"{prefix}mono[{j}] = I::cload(a{b}[{m} * k + c0..][..{C}].as_ptr());")
             for idx in range(T.n_ell, nmono):
                 ii = T.monos[idx]
                 pre = T.index[ii[:-1]]
-                out.append(f"{prefix}mono[{idx}] = mul(&mono[{pre}], &mono[{ii[-1]}]);")
+                out.append(f"{prefix}mono[{idx}] = I::cmul(mono[{pre}], mono[{ii[-1]}]);")
             return out
 
-        fwd = [
-            "#[inline(always)]",
-            "#[allow(clippy::too_many_arguments, unused_variables)]",
-            f"fn l{t}_contract_fwd(w: &[f64], e: usize, {sig_a}, {sig_b}) {{",
+        head = [
             f"    {self.kdecl()}",
-            f"    let mut mono = [[0.0_f64; {C}]; {nmono}];",
+            f"    assert!(w.len() >= {maxw});",
+            "    let wq = w.as_ptr();",
+        ]
+        fwd = [
+            "$(#[$m])*",
+            "#[allow(clippy::too_many_arguments, unused_variables)]",
+            f"unsafe fn l{t}_contract_fwd(w: &[f64], e: usize, {sig_a}, {sig_b}) {{",
+            *head,
+            f"    let mut mono = [I::czero(); {nmono}];",
             f"    for c0 in (0..k).step_by({C}) {{",
         ]
         fwd += mono_code("        ")
         bwd = [
-            "#[inline(always)]",
+            "$(#[$m])*",
             "#[allow(clippy::too_many_arguments, unused_variables)]",
-            f"fn l{t}_contract_bwd(w: &[f64], e: usize, {sig_a}, {sig_ga}, {sig_gb}) {{",
-            f"    {self.kdecl()}",
-            f"    let mut mono = [[0.0_f64; {C}]; {nmono}];",
-            f"    let mut gm = [[0.0_f64; {C}]; {nmono}];",
+            f"unsafe fn l{t}_contract_bwd(w: &[f64], e: usize, {sig_a}, {sig_ga}, {sig_gb}) {{",
+            *head,
+            f"    let mut mono = [I::czero(); {nmono}];",
+            f"    let mut gm = [I::czero(); {nmono}];",
             f"    for c0 in (0..k).step_by({C}) {{",
         ]
         bwd += mono_code("        ")
-        bwd.append(f"        for g in gm.iter_mut() {{ *g = [0.0; {C}]; }}")
-        tables = []
+        bwd.append("        for g in gm.iter_mut() { *g = I::czero(); }")
+        statics = []
         for L, per_m in enumerate(T.outputs):
             for M, groups in enumerate(per_m):
                 fwd.append(f"        // output L{L} M{M}")
-                fwd.append(f"        let mut acc = [0.0_f64; {C}];")
-                bwd.append(f"        let gbv: [f64; {C}] = gb{L}[{M} * k + c0..{M} * k + c0 + {C}].try_into().unwrap();")
+                fwd.append("        let mut acc = I::czero();")
+                bwd.append(f"        let gbv = I::cload(gb{L}[{M} * k + c0..][..{C}].as_ptr());")
                 for nu, kk, terms in groups:
                     npar = np_of[L][nu - 1]
-                    wexpr = f"&w[{woffs[L][nu - 1]} + (e * {npar} + {kk}) * k + c0..][..{C}]"
+                    wexpr = f"I::cload(wq.add({woffs[L][nu - 1]} + (e * {npar} + {kk}) * k + c0))"
                     if self.unroll:
                         fwd.append("        {")
-                        fwd.append(f"            let mut p = [0.0_f64; {C}];")
+                        fwd.append("            let mut p = I::czero();")
                         for mi, v in terms:
-                            fwd.append(f"            axpy(&mut p, {f64(v)}, &mono[{mi}]);")
-                        fwd.append(f"            fma_acc(&mut acc, &p, {wexpr});")
+                            fwd.append(f"            p = I::caxpy(p, {f64(v)}, mono[{mi}]);")
+                        fwd.append(f"            acc = I::cfma(acc, p, {wexpr});")
                         fwd.append("        }")
                         bwd.append("        {")
-                        bwd.append(f"            let gp = mul_slice(&gbv, {wexpr});")
+                        bwd.append(f"            let gp = I::cmul(gbv, {wexpr});")
                         for mi, v in terms:
-                            bwd.append(f"            axpy(&mut gm[{mi}], {f64(v)}, &gp);")
+                            bwd.append(f"            gm[{mi}] = I::caxpy(gm[{mi}], {f64(v)}, gp);")
                         bwd.append("        }")
                     else:
-                        name = f"L{t}_T{len(tables)}"
-                        tables.append(
-                            f"static {name}: [(u16, f64); {len(terms)}] = [" + ", ".join(f"({mi}, {f64(v)})" for mi, v in terms) + "];"
-                        )
+                        name = f"L{t}_T{len(statics)}"
+                        statics.append(f"static {name}: [(u16, f64); {len(terms)}] = [" + ", ".join(f"({mi}, {f64(v)})" for mi, v in terms) + "];")
                         fwd.append("        {")
-                        fwd.append(f"            let mut p = [0.0_f64; {C}];")
-                        fwd.append(f"            for &(mi, v) in {name}.iter() {{ axpy(&mut p, v, &mono[mi as usize]); }}")
-                        fwd.append(f"            fma_acc(&mut acc, &p, {wexpr});")
+                        fwd.append("            let mut p = I::czero();")
+                        fwd.append(f"            for &(mi, v) in {name}.iter() {{ p = I::caxpy(p, v, mono[mi as usize]); }}")
+                        fwd.append(f"            acc = I::cfma(acc, p, {wexpr});")
                         fwd.append("        }")
                         bwd.append("        {")
-                        bwd.append(f"            let gp = mul_slice(&gbv, {wexpr});")
-                        bwd.append(f"            for &(mi, v) in {name}.iter() {{ axpy(&mut gm[mi as usize], v, &gp); }}")
+                        bwd.append(f"            let gp = I::cmul(gbv, {wexpr});")
+                        bwd.append(f"            for &(mi, v) in {name}.iter() {{ let g = &mut gm[mi as usize]; *g = I::caxpy(*g, v, gp); }}")
                         bwd.append("        }")
-                fwd.append(f"        b{L}[{M} * k + c0..{M} * k + c0 + {C}].copy_from_slice(&acc);")
-        # product rule, highest degree first
+                fwd.append(f"        I::cstore(b{L}[{M} * k + c0..][..{C}].as_mut_ptr(), acc);")
         for idx in range(nmono - 1, T.n_ell - 1, -1):
             ii = T.monos[idx]
             pre = T.index[ii[:-1]]
             last = ii[-1]
-            bwd.append(f"        prod_rule(&mut gm, {idx}, {pre}, {last}, &mono);")
+            bwd.append(f"        {{ let g = gm[{idx}]; gm[{pre}] = I::cfma(gm[{pre}], g, mono[{last}]); gm[{last}] = I::cfma(gm[{last}], g, mono[{pre}]); }}")
         for j, (b, m) in enumerate(ell_map):
-            bwd.append(f"        add_slice(&mut ga{b}[{m} * k + c0..{m} * k + c0 + {C}], &gm[{j}]);")
+            bwd.append(f"        {{ let q = ga{b}[{m} * k + c0..][..{C}].as_mut_ptr(); I::cstore(q, I::cadd(I::cload(q), gm[{j}])); }}")
         fwd.append("    }")
         fwd.append("}")
         bwd.append("    }")
         bwd.append("}")
-        return "\n".join(tables + fwd + [""] + bwd)
+        return "\n".join(statics), "\n".join(fwd + [""] + bwd)
 
-    # -- orchestration -----------------------------------------------------
+    # -- radial MLP -------------------------------------------------------
+    def gen_mlp(self, t: int) -> tuple[str, str]:
+        layer = self.spec.layers[t]
+        r = layer.radial
+        offs = self.off["radial"][t]
+        dims = [r.weights[0].shape[0]] + [w.shape[1] for w in r.weights]
+        hid = dims[1:-1]
+        outer = f"const L{t}_HID: usize = {2 * sum(hid)};  // per edge: [pre, act] of every hidden layer"
+        L = ["$(#[$m])*", "#[allow(clippy::needless_range_loop)]"]
+        L.append(f"unsafe fn l{t}_mlp_fwd(w: &[f64], f: &[f64], m: usize, out: &mut [f64], act: &mut [f64]) {{")
+        L.append(f"    // dims {dims}")
+        pos = 0
+        for li in range(len(hid)):
+            din, dout = dims[li], dims[li + 1]
+            L.append(f"    let base = m * {2 * pos};")
+            L.append(f"    for v in act[base..base + m * {dout}].iter_mut() {{ *v = 0.0; }}")
+            if li == 0:
+                L.append(f"    gemm::<I>(m, {dout}, {din}, f, {din}, &w[{offs[li]}..], {dout}, &mut act[base..base + m * {dout}], {dout});")
+            else:
+                pb = 2 * (pos - dims[li])
+                L.append(f"    {{ let (src, dst) = act.split_at_mut(base); let src = &src[m * {pb} + m * {din}..m * {pb} + 2 * m * {din}];")
+                L.append(f"      gemm::<I>(m, {dout}, {din}, src, {din}, &w[{offs[li]}..], {dout}, &mut dst[..m * {dout}], {dout}); }}")
+            L.append(f"    {{ let (pre, post) = act[base..base + m * {2 * dout}].split_at_mut(m * {dout});")
+            L.append(f"      crate::simd::silu_scaled::<I>(pre, post, {f64(r.act_scale)}); }}")
+            pos += dout
+        din, dout = dims[-2], dims[-1]
+        pb = 2 * (pos - din)
+        L.append("    for v in out.iter_mut() { *v = 0.0; }")
+        L.append(f"    gemm::<I>(m, {dout}, {din}, &act[m * {pb} + m * {din}..m * {pb} + 2 * m * {din}], {din}, &w[{offs[-1]}..], {dout}, out, {dout});")
+        L.append("}")
+        L += ["$(#[$m])*", "#[allow(clippy::needless_range_loop)]"]
+        L.append(f"unsafe fn l{t}_mlp_bwd(w: &[f64], wt: &[f64], act: &[f64], gout: &[f64], m: usize, gf: &mut [f64]) {{")
+        maxh = max(hid)
+        L.append(f"    let mut ga = vec![0.0_f64; m * {maxh}];")
+        L.append(f"    let mut gz = vec![0.0_f64; m * {maxh}];")
+        din, dout = dims[-2], dims[-1]
+        L.append(f"    gemm::<I>(m, {din}, {dout}, gout, {dout}, &wt[{self.T(offs[-1], din, dout)}..], {din}, &mut ga[..m * {din}], {din});")
+        starts, p0 = [], 0
+        for h in hid:
+            starts.append(p0)
+            p0 += h
+        for li in range(len(hid) - 1, -1, -1):
+            h = hid[li]
+            base = 2 * starts[li]
+            L.append(f"    crate::simd::silu_grad_scaled::<I>(&act[m * {base}..m * {base} + m * {h}], &ga[..m * {h}], &mut gz[..m * {h}], {f64(r.act_scale)});")
+            din_l = dims[li]
+            tr = self.T(offs[li], din_l, h)
+            if li > 0:
+                L.append(f"    for v in ga[..m * {din_l}].iter_mut() {{ *v = 0.0; }}")
+                L.append(f"    gemm::<I>(m, {din_l}, {h}, &gz[..m * {h}], {h}, &wt[{tr}..], {din_l}, &mut ga[..m * {din_l}], {din_l});")
+            else:
+                L.append(f"    gemm::<I>(m, {din_l}, {h}, &gz[..m * {h}], {h}, &wt[{tr}..], {din_l}, gf, {din_l});")
+        L.append("}")
+        return outer, "\n".join(L)
+
+    # -- readout ----------------------------------------------------------
+    def gen_readout(self, t: int) -> str:
+        ro = self.spec.readouts[t]
+        layer = self.spec.layers[t]
+        hb = _blocks(layer.hidden_irreps_out)
+        offs1 = self.off["readout1"][t]
+        L = []
+        if ro.linear2 is None:
+            ((pa, _),) = ro.linear1.paths
+            assert hb[pa][0] == 0
+            wo = offs1[0]
+            L += ["$(#[$m])*", f"unsafe fn readout_{t}_fwd(w: &[f64], h: &[Vec<f64>], n: usize, out: &mut [f64]) {{"]
+            L.append(f"    {self.kdecl()}")
+            L.append(f"    let wr = &w[{wo}..{wo} + k];")
+            L.append(f"    for i in 0..n {{ out[i] += h[{pa}][i * k..(i + 1) * k].iter().zip(wr).map(|(a, b)| a * b).sum::<f64>(); }}")
+            L.append("}")
+            L += ["$(#[$m])*", f"unsafe fn readout_{t}_bwd(w: &[f64], _wt: &[f64], _h: &[Vec<f64>], n: usize, s: f64, gh: &mut [Vec<f64>]) {{"]
+            L.append(f"    {self.kdecl()}")
+            L.append(f"    let wr = &w[{wo}..{wo} + k];")
+            L.append(f"    for i in 0..n {{ for (g, q) in gh[{pa}][i * k..(i + 1) * k].iter_mut().zip(wr) {{ *g += s * q; }} }}")
+            L.append("}")
+        else:
+            ((pa, _),) = ro.linear1.paths
+            hid = ro.linear1.irreps_out[0].mul
+            wo1 = offs1[0]
+            wo2 = self.off["readout2"][t][0]
+            L += ["$(#[$m])*", f"unsafe fn readout_{t}_fwd(w: &[f64], h: &[Vec<f64>], n: usize, out: &mut [f64]) {{"]
+            L.append(f"    {self.kdecl()}")
+            L.append(f"    let mut z = vec![0.0_f64; n * {hid}];")
+            L.append(f"    gemm::<I>(n, {hid}, k, &h[{pa}], k, &w[{wo1}..], {hid}, &mut z, {hid});")
+            L.append(f"    for i in 0..n {{ let mut s = 0.0; for q in 0..{hid} {{ s += {f64(ro.act_scale)} * silu(z[i * {hid} + q]) * w[{wo2} + q]; }} out[i] += s; }}")
+            L.append("}")
+            L += ["$(#[$m])*", f"unsafe fn readout_{t}_bwd(w: &[f64], wt: &[f64], h: &[Vec<f64>], n: usize, s: f64, gh: &mut [Vec<f64>]) {{"]
+            L.append(f"    {self.kdecl()}")
+            L.append(f"    let mut z = vec![0.0_f64; n * {hid}];")
+            L.append(f"    gemm::<I>(n, {hid}, k, &h[{pa}], k, &w[{wo1}..], {hid}, &mut z, {hid});")
+            L.append(f"    for q in 0..n * {hid} {{ let (_, g) = silu_and_grad(z[q]); z[q] = s * w[{wo2} + q % {hid}] * {f64(ro.act_scale)} * g; }}")
+            L.append(f"    gemm::<I>(n, k, {hid}, &z, {hid}, &wt[{self.T(wo1, self.K, hid)}..], k, &mut gh[{pa}], k);")
+            L.append("}")
+        return "\n".join(L)
+
     def gen_compute(self) -> str:
         spec, off = self.spec, self.off
         L = []
         a = L.append
         a("/// Energy (and forces) on a receiver-grouped edge list.")
+        a("$(#[$m])*")
         a("#[allow(clippy::too_many_arguments, unused_variables, unused_mut, non_snake_case)]")
-        a("pub fn compute(w: &[f64], pos: &[[f64; 3]], species: &[usize], offsets: &[usize], sender: &[u32], shifts: &[[f64; 3]], want_forces: bool) -> KernelOut {")
+        a("pub unsafe fn compute(w: &[f64], pos: &[[f64; 3]], species: &[usize], offsets: &[usize], sender: &[u32], shifts: &[[f64; 3]], want_forces: bool) -> KernelOut {")
         a(f"    {self.kdecl()}")
         a("    let mut tm = Timer::new();")
+        a("    let wt = wt();")
         a("    let n = pos.len();")
         a("    let ne = sender.len();")
         a("    let bw = &w[BESSEL_OFF..BESSEL_OFF + NB];")
@@ -444,11 +584,11 @@ class KernelGen:
             if layer.kind == "residual":
                 for (pa, pb), wo in zip(layer.skip.paths, off["skip"][t]):
                     d = ib[pa][1]
-                    a(f"    for i in 0..n {{ gemm_nn({d}, k, k, &h[{pa}][i * {d} * k..], k, &w[{wo} + species[i] * k * k..], k, &mut sc_{t}[{pb}][i * {d} * k..], k); }}")
+                    a(f"    for i in 0..n {{ gemm::<I>({d}, k, k, &h[{pa}][i * {d} * k..], k, &w[{wo} + species[i] * k * k..], k, &mut sc_{t}[{pb}][i * {d} * k..], k); }}")
             a(f"    let mut hup_{t}: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in _blocks(layer.linear_up.irreps_out))}];")
             for (pa, pb), wo in zip(layer.linear_up.paths, off["linear_up"][t]):
                 d = ib[pa][1]
-                a(f"    gemm_nn(n * {d}, k, k, &h[{pa}], k, &w[{wo}..], k, &mut hup_{t}[{pb}], k);")
+                a(f"    gemm::<I>(n * {d}, k, k, &h[{pa}], k, &w[{wo}..], k, &mut hup_{t}[{pb}], k);")
             a(f"    let mut msg: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in mb)}];")
             a(f"    tm.lap(\"l{t}.fwd.node_pre\");")
             numel = layer.tp.weight_numel
@@ -477,13 +617,13 @@ class KernelGen:
             a(f"    let mut tgt_{t}: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in tb)}];")
             for (pa, pb), wo in zip(layer.linear.paths, off["linear"][t]):
                 d = mb[pa][1]
-                a(f"    gemm_nn(n * {d}, k, k, &msg[{pa}], k, &w[{wo}..], k, &mut tgt_{t}[{pb}], k);")
+                a(f"    gemm::<I>(n * {d}, k, k, &msg[{pa}], k, &w[{wo}..], k, &mut tgt_{t}[{pb}], k);")
             a(f"    for blk in tgt_{t}.iter_mut() {{ for v in blk.iter_mut() {{ *v *= {f64(1.0 / layer.avg_num_neighbors)}; }} }}")
             if layer.kind == "plain":
                 a(f"    {{ let mut sk: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in tb)}];")
                 for (pa, pb), wo in zip(layer.skip.paths, off["skip"][t]):
                     d = tb[pa][1]
-                    a(f"      for i in 0..n {{ gemm_nn({d}, k, k, &tgt_{t}[{pa}][i * {d} * k..], k, &w[{wo} + species[i] * k * k..], k, &mut sk[{pb}][i * {d} * k..], k); }}")
+                    a(f"      for i in 0..n {{ gemm::<I>({d}, k, k, &tgt_{t}[{pa}][i * {d} * k..], k, &w[{wo} + species[i] * k * k..], k, &mut sk[{pb}][i * {d} * k..], k); }}")
                 a(f"      tgt_{t} = sk; }}")
             a(f"    tm.lap(\"l{t}.fwd.linear\");")
             # contraction
@@ -499,7 +639,7 @@ class KernelGen:
             a(f"    let mut h_{t + 1}: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in hb)}];")
             for (pa, pb), wo in zip(layer.product_linear.paths, off["product_linear"][t]):
                 d = cb[pa]
-                a(f"    gemm_nn(n * {d}, k, k, &bb_{t}[{pa}], k, &w[{wo}..], k, &mut h_{t + 1}[{pb}], k);")
+                a(f"    gemm::<I>(n * {d}, k, k, &bb_{t}[{pa}], k, &w[{wo}..], k, &mut h_{t + 1}[{pb}], k);")
             if layer.kind == "residual" and layer.use_sc:
                 a(f"    for (x, y) in h_{t + 1}.iter_mut().zip(&sc_{t}) {{ for (p, q) in x.iter_mut().zip(y) {{ *p += q; }} }}")
             # readout
@@ -537,11 +677,11 @@ class KernelGen:
             cb = [2 * c.l + 1 for c in layer.contractions]
             numel = layer.tp.weight_numel
             a(f"    // ---- layer {t} backward")
-            a(f"    readout_{t}_bwd(w, &h_{t + 1}, n, {f64(escale)}, &mut gh);")
+            a(f"    readout_{t}_bwd(w, wt, &h_{t + 1}, n, {f64(escale)}, &mut gh);")
             a(f"    let mut gbb: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for d in cb)}];")
             for (pa, pb), wo in zip(layer.product_linear.paths, off["product_linear"][t]):
                 d = cb[pa]
-                a(f"    gemm_nt(n * {d}, k, k, &gh[{pb}], k, &w[{wo}..], k, &mut gbb[{pa}], k);")
+                a(f"    gemm::<I>(n * {d}, k, k, &gh[{pb}], k, &wt[{self.T(wo, self.K, self.K)}..], k, &mut gbb[{pa}], k);")
             a(f"    tm.lap(\"l{t}.bwd.readout_product\");")
             a(f"    let mut gtgt: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in tb)}];")
             a("    for i in 0..n {")
@@ -555,14 +695,14 @@ class KernelGen:
                 a(f"    {{ let mut sk: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in tb)}];")
                 for (pa, pb), wo in zip(layer.skip.paths, off["skip"][t]):
                     d = tb[pa][1]
-                    a(f"      for i in 0..n {{ gemm_nt({d}, k, k, &gtgt[{pb}][i * {d} * k..], k, &w[{wo} + species[i] * k * k..], k, &mut sk[{pa}][i * {d} * k..], k); }}")
+                    a(f"      for i in 0..n {{ gemm::<I>({d}, k, k, &gtgt[{pb}][i * {d} * k..], k, &wt[{self.T(wo, self.K, self.K, self.spec.n_elem)} + species[i] * k * k..], k, &mut sk[{pa}][i * {d} * k..], k); }}")
                 a("      gtgt = sk; }")
             a(f"    for blk in gtgt.iter_mut() {{ for v in blk.iter_mut() {{ *v *= {f64(1.0 / layer.avg_num_neighbors)}; }} }}")
             a(f"    tm.lap(\"l{t}.bwd.contraction\");")
             a(f"    let mut gmsg: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in mb)}];")
             for (pa, pb), wo in zip(layer.linear.paths, off["linear"][t]):
                 d = mb[pa][1]
-                a(f"    gemm_nt(n * {d}, k, k, &gtgt[{pb}], k, &w[{wo}..], k, &mut gmsg[{pa}], k);")
+                a(f"    gemm::<I>(n * {d}, k, k, &gtgt[{pb}], k, &wt[{self.T(wo, self.K, self.K)}..], k, &mut gmsg[{pa}], k);")
             a(f"    tm.lap(\"l{t}.bwd.linear\");")
             ub = _blocks(layer.linear_up.irreps_out)
             a(f"    let mut ghup: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in ub)}];")
@@ -596,7 +736,7 @@ class KernelGen:
             a("                }")
             a("            }")
             a(f"            for v in gf[..m * NB].iter_mut() {{ *v = 0.0; }}")
-            a(f"            l{t}_mlp_bwd(w, &act[..m * L{t}_HID], &gtw[..m * {numel}], m, &mut gf[..m * NB]);")
+            a(f"            l{t}_mlp_bwd(w, wt, &act[..m * L{t}_HID], &gtw[..m * {numel}], m, &mut gf[..m * NB]);")
             a("            for (x, y) in gfs[e0 * NB..e1 * NB].iter_mut().zip(&gf[..m * NB]) { *x += y; }")
             a("        }")
             a("    }")
@@ -604,11 +744,11 @@ class KernelGen:
             a(f"    let mut ghn: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in ib)}];")
             for (pa, pb), wo in zip(layer.linear_up.paths, off["linear_up"][t]):
                 d = ib[pa][1]
-                a(f"    gemm_nt(n * {d}, k, k, &ghup[{pb}], k, &w[{wo}..], k, &mut ghn[{pa}], k);")
+                a(f"    gemm::<I>(n * {d}, k, k, &ghup[{pb}], k, &wt[{self.T(wo, self.K, self.K)}..], k, &mut ghn[{pa}], k);")
             if layer.kind == "residual" and layer.use_sc:
                 for (pa, pb), wo in zip(layer.skip.paths, off["skip"][t]):
                     d = ib[pa][1]
-                    a(f"    for i in 0..n {{ gemm_nt({d}, k, k, &gh[{pb}][i * {d} * k..], k, &w[{wo} + species[i] * k * k..], k, &mut ghn[{pa}][i * {d} * k..], k); }}")
+                    a(f"    for i in 0..n {{ gemm::<I>({d}, k, k, &gh[{pb}][i * {d} * k..], k, &wt[{self.T(wo, self.K, self.K, self.spec.n_elem)} + species[i] * k * k..], k, &mut ghn[{pa}][i * {d} * k..], k); }}")
             a("    gh = ghn;")
             a(f"    tm.lap(\"l{t}.bwd.node_pre\");")
         # forces
@@ -638,111 +778,32 @@ class KernelGen:
         a("}")
         return "\n".join(L)
 
-    def gen_mlp(self, t: int) -> str:
-        layer = self.spec.layers[t]
-        r = layer.radial
-        offs = self.off["radial"][t]
-        dims = [r.weights[0].shape[0]] + [w.shape[1] for w in r.weights]
-        hid = dims[1:-1]
-        L = [f"const L{t}_HID: usize = {2 * sum(hid)};  // pre-activations then activations"]
-        L.append("#[allow(clippy::needless_range_loop)]")
-        L.append(f"fn l{t}_mlp_fwd(w: &[f64], f: &[f64], m: usize, out: &mut [f64], act: &mut [f64]) {{")
-        L.append(f"    // dims {dims}")
-        pos = 0
-        prev, prev_ld = "f", dims[0]
-        for li in range(len(hid)):
-            din, dout = dims[li], dims[li + 1]
-            L.append(f"    let base = m * {2 * pos};")
-            L.append(f"    for v in act[base..base + m * {2 * dout}].iter_mut() {{ *v = 0.0; }}")
-            if li == 0:
-                L.append(f"    gemm_nn(m, {dout}, {din}, f, {din}, &w[{offs[li]}..], {dout}, &mut act[base..base + m * {dout}], {dout});")
-            else:
-                pb = 2 * (pos - dims[li])
-                L.append(f"    {{ let (src, dst) = act.split_at_mut(base); let src = &src[m * {pb} + m * {din}..m * {pb} + 2 * m * {din}];")
-                L.append(f"      gemm_nn(m, {dout}, {din}, src, {din}, &w[{offs[li]}..], {dout}, &mut dst[..m * {dout}], {dout}); }}")
-            L.append(f"    {{ let (pre, post) = act[base..base + m * {2 * dout}].split_at_mut(m * {dout});")
-            L.append(f"      for (p, q) in pre.iter().zip(post.iter_mut()) {{ *q = {f64(r.act_scale)} * silu(*p); }} }}")
-            pos += dout
-        din, dout = dims[-2], dims[-1]
-        pb = 2 * (pos - din)
-        L.append(f"    for v in out.iter_mut() {{ *v = 0.0; }}")
-        L.append(f"    gemm_nn(m, {dout}, {din}, &act[m * {pb} + m * {din}..m * {pb} + 2 * m * {din}], {din}, &w[{offs[-1]}..], {dout}, out, {dout});")
-        L.append("}")
-        # backward
-        L.append("#[allow(clippy::needless_range_loop)]")
-        L.append(f"fn l{t}_mlp_bwd(w: &[f64], act: &[f64], gout: &[f64], m: usize, gf: &mut [f64]) {{")
-        maxh = max(hid)
-        L.append(f"    let mut ga = vec![0.0_f64; m * {maxh}];")
-        L.append(f"    let mut gz = vec![0.0_f64; m * {maxh}];")
-        # grad wrt last activation
-        din, dout = dims[-2], dims[-1]
-        L.append(f"    gemm_nt(m, {din}, {dout}, gout, {dout}, &w[{offs[-1]}..], {dout}, &mut ga[..m * {din}], {din});")
-        starts = []
-        p0 = 0
-        for h in hid:
-            starts.append(p0)
-            p0 += h
-        for li in range(len(hid) - 1, -1, -1):
-            h = hid[li]
-            base = 2 * starts[li]
-            L.append(f"    for q in 0..m * {h} {{ let (_, g) = silu_and_grad(act[m * {base} + q]); gz[q] = ga[q] * {f64(r.act_scale)} * g; }}")
-            din_l = dims[li]
-            if li > 0:
-                L.append(f"    for v in ga[..m * {din_l}].iter_mut() {{ *v = 0.0; }}")
-                L.append(f"    gemm_nt(m, {din_l}, {h}, &gz[..m * {h}], {h}, &w[{offs[li]}..], {h}, &mut ga[..m * {din_l}], {din_l});")
-            else:
-                L.append(f"    gemm_nt(m, {din_l}, {h}, &gz[..m * {h}], {h}, &w[{offs[li]}..], {h}, gf, {din_l});")
-        L.append("}")
-        return "\n".join(L)
-
-    def gen_readout(self, t: int) -> str:
-        ro = self.spec.readouts[t]
-        layer = self.spec.layers[t]
-        hb = _blocks(layer.hidden_irreps_out)
-        offs1 = self.off["readout1"][t]
-        L = []
-        if ro.linear2 is None:
-            ((pa, pb),) = ro.linear1.paths
-            assert hb[pa][0] == 0
-            wo = offs1[0]
-            L.append(f"fn readout_{t}_fwd(w: &[f64], h: &[Vec<f64>], n: usize, out: &mut [f64]) {{")
-            L.append(f"    {self.kdecl()}")
-            L.append(f"    let wr = &w[{wo}..{wo} + k];")
-            L.append(f"    for i in 0..n {{ out[i] += h[{pa}][i * k..(i + 1) * k].iter().zip(wr).map(|(a, b)| a * b).sum::<f64>(); }}")
-            L.append("}")
-            L.append(f"fn readout_{t}_bwd(w: &[f64], _h: &[Vec<f64>], n: usize, s: f64, gh: &mut [Vec<f64>]) {{")
-            L.append(f"    {self.kdecl()}")
-            L.append(f"    let wr = &w[{wo}..{wo} + k];")
-            L.append(f"    for i in 0..n {{ for (g, q) in gh[{pa}][i * k..(i + 1) * k].iter_mut().zip(wr) {{ *g += s * q; }} }}")
-            L.append("}")
-        else:
-            ((pa, _),) = ro.linear1.paths
-            hid = ro.linear1.irreps_out[0].mul
-            wo1 = offs1[0]
-            ((_, _),) = ro.linear2.paths
-            wo2 = self.off["readout2"][t][0]
-            L.append(f"fn readout_{t}_fwd(w: &[f64], h: &[Vec<f64>], n: usize, out: &mut [f64]) {{")
-            L.append(f"    {self.kdecl()}")
-            L.append(f"    let mut z = vec![0.0_f64; n * {hid}];")
-            L.append(f"    gemm_nn(n, {hid}, k, &h[{pa}], k, &w[{wo1}..], {hid}, &mut z, {hid});")
-            L.append(f"    for i in 0..n {{ let mut s = 0.0; for q in 0..{hid} {{ s += {f64(ro.act_scale)} * silu(z[i * {hid} + q]) * w[{wo2} + q]; }} out[i] += s; }}")
-            L.append("}")
-            L.append(f"fn readout_{t}_bwd(w: &[f64], h: &[Vec<f64>], n: usize, s: f64, gh: &mut [Vec<f64>]) {{")
-            L.append(f"    {self.kdecl()}")
-            L.append(f"    let mut z = vec![0.0_f64; n * {hid}];")
-            L.append(f"    gemm_nn(n, {hid}, k, &h[{pa}], k, &w[{wo1}..], {hid}, &mut z, {hid});")
-            L.append(f"    for q in 0..n * {hid} {{ let (_, g) = silu_and_grad(z[q]); z[q] = s * w[{wo2} + q % {hid}] * {f64(ro.act_scale)} * g; }}")
-            L.append(f"    gemm_nt(n, k, {hid}, &z, {hid}, &w[{wo1}..], {hid}, &mut gh[{pa}], k);")
-            L.append("}")
-        return "\n".join(L)
-
     def generate(self) -> str:
         spec = self.spec
         sh_code, nsh = self.gen_sh()
+        outer, body = [], []
+        for t in range(len(spec.layers)):
+            mlp_outer, mlp_body = self.gen_mlp(t)
+            c_static, c_body = self.gen_contraction(t)
+            outer += [mlp_outer, c_static]
+            body += [mlp_body, "", self.gen_tp(t), "", c_body, "", self.gen_readout(t), ""]
+        body.append(self.gen_compute())
+        regions = sorted(self.tr.items(), key=lambda kv: kv[1])
+        reg = ", ".join(f"({s}, {r}, {c}, {n}, {d})" for (s, r, c, n), d in regions)
+        stats = {
+            "contraction_terms": [T.n_terms for T in self.terms],
+            "monomials": [len(T.monos) for T in self.terms],
+            "dropped_rel": max(T.dropped for T in self.terms),
+            "transposed_f64": self.wt_len,
+        }
+        sig = "w: &[f64], pos: &[[f64; 3]], species: &[usize], offsets: &[usize], sender: &[u32], shifts: &[[f64; 3]], want_forces: bool"
+        args = "w, pos, species, offsets, sender, shifts, want_forces"
         parts = [
             f"// @generated by mace-codegen (kernel) from `{spec.name}`. Do not edit.",
             f"// const_dims={self.const_dims} unroll={self.unroll}",
+            f"// stats: {stats}",
             "use crate::kern::*;",
+            "use crate::simd::{gemm, Isa, IsaKind};",
             "",
             f"const K_: usize = {self.K};",
             f"const NB: usize = {spec.bessel_weights.size};",
@@ -757,16 +818,52 @@ class KernelGen:
             "",
             sh_code,
             "",
+            *outer,
+            "",
+            "/// (src offset, rows, cols, count, dst offset) of every matrix the backward pass uses transposed.",
+            f"static WT_REGIONS: &[(usize, usize, usize, usize, usize)] = &[{reg}];",
+            f"const WT_LEN: usize = {self.wt_len};",
+            "",
+            "fn wt() -> &'static [f64] {",
+            "    static WT: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();",
+            "    WT.get_or_init(|| build_transposed(super::weights(), WT_REGIONS, WT_LEN))",
+            "}",
+            "",
+            "macro_rules! kernel_body {",
+            "    ($(#[$m:meta])*) => {",
+            *body,
+            "    };",
+            "}",
+            "",
+            "#[cfg(target_arch = \"x86_64\")]",
+            "mod k_avx512 {",
+            "    use super::*;",
+            "    type I = crate::simd::Avx512;",
+            "    kernel_body!(#[target_feature(enable = \"avx512f,avx512dq,avx2,fma\")]);",
+            "}",
+            "#[cfg(target_arch = \"x86_64\")]",
+            "mod k_avx2 {",
+            "    use super::*;",
+            "    type I = crate::simd::Avx2;",
+            "    kernel_body!(#[target_feature(enable = \"avx2,fma\")]);",
+            "}",
+            "mod k_scalar {",
+            "    use super::*;",
+            "    type I = crate::simd::Scalar;",
+            "    kernel_body!();",
+            "}",
+            "",
+            "/// Dispatch to the best instruction set (see `crate::simd::detect`).",
+            f"pub fn compute({sig}) -> KernelOut {{",
+            "    match crate::simd::detect() {",
+            "        #[cfg(target_arch = \"x86_64\")]",
+            f"        IsaKind::Avx512 => unsafe {{ k_avx512::compute({args}) }},",
+            "        #[cfg(target_arch = \"x86_64\")]",
+            f"        IsaKind::Avx2 => unsafe {{ k_avx2::compute({args}) }},",
+            f"        _ => unsafe {{ k_scalar::compute({args}) }},",
+            "    }",
+            "}",
         ]
-        for t in range(len(spec.layers)):
-            parts += [self.gen_mlp(t), "", self.gen_tp(t), "", self.gen_contraction(t), "", self.gen_readout(t), ""]
-        parts.append(self.gen_compute())
-        stats = {
-            "contraction_terms": [T.n_terms for T in self.terms],
-            "monomials": [len(T.monos) for T in self.terms],
-            "dropped_rel": max(T.dropped for T in self.terms),
-        }
-        parts.insert(2, f"// stats: {stats}")
         return "\n".join(parts) + "\n"
 
 
