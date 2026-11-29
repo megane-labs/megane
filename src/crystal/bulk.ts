@@ -7,7 +7,7 @@
  * is the one prototype ASE does not ship and is defined here.
  */
 
-import { ELEMENT_SYMBOLS, getElementSymbol } from "../constants";
+import { ELEMENT_SYMBOLS, atomicNumberFromSymbol, getElementSymbol } from "../constants";
 import type { Snapshot } from "../types";
 import { type Mat3, fracToCart } from "./cell";
 
@@ -77,11 +77,7 @@ function z(symbol: string): number {
 
 /** Atomic number for an element symbol (case-insensitive), or null. */
 export function elementFromSymbol(symbol: string): number | null {
-  const s = symbol.trim();
-  if (!s) return null;
-  const want = s[0].toUpperCase() + s.slice(1).toLowerCase();
-  const found = Object.entries(ELEMENT_SYMBOLS).find(([, sym]) => sym === want);
-  return found ? Number(found[0]) : null;
+  return atomicNumberFromSymbol(symbol);
 }
 
 export const BULK_EXAMPLES: readonly BulkExample[] = [

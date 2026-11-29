@@ -565,7 +565,9 @@ mod tests {
         }
         // The parser stores unique atom pairs. Multiple periodic images of the
         // same pair are derived later by the bond/coordination pipeline nodes.
-        assert_eq!(s.bonds.len(), 36);
+        // Every Al bonds its six O (Al–O 1.85 and 1.97 Å); the face-sharing
+        // Al–Al contact (2.65 Å) is no bond.
+        assert_eq!(s.bonds.len(), 72);
     }
 
     #[test]
@@ -1102,10 +1104,10 @@ H1 ? ? ?
     fn fixture_outputs_are_pinned() {
         let cases: [(&str, usize, usize, usize, u32, f64); 6] = [
             ("1ala.mmcif", 10, 11, 0, 68, 152.5),
-            ("alpha_al2o3_aflow.cif", 30, 36, 1, 300, 272.9593),
+            ("alpha_al2o3_aflow.cif", 30, 72, 1, 300, 272.9593),
             ("delta_glycine.cif", 10, 9, 4, 40, 158.4565),
             ("glycine_csd.cif", 10, 9, 4, 40, 17.7596),
-            ("nacl.cif", 8, 18, 0, 112, 33.8412),
+            ("nacl.cif", 8, 12, 0, 112, 33.8412),
             ("pbc_bond_split.cif", 4, 3, 1, 16, 41.56),
         ];
         for (name, n_atoms, n_bonds, n_ops, elem_sum, pos_sum) in cases {

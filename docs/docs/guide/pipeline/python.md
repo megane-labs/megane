@@ -376,15 +376,28 @@ AddBonds(
     *,
     source: Literal["distance", "structure", "file"] = "distance",
     top: str | None = None,
-    vdw_scale: float | None = None,
+    bond_scale: float | None = None,
+    bond_radii: Mapping[str, float] | None = None,
+    metal_metal_bonds: bool = False,
+    vdw_scale: float | None = None,  # deprecated
 )
+```
+
+Distance inference bonds two atoms when their separation is `≤ (r_i + r_j) * bond_scale`, where `r` is the covalent radius of Cordero et al. 2008 — the same table as ASE's `ase.data.covalent_radii` — unless `bond_radii` sets it for that element. Two metal atoms are not bonded unless `metal_metal_bonds=True`: covalent radii put the cation–cation contacts of ionic solids (Na–Na in NaCl, Ti–Ti in TiO₂) and every neighbour in a bulk metal within range. The same criterion applies to every frame of a trajectory.
+
+```python
+# Trimethylaluminium bonds at the defaults; tighten Al, loosen everything a little.
+AddBonds(bond_scale=1.4, bond_radii={"Al": 1.1})
 ```
 
 | Parameter | Type          | Default      | Description                                                                                                                                   |
 | --------- | ------------- | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `source`  | `str`         | `"distance"` | `"distance"` for VDW-based inference; `"structure"` (alias `"file"`) to read bonds from the structure file (e.g. CONECT records in PDB; a file that declares none falls back to VDW-based inference)       |
+| `source`  | `str`         | `"distance"` | `"distance"` for distance-based inference; `"structure"` (alias `"file"`) to read bonds from the structure file (e.g. CONECT records in PDB; a file that declares none falls back to distance-based inference)       |
 | `top`     | `str \| None` | `None`       | Path to a topology file (GROMACS `.top` or CHARMM/NAMD `.psf`). When provided, `source` is ignored and bonds are read from the topology file; their parsed pairs are written into the JSON as `bondFileData`. |
-| `vdw_scale` | `float \| None` | `None` | Threshold scale for distance inference (written as `vdwScale`): atoms bond when their separation is `≤ (vdw_i + vdw_j) * vdw_scale`. `None` uses the viewer's default, `0.6`. |
+| `bond_scale` | `float \| None` | `None` | Threshold scale for distance inference (written as `bondScale`). `None` uses the viewer's default, `1.3`. |
+| `bond_radii` | `Mapping[str, float] \| None` | `None` | Bonding radius in Å per element symbol (written as `bondRadii`), replacing that element's covalent radius, e.g. `{"Al": 1.1}`. |
+| `metal_metal_bonds` | `bool` | `False` | Also bond two metal atoms by distance (written as `metalMetalBonds`). |
+| `vdw_scale` | `float \| None` | `None` | Deprecated: the van der Waals threshold distance bonds used before covalent radii (default `0.6`). Converted to `bond_scale = vdw_scale / 0.6 * 1.3` with a `DeprecationWarning`. |
 
 **Ports:** `inp.particle`, `out.bond`
 

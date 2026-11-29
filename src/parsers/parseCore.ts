@@ -16,6 +16,7 @@ import { deserializeScalarChannels, deserializeVectorChannels } from "./vectorCh
 import { labelsFromText } from "./labels";
 import { perfMark, perfMeasure } from "../perf";
 import { structureExtFromFileName, type TrajectoryKind } from "./fileNames";
+import { DEFAULT_BOND_SCALE, resolveBondRadii, type BondRadii } from "./inferBondsJS";
 
 export interface StructureParseResult {
   snapshot: Snapshot;
@@ -459,7 +460,15 @@ interface WasmModule {
   TrajFileIndexer: new (head: Uint8Array, fileLen: number) => WasmTrajFileIndexer;
   LammpstrjDecoder: new (data: Uint8Array) => WasmLammpstrjDecoder;
   StructureFrameDecoder: new (data: Uint8Array, kind: string) => WasmStructureFrameDecoder;
-  infer_bonds_vdw: (positions: Float32Array, elements: Uint8Array, n_atoms: number) => Uint32Array;
+  infer_bonds_distance: (
+    positions: Float32Array,
+    elements: Uint8Array,
+    n_atoms: number,
+    scale: number,
+    override_elements: Uint8Array,
+    override_radii: Float32Array,
+    metal_metal: boolean,
+  ) => Uint32Array;
   parse_top_bonds: (text: string, n_atoms: number) => Uint32Array;
   parse_top_bonds_with_includes: (
     text: string,
@@ -553,7 +562,7 @@ export async function ensureInit(wasmUrl?: string | WebAssembly.Module): Promise
         TrajFileIndexer: wasm.TrajFileIndexer,
         LammpstrjDecoder: wasm.LammpstrjDecoder,
         StructureFrameDecoder: wasm.StructureFrameDecoder,
-        infer_bonds_vdw: wasm.infer_bonds_vdw,
+        infer_bonds_distance: wasm.infer_bonds_distance,
         parse_top_bonds: wasm.parse_top_bonds,
         parse_top_bonds_with_includes: wasm.parse_top_bonds_with_includes,
         parse_psf_bonds: wasm.parse_psf_bonds,
@@ -1640,14 +1649,29 @@ export function collectResultBuffers(result: StructureParseResult | XTCParseResu
   return [...buffers];
 }
 
-/** Infer bonds using VDW radii (threshold = vdw_sum * 0.6). Main-thread. */
-export async function inferBondsVdw(
+/**
+ * Infer bonds from interatomic distances in the Rust core (the criterion
+ * `inferBondsDistanceJS` ports): bond when d ≤ (r_i + r_j) × scale, with
+ * covalent radii unless `radii` overrides an element, and never between two
+ * metals unless `metalMetal`. Main-thread.
+ */
+export async function inferBondsDistance(
   positions: Float32Array,
   elements: Uint8Array,
   nAtoms: number,
+  options: { scale?: number; radii?: BondRadii | null; metalMetal?: boolean } = {},
 ): Promise<Uint32Array> {
   await ensureInit();
-  return wasmModule!.infer_bonds_vdw(positions, elements, nAtoms);
+  const overrides = resolveBondRadii(options.radii);
+  return wasmModule!.infer_bonds_distance(
+    positions,
+    elements,
+    nAtoms,
+    options.scale ?? DEFAULT_BOND_SCALE,
+    Uint8Array.from(overrides, ([z]) => z),
+    Float32Array.from(overrides, ([, r]) => r),
+    options.metalMetal ?? false,
+  );
 }
 
 /** Parse GROMACS .top file and extract bond pairs. Main-thread. */

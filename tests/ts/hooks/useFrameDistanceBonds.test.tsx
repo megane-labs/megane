@@ -2,12 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 import { renderHook } from "@testing-library/react";
 import type { Node } from "@xyflow/react";
 import {
-  distanceBondVdwScale,
+  distanceBondParams,
   hasDistanceBondNode,
   useFrameDistanceBonds,
   type FrameBondRenderer,
 } from "@/hooks/useFrameDistanceBonds";
 import type { PipelineNodeData } from "@/pipeline/execute";
+import type { DistanceBondParams } from "@/pipeline/executors/addBond";
 import type { Frame, Snapshot } from "@/types";
 
 const snapshot: Snapshot = {
@@ -25,7 +26,8 @@ const snapshot: Snapshot = {
 };
 
 // Frame 1 moves the far hydrogen next to the oxygen: O bonds both hydrogens,
-// and the two hydrogens (√2 Å apart) also fall inside the default VDW cutoff.
+// while the two hydrogens (√2 Å apart) stay outside the default covalent
+// cutoff (0.81 Å) unless H's radius is overridden.
 const frame: Frame = {
   frameId: 1,
   nAtoms: 3,
@@ -57,15 +59,36 @@ describe("useFrameDistanceBonds", () => {
         snapshot,
         frame,
         enabled: true,
-        vdwScale: undefined,
+        bondParams: undefined,
         onBondCount,
       }),
     );
 
     expect(renderer.updateBondsExt).toHaveBeenCalledTimes(1);
     const [bondIndices] = vi.mocked(renderer.updateBondsExt).mock.calls[0];
-    expect(Array.from(bondIndices)).toEqual([0, 1, 0, 2, 1, 2]);
-    expect(onBondCount).toHaveBeenCalledWith(3);
+    expect(Array.from(bondIndices)).toEqual([0, 1, 0, 2]);
+    expect(onBondCount).toHaveBeenCalledWith(2);
+  });
+
+  it("applies the node's per-element radii and re-runs when they change", () => {
+    const renderer = makeRenderer();
+    const onBondCount = vi.fn();
+    const { rerender } = renderHook(
+      ({ bondParams }) =>
+        useFrameDistanceBonds({
+          rendererRef: { current: renderer },
+          snapshot,
+          frame,
+          enabled: true,
+          bondParams,
+          onBondCount,
+        }),
+      { initialProps: { bondParams: {} as DistanceBondParams } },
+    );
+    expect(onBondCount).toHaveBeenLastCalledWith(2);
+    // H at 0.8 Å: H–H cuts off at 2.08 Å, so the √2 Å pair bonds too.
+    rerender({ bondParams: { bondRadii: { H: 0.8 } } });
+    expect(onBondCount).toHaveBeenLastCalledWith(3);
   });
 
   it("does nothing when no distance-bond node is enabled", () => {
@@ -76,7 +99,7 @@ describe("useFrameDistanceBonds", () => {
         snapshot,
         frame,
         enabled: false,
-        vdwScale: undefined,
+        bondParams: undefined,
       }),
     );
     expect(renderer.updateBondsExt).not.toHaveBeenCalled();
@@ -90,7 +113,7 @@ describe("useFrameDistanceBonds", () => {
         snapshot,
         frame,
         enabled: true,
-        vdwScale: undefined,
+        bondParams: undefined,
         onBondCount,
       }),
     );
@@ -127,7 +150,7 @@ describe("useFrameDistanceBonds with a heterogeneous frame", () => {
         snapshot: snap,
         frame: f,
         enabled: true,
-        vdwScale: undefined,
+        bondParams: undefined,
       }),
     );
     return renderer;
@@ -214,7 +237,7 @@ describe("useFrameDistanceBonds with a heterogeneous frame", () => {
 });
 
 describe("distance-bond node selectors", () => {
-  const distance = bondNode({ bondSource: "distance", vdwScale: 0.8 });
+  const distance = bondNode({ bondSource: "distance", bondScale: 1.5, bondRadii: { Al: 1.3 } });
   const structure = bondNode({ bondSource: "structure" });
 
   it("detects a distance-mode add_bond node", () => {
@@ -223,9 +246,12 @@ describe("distance-bond node selectors", () => {
     expect(hasDistanceBondNode([])).toBe(false);
   });
 
-  it("reads the active node's VDW scale, undefined otherwise", () => {
-    expect(distanceBondVdwScale([structure, distance])).toBe(0.8);
-    expect(distanceBondVdwScale([bondNode({ bondSource: "distance" })])).toBeUndefined();
-    expect(distanceBondVdwScale([structure])).toBeUndefined();
+  it("reads the active node's params (the same object), undefined otherwise", () => {
+    const params = distanceBondParams([structure, distance]);
+    expect(params).toBe(distance.data.params);
+    expect(params?.bondScale).toBe(1.5);
+    expect(params?.bondRadii).toEqual({ Al: 1.3 });
+    expect(distanceBondParams([bondNode({ bondSource: "distance" })])?.bondScale).toBeUndefined();
+    expect(distanceBondParams([structure])).toBeUndefined();
   });
 });

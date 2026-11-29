@@ -29,7 +29,7 @@ import { parserHeapBytes, type StructureParseResult } from "../parsers/structure
 import {
   useFrameDistanceBonds,
   hasDistanceBondNode,
-  distanceBondVdwScale,
+  distanceBondParams,
 } from "../hooks/useFrameDistanceBonds";
 import {
   useMeganeStores,
@@ -424,13 +424,13 @@ export function MeganeViewer({
 
   // Per-frame bond recalculation for distance mode
   const hasDistanceBond = useScopedPipelineStore((s) => hasDistanceBondNode(s.nodes));
-  const distanceBondScale = useScopedPipelineStore((s) => distanceBondVdwScale(s.nodes));
+  const distanceBond = useScopedPipelineStore((s) => distanceBondParams(s.nodes));
   useFrameDistanceBonds({
     rendererRef,
     snapshot,
     frame,
     enabled: hasDistanceBond,
-    vdwScale: distanceBondScale,
+    bondParams: distanceBond,
     onBondCount: setBondCount,
   });
 

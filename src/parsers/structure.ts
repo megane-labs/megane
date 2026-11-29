@@ -22,7 +22,7 @@ export {
 } from "./parseClient";
 export type { LazyStructureKind, FileStructureKind } from "./parseCore";
 export {
-  inferBondsVdw,
+  inferBondsDistance,
   parseTopBonds,
   parseTopBondsWithIncludes,
   parsePsfBonds,

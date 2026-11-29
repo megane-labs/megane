@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { inferBondsVdwJS } from "@/parsers/inferBondsJS";
+import { inferBondsDistanceJS } from "@/parsers/inferBondsJS";
 
 /** Generate random atoms in a cubic box. */
 function generateAtoms(nAtoms: number, boxSize: number) {
@@ -41,11 +41,11 @@ function benchmark(fn: () => void, iterations: number = 5): number {
  */
 const FRAME_BUDGET_MS = process.env.CI ? 60 : 33;
 
-describe("performance: inferBondsVdwJS", () => {
+describe("performance: inferBondsDistanceJS", () => {
   it("1,000 atoms completes under 200ms", () => {
     const { positions, elements } = generateAtoms(1_000, 20);
-    const time = benchmark(() => inferBondsVdwJS(positions, elements, 1_000));
-    console.log(`  inferBondsVdwJS 1k atoms: ${time.toFixed(1)}ms`);
+    const time = benchmark(() => inferBondsDistanceJS(positions, elements, 1_000));
+    console.log(`  inferBondsDistanceJS 1k atoms: ${time.toFixed(1)}ms`);
     expect(time).toBeLessThan(200);
   });
 
@@ -54,8 +54,8 @@ describe("performance: inferBondsVdwJS", () => {
     // the per-frame bond recalc runs for during trajectory playback.
     const { positions, elements } = generateAtoms(3_000, 44);
     const box = new Float32Array([44, 0, 0, 0, 44, 0, 0, 0, 44]);
-    const time = benchmark(() => inferBondsVdwJS(positions, elements, 3_000, 0.6, box));
-    console.log(`  inferBondsVdwJS 3k atoms (PBC 44A): ${time.toFixed(1)}ms`);
+    const time = benchmark(() => inferBondsDistanceJS(positions, elements, 3_000, undefined, box));
+    console.log(`  inferBondsDistanceJS 3k atoms (PBC 44A): ${time.toFixed(1)}ms`);
     expect(time).toBeLessThan(FRAME_BUDGET_MS);
   });
 
@@ -70,10 +70,10 @@ describe("performance: inferBondsVdwJS", () => {
     const { positions, elements } = generateAtoms(10_000, 50);
     const box = new Float32Array([50, 0, 0, 0, 50, 0, 0, 0, 50]);
 
-    const tNoPbc = benchmark(() => inferBondsVdwJS(positions, elements, 10_000));
-    const tPbc = benchmark(() => inferBondsVdwJS(positions, elements, 10_000, 0.6, box));
+    const tNoPbc = benchmark(() => inferBondsDistanceJS(positions, elements, 10_000));
+    const tPbc = benchmark(() => inferBondsDistanceJS(positions, elements, 10_000, undefined, box));
     console.log(
-      `  inferBondsVdwJS 10k atoms: noPbc=${tNoPbc.toFixed(1)}ms, pbc=${tPbc.toFixed(1)}ms, ratio=${(tPbc / Math.max(tNoPbc, 0.5)).toFixed(2)}x`,
+      `  inferBondsDistanceJS 10k atoms: noPbc=${tNoPbc.toFixed(1)}ms, pbc=${tPbc.toFixed(1)}ms, ratio=${(tPbc / Math.max(tNoPbc, 0.5)).toFixed(2)}x`,
     );
 
     // Allow up to 4× overhead for PBC vs non-PBC (cushion for noise + the
@@ -85,15 +85,15 @@ describe("performance: inferBondsVdwJS", () => {
 
   it("10,000 atoms completes under 2000ms", () => {
     const { positions, elements } = generateAtoms(10_000, 40);
-    const time = benchmark(() => inferBondsVdwJS(positions, elements, 10_000));
-    console.log(`  inferBondsVdwJS 10k atoms: ${time.toFixed(1)}ms`);
+    const time = benchmark(() => inferBondsDistanceJS(positions, elements, 10_000));
+    console.log(`  inferBondsDistanceJS 10k atoms: ${time.toFixed(1)}ms`);
     expect(time).toBeLessThan(2000);
   });
 
   it("100,000 atoms completes under 15000ms", () => {
     const { positions, elements } = generateAtoms(100_000, 100);
-    const time = benchmark(() => inferBondsVdwJS(positions, elements, 100_000), 3);
-    console.log(`  inferBondsVdwJS 100k atoms: ${time.toFixed(1)}ms`);
+    const time = benchmark(() => inferBondsDistanceJS(positions, elements, 100_000), 3);
+    console.log(`  inferBondsDistanceJS 100k atoms: ${time.toFixed(1)}ms`);
     expect(time).toBeLessThan(15000);
   });
 
@@ -101,8 +101,11 @@ describe("performance: inferBondsVdwJS", () => {
     const small = generateAtoms(5_000, 30);
     const large = generateAtoms(50_000, 70);
 
-    const timeSmall = benchmark(() => inferBondsVdwJS(small.positions, small.elements, 5_000));
-    const timeLarge = benchmark(() => inferBondsVdwJS(large.positions, large.elements, 50_000), 3);
+    const timeSmall = benchmark(() => inferBondsDistanceJS(small.positions, small.elements, 5_000));
+    const timeLarge = benchmark(
+      () => inferBondsDistanceJS(large.positions, large.elements, 50_000),
+      3,
+    );
 
     const ratio = timeLarge / timeSmall;
     console.log(

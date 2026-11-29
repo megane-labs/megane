@@ -198,9 +198,11 @@ input on the `in` handle and emits the tagged particle stream on `out`.
 
 | Field        | Type     | Description                                                                                                                                                                          |
 | ------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `bondSource` | `string` | `"structure"` (bonds from the structure file; a file that declares none, such as a PDB without CONECT records, falls back to distance inference), `"distance"` (VDW inference, the default), `"file"` (a separate topology file), or `"none"`                                        |
+| `bondSource` | `string` | `"structure"` (bonds from the structure file; a file that declares none, such as a PDB without CONECT records, falls back to distance inference), `"distance"` (distance inference with covalent radii, the default), `"file"` (a separate topology file), or `"none"`                                        |
 | `bondFileName` | `string?` | Optional. Name of the topology file used when `bondSource` is `"file"` (the editor does not serialize the parsed bonds; Python's `AddBonds(top=…)` writes them as `bondFileData`) |
-| `vdwScale`   | `number` | Optional. Threshold scale for `"distance"` mode: atoms bond when their separation is `≤ (vdw_i + vdw_j) * vdwScale`. Higher loosens (more bonds), lower tightens. Defaults to `0.6`. |
+| `bondScale`  | `number` | Optional. Threshold scale for `"distance"` mode: atoms bond when their separation is `≤ (r_i + r_j) * bondScale`, `r` the covalent radius (Cordero et al. 2008, as ASE's `ase.data.covalent_radii`). Higher loosens (more bonds), lower tightens. Defaults to `1.3`. A pipeline saved with the older van der Waals `vdwScale` loads with `bondScale = vdwScale / 0.6 × 1.3`. |
+| `bondRadii`  | `object` | Optional. Bonding radius in Å per element symbol for `"distance"` mode, replacing that element's covalent radius, e.g. `{ "Al": 1.1 }`. Unknown symbols and non-positive radii are ignored. |
+| `metalMetalBonds` | `boolean` | Optional. Also bond two metal atoms in `"distance"` mode. Defaults to `false`, so ionic solids show no cation–cation bonds and bulk metals no metal–metal bonds. |
 
 #### `label_generator`
 

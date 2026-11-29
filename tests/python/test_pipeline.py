@@ -1359,7 +1359,9 @@ class TestPipelineEditorFieldRoundTrip:
                     "id": "addbond-1",
                     "type": "add_bond",
                     "bondSource": "distance",
-                    "vdwScale": 0.75,
+                    "bondScale": 1.5,
+                    "bondRadii": {"Al": 1.3},
+                    "metalMetalBonds": True,
                     "position": {"x": 300, "y": 120},
                 },
                 {
@@ -1389,8 +1391,24 @@ class TestPipelineEditorFieldRoundTrip:
         # Enabled is the default and is not written.
         assert "enabled" not in nodes["loader-1"]
 
-    def test_vdw_scale_preserved(self):
-        assert self._round_trip()["addbond-1"]["vdwScale"] == 0.75
+    def test_distance_bond_options_preserved(self):
+        node = self._round_trip()["addbond-1"]
+        assert node["bondScale"] == 1.5
+        assert node["bondRadii"] == {"Al": 1.3}
+        assert node["metalMetalBonds"] is True
+        assert "vdwScale" not in node
+
+    def test_legacy_vdw_scale_is_converted(self):
+        d = {
+            "version": 3,
+            "nodes": [{"id": "ab", "type": "add_bond", "bondSource": "distance", "vdwScale": 0.75}],
+            "edges": [],
+        }
+        node = Pipeline.from_dict(d).to_dict()["nodes"][0]
+        # 0.75 / 0.6 × 1.3 = 1.625: loosened by the same 25 % as before,
+        # rounded half-up like the viewer.
+        assert node["bondScale"] == 1.63
+        assert "vdwScale" not in node
 
     def test_file_url_preserved(self):
         assert self._round_trip()["loader-1"]["fileUrl"] == "https://example.org/1crn.pdb"
@@ -1413,13 +1431,15 @@ class TestPipelineEditorFieldRoundTrip:
         t.enabled = False
         t.position = {"x": 5, "y": 6}
         pipe.add_node(t)
-        b = pipe.add_node(AddBonds(vdw_scale=0.5))
+        b = pipe.add_node(AddBonds(bond_scale=1.1, bond_radii={"al": 1.3}))
         by_id = {n["id"]: n for n in pipe.to_dict()["nodes"]}
         assert by_id[s._id]["fileUrl"] == "1crn.pdb"
         assert by_id[t._id]["source"] == "structure"
         assert by_id[t._id]["enabled"] is False
         assert by_id[t._id]["position"] == {"x": 5, "y": 6}
-        assert by_id[b._id]["vdwScale"] == 0.5
+        assert by_id[b._id]["bondScale"] == 1.1
+        assert by_id[b._id]["bondRadii"] == {"Al": 1.3}
+        assert "metalMetalBonds" not in by_id[b._id]
 
     def test_default_options_are_not_written(self):
         pipe = Pipeline()
@@ -1427,9 +1447,10 @@ class TestPipelineEditorFieldRoundTrip:
         b = pipe.add_node(AddBonds())
         by_id = {n["id"]: n for n in pipe.to_dict()["nodes"]}
         assert "fileUrl" not in by_id[s._id]
-        assert "vdwScale" not in by_id[b._id]
+        for key in ("bondScale", "bondRadii", "metalMetalBonds", "vdwScale"):
+            assert key not in by_id[b._id]
 
-    def test_topology_add_bond_keeps_vdw_scale(self):
+    def test_topology_add_bond_keeps_bond_scale(self):
         d = {
             "version": 3,
             "nodes": [
@@ -1438,14 +1459,34 @@ class TestPipelineEditorFieldRoundTrip:
                     "type": "add_bond",
                     "bondSource": "file",
                     "bondFileName": str(FIXTURES / "test_topology.top"),
-                    "vdwScale": 0.7,
+                    "bondScale": 1.4,
                 }
             ],
             "edges": [],
         }
         node = Pipeline.from_dict(d).to_dict()["nodes"][0]
         assert node["bondSource"] == "file"
-        assert node["vdwScale"] == 0.7
+        assert node["bondScale"] == 1.4
+
+    def test_deprecated_vdw_scale_argument_converts(self):
+        with pytest.warns(DeprecationWarning, match="bond_scale"):
+            node = AddBonds(vdw_scale=0.5)
+        assert node.bond_scale == 1.08
+        with pytest.warns(DeprecationWarning):
+            assert AddBonds(vdw_scale=0.5, bond_scale=1.2).bond_scale == 1.2
+
+    @pytest.mark.parametrize("scale", [0.0, -1.0, float("nan"), float("inf")])
+    def test_bond_scale_must_be_positive(self, scale):
+        with pytest.raises(ValueError, match="bond_scale"):
+            AddBonds(bond_scale=scale)
+
+    @pytest.mark.parametrize(
+        ("radii", "message"),
+        [({"": 1.0}, "element symbol"), ({"Al1": 1.0}, "element symbol"), ({"Al": 0}, "positive")],
+    )
+    def test_bond_radii_are_validated(self, radii, message):
+        with pytest.raises(ValueError, match=message):
+            AddBonds(bond_radii=radii)
 
 
 class TestPipelineJsonImportErrors:

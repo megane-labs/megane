@@ -85,7 +85,7 @@ const { wasmMock } = vi.hoisted(() => {
     parse_dcd_file: () => mockXtcResult(4, 2),
     parse_netcdf_file: () => mockXtcResult(4, 2),
     parse_lammpstrj_file: () => mockXtcResult(4, 2),
-    infer_bonds_vdw: () => new Uint32Array(),
+    infer_bonds_distance: () => new Uint32Array(),
     parse_top_bonds: () => new Uint32Array(),
     parse_top_bonds_with_includes: () => new Uint32Array(),
     parse_psf_bonds: () => new Uint32Array(),

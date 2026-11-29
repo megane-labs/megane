@@ -30,7 +30,7 @@ import { useAtomSelection } from "../hooks/useAtomSelection";
 import {
   useFrameDistanceBonds,
   hasDistanceBondNode,
-  distanceBondVdwScale,
+  distanceBondParams,
 } from "../hooks/useFrameDistanceBonds";
 import { useViewportStateSync } from "../hooks/useViewportStateSync";
 import { useControlledPlayback } from "../hooks/useControlledPlayback";
@@ -347,13 +347,13 @@ export function WidgetViewer({
   // Per-frame bond recalculation for distance mode, on the structure and the
   // frame as drawn.
   const hasDistanceBond = useStore(pipelineStore, (s) => hasDistanceBondNode(s.nodes));
-  const distanceBondScale = useStore(pipelineStore, (s) => distanceBondVdwScale(s.nodes));
+  const distanceBond = useStore(pipelineStore, (s) => distanceBondParams(s.nodes));
   useFrameDistanceBonds({
     rendererRef,
     snapshot: effectiveSnapshot,
     frame: displayFrame,
     enabled: hasDistanceBond,
-    vdwScale: distanceBondScale,
+    bondParams: distanceBond,
     onBondCount: setBondCount,
   });
 

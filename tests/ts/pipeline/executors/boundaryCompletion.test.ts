@@ -131,7 +131,7 @@ describe("Boundary Completion", () => {
     };
     const input = particle(snapshot, 0, 1);
     const result = executeAddBond(
-      { type: "add_bond", bondSource: "distance", vdwScale: 0.6 },
+      { type: "add_bond", bondSource: "distance" },
       new Map([["particle", [input]]]),
     );
     const bond = result.get("bond") as BondData;
