@@ -69,7 +69,7 @@ jobs:
         run: PYTHONPATH=codegen .venv/bin/python -m mace_codegen test-models --foundation
       - name: Build the Python extension
         working-directory: mace/bindings
-        run: VIRTUAL_ENV=$GITHUB_WORKSPACE/mace/.venv maturin develop --release --uv
+        run: VIRTUAL_ENV=$GITHUB_WORKSPACE/mace/.venv $GITHUB_WORKSPACE/mace/.venv/bin/maturin develop --release --uv
       - name: Tests (all phases; per-ISA kernels)
         run: |
           .venv/bin/python -m pytest tests -m "not slow" -q
