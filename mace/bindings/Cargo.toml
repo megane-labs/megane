@@ -1,0 +1,15 @@
+[package]
+name = "mace-rs-bindings"
+version = "0.1.0"
+edition = "2021"
+description = "PyO3 bindings + ASE calculator for generated MACE kernels (validation, benchmarks)"
+license = "MIT"
+
+[lib]
+name = "_mace_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+mace-runtime = { path = "../runtime" }
+# The only non-std dependency here: the Python extension itself.
+pyo3 = { version = "0.28", features = ["extension-module"] }

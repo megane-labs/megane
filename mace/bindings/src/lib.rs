@@ -1,0 +1,100 @@
+//! Python bindings: `mace_rs._mace_rs`.
+use mace_runtime::{find_model, generic, models, neighbor};
+use pyo3::buffer::PyBuffer;
+use pyo3::exceptions::{PyKeyError, PyValueError};
+use pyo3::prelude::*;
+
+fn vec3(py: Python<'_>, obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<[f64; 3]>> {
+    let buf: PyBuffer<f64> = PyBuffer::get(obj)?;
+    let v = buf.to_vec(py)?;
+    if v.len() % 3 != 0 {
+        return Err(PyValueError::new_err(format!("{what} must have shape (n, 3)")));
+    }
+    Ok(v.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect())
+}
+
+fn cell3(c: Vec<f64>) -> PyResult<[[f64; 3]; 3]> {
+    if c.len() != 9 {
+        return Err(PyValueError::new_err("cell must have 9 entries"));
+    }
+    Ok([[c[0], c[1], c[2]], [c[3], c[4], c[5]], [c[6], c[7], c[8]]])
+}
+
+/// Names of the models compiled into this build.
+#[pyfunction]
+fn available_models() -> Vec<&'static str> {
+    models::ALL.iter().map(|m| m.name).collect()
+}
+
+/// Directed edges `(sender, receiver, unit_shifts)` as flat lists.
+#[pyfunction]
+fn neighbor_list(py: Python<'_>, positions: &Bound<'_, PyAny>, cell: Vec<f64>, pbc: [bool; 3], cutoff: f64) -> PyResult<(Vec<u32>, Vec<u32>, Vec<i32>)> {
+    let pos = vec3(py, positions, "positions")?;
+    let e = neighbor::build(&pos, &cell3(cell)?, pbc, cutoff);
+    Ok((e.sender, e.receiver, e.unit_shift.into_iter().flatten().collect()))
+}
+
+#[pyclass(frozen)]
+struct Model {
+    entry: &'static mace_runtime::ModelEntry,
+}
+
+#[pymethods]
+impl Model {
+    #[new]
+    fn new(name: &str) -> PyResult<Self> {
+        find_model(name).map(|entry| Model { entry }).ok_or_else(|| PyKeyError::new_err(format!("model {name:?} is not compiled in")))
+    }
+    #[getter]
+    fn name(&self) -> &'static str {
+        self.entry.name
+    }
+    #[getter]
+    fn r_max(&self) -> f64 {
+        self.entry.desc.r_max
+    }
+    #[getter]
+    fn z_table(&self) -> Vec<u32> {
+        self.entry.desc.z_table.to_vec()
+    }
+
+    /// Generic engine on an explicit graph: returns `(energy, node_energy)`.
+    fn energy_graph(
+        &self,
+        py: Python<'_>,
+        positions: &Bound<'_, PyAny>,
+        species: Vec<usize>,
+        sender: Vec<u32>,
+        receiver: Vec<u32>,
+        shifts: &Bound<'_, PyAny>,
+    ) -> PyResult<(f64, Vec<f64>)> {
+        let pos = vec3(py, positions, "positions")?;
+        let sh = vec3(py, shifts, "shifts")?;
+        if sender.len() != receiver.len() || sender.len() != sh.len() {
+            return Err(PyValueError::new_err("edge arrays differ in length"));
+        }
+        let edges = neighbor::EdgeList { offsets: Vec::new(), sender, receiver, unit_shift: Vec::new() };
+        let d = self.entry.desc;
+        let w = (self.entry.weights)();
+        let f = py.detach(|| generic::forward(d, w, &pos, &species, &edges, &sh));
+        Ok((f.energy, f.node_energy))
+    }
+
+    /// Full pipeline (Rust neighbour list + generic engine): `(energy, node_energy, n_edges)`.
+    fn compute_generic(&self, py: Python<'_>, positions: &Bound<'_, PyAny>, numbers: Vec<u32>, cell: Vec<f64>, pbc: [bool; 3]) -> PyResult<(f64, Vec<f64>, usize)> {
+        let pos = vec3(py, positions, "positions")?;
+        let cell = cell3(cell)?;
+        let out = py
+            .detach(|| mace_runtime::compute_generic(self.entry, &mace_runtime::System { positions: &pos, numbers: &numbers, cell, pbc }))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok((out.energy, out.node_energy, out.n_edges))
+    }
+}
+
+#[pymodule]
+fn _mace_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(available_models, m)?)?;
+    m.add_function(wrap_pyfunction!(neighbor_list, m)?)?;
+    m.add_class::<Model>()?;
+    Ok(())
+}

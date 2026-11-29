@@ -36,7 +36,7 @@ Anything else is rejected at extraction with an explicit error.
 
 0. Environment and test models — done
 1. NumPy forward from extracted parameters, every module within 1e-12 of torch — done
-2. Rust energy (f64)
+2. Rust energy (f64), relative error within 1e-10 of torch — done
 3. Forces by a hand-written backward pass
 4. Optimizations, measured one at a time
 5. PyO3 ASE calculator, `wasm32` build

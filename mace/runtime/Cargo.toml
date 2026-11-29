@@ -1,0 +1,11 @@
+[package]
+name = "mace-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Runtime (neighbour list, driver, memory) for generated MACE kernels"
+license = "MIT"
+build = "build.rs"
+
+[dependencies]
+
+[dev-dependencies]
