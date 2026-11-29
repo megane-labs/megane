@@ -1,0 +1,41 @@
+[project]
+name = "mace-codegen"
+version = "0.1.0"
+description = "Generate model-specialized Rust inference kernels (energy + forces) from trained mace-torch models"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+# torch + mace-torch are needed only to *extract* a model and to validate
+# against it; the generated Rust kernels never link libtorch.
+torch = ["torch>=2.2", "mace-torch==0.3.17"]
+dev = ["torch>=2.2", "mace-torch==0.3.17", "ase>=3.23", "pytest>=8", "maturin>=1.7"]
+
+[project.scripts]
+mace-codegen = "mace_codegen.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["codegen/mace_codegen"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["codegen"]
+markers = [
+  "foundation: needs the downloaded foundation models (scripts/fetch_models.sh)",
+  "rust: needs the compiled Python bindings (bindings/)",
+  "slow: long-running (NVE, large systems)",
+]
+filterwarnings = ["ignore::FutureWarning", "ignore::UserWarning"]

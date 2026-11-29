@@ -1,0 +1,9 @@
+# Local Python environment and downloaded / generated artefacts.
+.venv/
+models/
+generated/
+target/
+*.so
+__pycache__/
+.pytest_cache/
+bench/out/
