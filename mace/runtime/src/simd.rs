@@ -48,7 +48,10 @@ pub fn detect() -> IsaKind {
 
 #[cfg(target_arch = "x86_64")]
 fn best_available() -> IsaKind {
-    if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512dq") && is_x86_feature_detected!("fma") {
+    if is_x86_feature_detected!("avx512f")
+        && is_x86_feature_detected!("avx512dq")
+        && is_x86_feature_detected!("fma")
+    {
         IsaKind::Avx512
     } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
         IsaKind::Avx2
@@ -126,10 +129,17 @@ impl Real for f32 {
 // exp(x) = 2^n e^r, n = round(x / ln 2), |r| <= ln2/2; e^r by its Taylor
 // series (f64: degree 13, truncation < 5e-18; f32: degree 7, < 6e-9).
 // Clamping keeps 2^n finite and normal (silu only needs e^x saturating).
+#[cfg(target_arch = "x86_64")]
 const EXP_LO: f64 = -708.0;
+#[cfg(target_arch = "x86_64")]
 const EXP_HI: f64 = 709.0;
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::excessive_precision)]
 const LN2_HI: f64 = 6.931_471_803_691_238_164_90e-01;
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::excessive_precision)]
 const LN2_LO: f64 = 1.908_214_929_270_587_700_02e-10;
+#[cfg(target_arch = "x86_64")]
 const EXP_POLY: [f64; 14] = [
     1.0 / 6_227_020_800.0,
     1.0 / 479_001_600.0,
@@ -151,11 +161,22 @@ const EXP_LO_F: f32 = -87.0;
 #[cfg(target_arch = "x86_64")]
 const EXP_HI_F: f32 = 88.0;
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::excessive_precision)] // exactly representable: 355/512
 const LN2_HI_F: f32 = 0.693_359_375;
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::excessive_precision)]
 const LN2_LO_F: f32 = -2.121_944_4e-4;
 #[cfg(target_arch = "x86_64")]
-const EXP_POLY_F: [f32; 8] = [1.0 / 5040.0, 1.0 / 720.0, 1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0, 1.0];
+const EXP_POLY_F: [f32; 8] = [
+    1.0 / 5040.0,
+    1.0 / 720.0,
+    1.0 / 120.0,
+    1.0 / 24.0,
+    1.0 / 6.0,
+    0.5,
+    1.0,
+    1.0,
+];
 
 pub trait Isa: Copy + 'static {
     type F: Real;
@@ -187,7 +208,17 @@ pub trait Isa: Copy + 'static {
 
     /// `C[m x n] += A[m x k] . B[k x n]`, row-major with leading dimensions.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn gemm(m: usize, n: usize, k: usize, a: *const Self::F, lda: usize, b: *const Self::F, ldb: usize, c: *mut Self::F, ldc: usize);
+    unsafe fn gemm(
+        m: usize,
+        n: usize,
+        k: usize,
+        a: *const Self::F,
+        lda: usize,
+        b: *const Self::F,
+        ldb: usize,
+        c: *mut Self::F,
+        ldc: usize,
+    );
 }
 
 /// `post = s * silu(pre)` elementwise.
@@ -199,7 +230,10 @@ pub unsafe fn silu_scaled<I: Isa>(pre: &[I::F], post: &mut [I::F], s: I::F) {
     while i + I::W <= n {
         let x = I::load(pre.as_ptr().add(i));
         let e = I::exp(I::mul(x, m1));
-        I::store(post.as_mut_ptr().add(i), I::mul(sv, I::div(x, I::add(one, e))));
+        I::store(
+            post.as_mut_ptr().add(i),
+            I::mul(sv, I::div(x, I::add(one, e))),
+        );
         i += I::W;
     }
     while i < n {
@@ -219,7 +253,10 @@ pub unsafe fn silu_grad_scaled<I: Isa>(pre: &[I::F], ga: &[I::F], gz: &mut [I::F
         let sig = I::div(one, I::add(one, I::exp(I::mul(x, m1))));
         // s' = sig (1 + x (1 - sig))
         let d = I::mul(sig, I::fma(x, I::add(one, I::mul(sig, m1)), one));
-        I::store(gz.as_mut_ptr().add(i), I::mul(I::mul(sv, d), I::load(ga.as_ptr().add(i))));
+        I::store(
+            gz.as_mut_ptr().add(i),
+            I::mul(I::mul(sv, d), I::load(ga.as_ptr().add(i))),
+        );
         i += I::W;
     }
     while i < n {
@@ -269,7 +306,17 @@ pub unsafe fn dot<I: Isa>(a: &[I::F], b: &[I::F]) -> I::F {
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn gemm_blocked<I: Isa, const MR: usize>(m: usize, n: usize, k: usize, a: *const I::F, lda: usize, b: *const I::F, ldb: usize, c: *mut I::F, ldc: usize) {
+unsafe fn gemm_blocked<I: Isa, const MR: usize>(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: *const I::F,
+    lda: usize,
+    b: *const I::F,
+    ldb: usize,
+    c: *mut I::F,
+    ldc: usize,
+) {
     let w = I::W;
     let nr = 2 * w;
     let mut j = 0;
@@ -313,7 +360,11 @@ unsafe fn gemm_blocked<I: Isa, const MR: usize>(m: usize, n: usize, k: usize, a:
         for i in 0..m {
             let mut a0 = I::zero();
             for p in 0..k {
-                a0 = I::fma(I::splat(*a.add(i * lda + p)), I::load(b.add(p * ldb + j)), a0);
+                a0 = I::fma(
+                    I::splat(*a.add(i * lda + p)),
+                    I::load(b.add(p * ldb + j)),
+                    a0,
+                );
             }
             let cp = c.add(i * ldc + j);
             I::store(cp, I::add(I::load(cp), a0));
@@ -431,7 +482,17 @@ macro_rules! scalar_isa {
                 o
             }
             #[inline(always)]
-            unsafe fn gemm(m: usize, n: usize, k: usize, a: *const $t, lda: usize, b: *const $t, ldb: usize, c: *mut $t, ldc: usize) {
+            unsafe fn gemm(
+                m: usize,
+                n: usize,
+                k: usize,
+                a: *const $t,
+                lda: usize,
+                b: *const $t,
+                ldb: usize,
+                c: *mut $t,
+                ldc: usize,
+            ) {
                 for i in 0..m {
                     for p in 0..k {
                         let aip = *a.add(i * lda + p);
@@ -471,15 +532,24 @@ mod x86 {
 
     #[inline(always)]
     unsafe fn exp256_ps(x: __m256) -> __m256 {
-        let x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(EXP_LO_F)), _mm256_set1_ps(EXP_HI_F));
-        let n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(std::f32::consts::LOG2_E)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        let x = _mm256_min_ps(
+            _mm256_max_ps(x, _mm256_set1_ps(EXP_LO_F)),
+            _mm256_set1_ps(EXP_HI_F),
+        );
+        let n = _mm256_round_ps(
+            _mm256_mul_ps(x, _mm256_set1_ps(std::f32::consts::LOG2_E)),
+            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+        );
         let mut r = _mm256_fnmadd_ps(n, _mm256_set1_ps(LN2_HI_F), x);
         r = _mm256_fnmadd_ps(n, _mm256_set1_ps(LN2_LO_F), r);
         let mut p = _mm256_set1_ps(EXP_POLY_F[0]);
         for &c in &EXP_POLY_F[1..] {
             p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(c));
         }
-        let bits = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23);
+        let bits = _mm256_slli_epi32(
+            _mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)),
+            23,
+        );
         _mm256_mul_ps(p, _mm256_castsi256_ps(bits))
     }
 
@@ -529,8 +599,14 @@ mod x86 {
         }
         #[inline(always)]
         unsafe fn exp(x: __m256d) -> __m256d {
-            let x = _mm256_min_pd(_mm256_max_pd(x, _mm256_set1_pd(EXP_LO)), _mm256_set1_pd(EXP_HI));
-            let n = _mm256_round_pd(_mm256_mul_pd(x, _mm256_set1_pd(std::f64::consts::LOG2_E)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            let x = _mm256_min_pd(
+                _mm256_max_pd(x, _mm256_set1_pd(EXP_LO)),
+                _mm256_set1_pd(EXP_HI),
+            );
+            let n = _mm256_round_pd(
+                _mm256_mul_pd(x, _mm256_set1_pd(std::f64::consts::LOG2_E)),
+                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+            );
             let mut r = _mm256_fnmadd_pd(n, _mm256_set1_pd(LN2_HI), x);
             r = _mm256_fnmadd_pd(n, _mm256_set1_pd(LN2_LO), r);
             let mut p = _mm256_set1_pd(EXP_POLY[0]);
@@ -569,14 +645,30 @@ mod x86 {
         #[inline(always)]
         unsafe fn caxpy(acc: Self::C, a: f64, x: Self::C) -> Self::C {
             let av = _mm256_set1_pd(a);
-            [_mm256_fmadd_pd(av, x[0], acc[0]), _mm256_fmadd_pd(av, x[1], acc[1])]
+            [
+                _mm256_fmadd_pd(av, x[0], acc[0]),
+                _mm256_fmadd_pd(av, x[1], acc[1]),
+            ]
         }
         #[inline(always)]
         unsafe fn cfma(acc: Self::C, p: Self::C, q: Self::C) -> Self::C {
-            [_mm256_fmadd_pd(p[0], q[0], acc[0]), _mm256_fmadd_pd(p[1], q[1], acc[1])]
+            [
+                _mm256_fmadd_pd(p[0], q[0], acc[0]),
+                _mm256_fmadd_pd(p[1], q[1], acc[1]),
+            ]
         }
         #[inline(always)]
-        unsafe fn gemm(m: usize, n: usize, k: usize, a: *const f64, lda: usize, b: *const f64, ldb: usize, c: *mut f64, ldc: usize) {
+        unsafe fn gemm(
+            m: usize,
+            n: usize,
+            k: usize,
+            a: *const f64,
+            lda: usize,
+            b: *const f64,
+            ldb: usize,
+            c: *mut f64,
+            ldc: usize,
+        ) {
             gemm_blocked::<Self, 4>(m, n, k, a, lda, b, ldb, c, ldc)
         }
     }
@@ -624,8 +716,13 @@ mod x86 {
         }
         #[inline(always)]
         unsafe fn exp(x: __m512d) -> __m512d {
-            let x = _mm512_min_pd(_mm512_max_pd(x, _mm512_set1_pd(EXP_LO)), _mm512_set1_pd(EXP_HI));
-            let n = _mm512_roundscale_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm512_mul_pd(x, _mm512_set1_pd(std::f64::consts::LOG2_E)));
+            let x = _mm512_min_pd(
+                _mm512_max_pd(x, _mm512_set1_pd(EXP_LO)),
+                _mm512_set1_pd(EXP_HI),
+            );
+            let n = _mm512_roundscale_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+                _mm512_mul_pd(x, _mm512_set1_pd(std::f64::consts::LOG2_E)),
+            );
             let mut r = _mm512_fnmadd_pd(n, _mm512_set1_pd(LN2_HI), x);
             r = _mm512_fnmadd_pd(n, _mm512_set1_pd(LN2_LO), r);
             let mut p = _mm512_set1_pd(EXP_POLY[0]);
@@ -667,7 +764,17 @@ mod x86 {
             _mm512_fmadd_pd(p, q, acc)
         }
         #[inline(always)]
-        unsafe fn gemm(m: usize, n: usize, k: usize, a: *const f64, lda: usize, b: *const f64, ldb: usize, c: *mut f64, ldc: usize) {
+        unsafe fn gemm(
+            m: usize,
+            n: usize,
+            k: usize,
+            a: *const f64,
+            lda: usize,
+            b: *const f64,
+            ldb: usize,
+            c: *mut f64,
+            ldc: usize,
+        ) {
             gemm_blocked::<Self, 8>(m, n, k, a, lda, b, ldb, c, ldc)
         }
     }
@@ -750,7 +857,17 @@ mod x86 {
             _mm256_fmadd_ps(p, q, acc)
         }
         #[inline(always)]
-        unsafe fn gemm(m: usize, n: usize, k: usize, a: *const f32, lda: usize, b: *const f32, ldb: usize, c: *mut f32, ldc: usize) {
+        unsafe fn gemm(
+            m: usize,
+            n: usize,
+            k: usize,
+            a: *const f32,
+            lda: usize,
+            b: *const f32,
+            ldb: usize,
+            c: *mut f32,
+            ldc: usize,
+        ) {
             gemm_blocked::<Self, 4>(m, n, k, a, lda, b, ldb, c, ldc)
         }
     }
@@ -798,8 +915,13 @@ mod x86 {
         }
         #[inline(always)]
         unsafe fn exp(x: __m512) -> __m512 {
-            let x = _mm512_min_ps(_mm512_max_ps(x, _mm512_set1_ps(EXP_LO_F)), _mm512_set1_ps(EXP_HI_F));
-            let n = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm512_mul_ps(x, _mm512_set1_ps(std::f32::consts::LOG2_E)));
+            let x = _mm512_min_ps(
+                _mm512_max_ps(x, _mm512_set1_ps(EXP_LO_F)),
+                _mm512_set1_ps(EXP_HI_F),
+            );
+            let n = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+                _mm512_mul_ps(x, _mm512_set1_ps(std::f32::consts::LOG2_E)),
+            );
             let mut r = _mm512_fnmadd_ps(n, _mm512_set1_ps(LN2_HI_F), x);
             r = _mm512_fnmadd_ps(n, _mm512_set1_ps(LN2_LO_F), r);
             let mut p = _mm512_set1_ps(EXP_POLY_F[0]);
@@ -841,7 +963,17 @@ mod x86 {
             _mm256_fmadd_ps(p, q, acc)
         }
         #[inline(always)]
-        unsafe fn gemm(m: usize, n: usize, k: usize, a: *const f32, lda: usize, b: *const f32, ldb: usize, c: *mut f32, ldc: usize) {
+        unsafe fn gemm(
+            m: usize,
+            n: usize,
+            k: usize,
+            a: *const f32,
+            lda: usize,
+            b: *const f32,
+            ldb: usize,
+            c: *mut f32,
+            ldc: usize,
+        ) {
             gemm_blocked::<Self, 8>(m, n, k, a, lda, b, ldb, c, ldc)
         }
     }
@@ -850,12 +982,37 @@ mod x86 {
 /// Safe GEMM wrapper with bounds checks (the generated code calls this).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn gemm<I: Isa>(m: usize, n: usize, k: usize, a: &[I::F], lda: usize, b: &[I::F], ldb: usize, c: &mut [I::F], ldc: usize) {
+pub unsafe fn gemm<I: Isa>(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[I::F],
+    lda: usize,
+    b: &[I::F],
+    ldb: usize,
+    c: &mut [I::F],
+    ldc: usize,
+) {
     if m == 0 || n == 0 || k == 0 {
         return;
     }
-    assert!(a.len() >= (m - 1) * lda + k && b.len() >= (k - 1) * ldb + n && c.len() >= (m - 1) * ldc + n, "gemm bounds");
-    I::gemm(m, n, k, a.as_ptr(), lda, b.as_ptr(), ldb, c.as_mut_ptr(), ldc)
+    assert!(
+        a.len() >= (m - 1) * lda + k
+            && b.len() >= (k - 1) * ldb + n
+            && c.len() >= (m - 1) * ldc + n,
+        "gemm bounds"
+    );
+    I::gemm(
+        m,
+        n,
+        k,
+        a.as_ptr(),
+        lda,
+        b.as_ptr(),
+        ldb,
+        c.as_mut_ptr(),
+        ldc,
+    )
 }
 
 #[cfg(test)]
@@ -863,8 +1020,12 @@ mod tests {
     use super::*;
 
     fn check<I: Isa, R: Isa<F = I::F>>(m: usize, n: usize, k: usize) {
-        let a: Vec<I::F> = (0..m * k).map(|x| I::F::from_f64(((x * 7919) % 13) as f64 - 6.0)).collect();
-        let b: Vec<I::F> = (0..k * n).map(|x| I::F::from_f64(((x * 104729) % 11) as f64 * 0.5 - 2.0)).collect();
+        let a: Vec<I::F> = (0..m * k)
+            .map(|x| I::F::from_f64(((x * 7919) % 13) as f64 - 6.0))
+            .collect();
+        let b: Vec<I::F> = (0..k * n)
+            .map(|x| I::F::from_f64(((x * 104729) % 11) as f64 * 0.5 - 2.0))
+            .collect();
         let mut c = vec![I::F::ONE; m * n];
         let mut r = c.clone();
         unsafe { gemm::<I>(m, n, k, &a, k, &b, n, &mut c, n) };
@@ -872,7 +1033,15 @@ mod tests {
         assert_eq!(c, r, "{m}x{n}x{k}");
     }
 
-    const SHAPES: &[(usize, usize, usize)] = &[(1, 1, 1), (3, 5, 7), (9, 16, 10), (17, 33, 64), (8, 1280, 64), (40, 64, 512), (5, 10, 64)];
+    const SHAPES: &[(usize, usize, usize)] = &[
+        (1, 1, 1),
+        (3, 5, 7),
+        (9, 16, 10),
+        (17, 33, 64),
+        (8, 1280, 64),
+        (40, 64, 512),
+        (5, 10, 64),
+    ];
 
     #[test]
     fn gemm_variants_agree() {
@@ -943,6 +1112,245 @@ mod tests {
                 let (e, f) = unsafe { a5() };
                 assert!(e < 1e-15 && f < 4e-7, "avx512 exp rel err {e} / f32 {f}");
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wasm32 SIMD128 (compile-time feature: build with -C target-feature=+simd128)
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub use wasm::{Wasm128, Wasm128F32};
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm {
+    use super::*;
+    use core::arch::wasm32::*;
+
+    /// f64x2 vectors; the 8-lane contraction chunk is four of them.
+    #[derive(Clone, Copy)]
+    pub struct Wasm128;
+
+    impl Isa for Wasm128 {
+        type F = f64;
+        type V = v128;
+        type C = [v128; 4];
+        const W: usize = 2;
+        #[inline(always)]
+        unsafe fn zero() -> v128 {
+            f64x2_splat(0.0)
+        }
+        #[inline(always)]
+        unsafe fn splat(x: f64) -> v128 {
+            f64x2_splat(x)
+        }
+        #[inline(always)]
+        unsafe fn load(p: *const f64) -> v128 {
+            v128_load(p as *const v128)
+        }
+        #[inline(always)]
+        unsafe fn store(p: *mut f64, v: v128) {
+            v128_store(p as *mut v128, v)
+        }
+        #[inline(always)]
+        unsafe fn add(a: v128, b: v128) -> v128 {
+            f64x2_add(a, b)
+        }
+        #[inline(always)]
+        unsafe fn mul(a: v128, b: v128) -> v128 {
+            f64x2_mul(a, b)
+        }
+        #[inline(always)]
+        unsafe fn fma(a: v128, b: v128, c: v128) -> v128 {
+            f64x2_add(f64x2_mul(a, b), c)
+        }
+        #[inline(always)]
+        unsafe fn hsum(v: v128) -> f64 {
+            f64x2_extract_lane::<0>(v) + f64x2_extract_lane::<1>(v)
+        }
+        #[inline(always)]
+        unsafe fn exp(x: v128) -> v128 {
+            f64x2(
+                f64x2_extract_lane::<0>(x).exp(),
+                f64x2_extract_lane::<1>(x).exp(),
+            )
+        }
+        #[inline(always)]
+        unsafe fn div(a: v128, b: v128) -> v128 {
+            f64x2_div(a, b)
+        }
+        #[inline(always)]
+        unsafe fn czero() -> Self::C {
+            [f64x2_splat(0.0); 4]
+        }
+        #[inline(always)]
+        unsafe fn cload(p: *const f64) -> Self::C {
+            [
+                Self::load(p),
+                Self::load(p.add(2)),
+                Self::load(p.add(4)),
+                Self::load(p.add(6)),
+            ]
+        }
+        #[inline(always)]
+        unsafe fn cstore(p: *mut f64, v: Self::C) {
+            for i in 0..4 {
+                Self::store(p.add(2 * i), v[i]);
+            }
+        }
+        #[inline(always)]
+        unsafe fn cmul(a: Self::C, b: Self::C) -> Self::C {
+            [
+                f64x2_mul(a[0], b[0]),
+                f64x2_mul(a[1], b[1]),
+                f64x2_mul(a[2], b[2]),
+                f64x2_mul(a[3], b[3]),
+            ]
+        }
+        #[inline(always)]
+        unsafe fn cadd(a: Self::C, b: Self::C) -> Self::C {
+            [
+                f64x2_add(a[0], b[0]),
+                f64x2_add(a[1], b[1]),
+                f64x2_add(a[2], b[2]),
+                f64x2_add(a[3], b[3]),
+            ]
+        }
+        #[inline(always)]
+        unsafe fn caxpy(acc: Self::C, a: f64, x: Self::C) -> Self::C {
+            let av = f64x2_splat(a);
+            [
+                Self::fma(av, x[0], acc[0]),
+                Self::fma(av, x[1], acc[1]),
+                Self::fma(av, x[2], acc[2]),
+                Self::fma(av, x[3], acc[3]),
+            ]
+        }
+        #[inline(always)]
+        unsafe fn cfma(acc: Self::C, p: Self::C, q: Self::C) -> Self::C {
+            [
+                Self::fma(p[0], q[0], acc[0]),
+                Self::fma(p[1], q[1], acc[1]),
+                Self::fma(p[2], q[2], acc[2]),
+                Self::fma(p[3], q[3], acc[3]),
+            ]
+        }
+        #[inline(always)]
+        unsafe fn gemm(
+            m: usize,
+            n: usize,
+            k: usize,
+            a: *const f64,
+            lda: usize,
+            b: *const f64,
+            ldb: usize,
+            c: *mut f64,
+            ldc: usize,
+        ) {
+            gemm_blocked::<Self, 4>(m, n, k, a, lda, b, ldb, c, ldc)
+        }
+    }
+
+    /// f32x4 vectors; the 8-lane contraction chunk is two of them.
+    #[derive(Clone, Copy)]
+    pub struct Wasm128F32;
+
+    impl Isa for Wasm128F32 {
+        type F = f32;
+        type V = v128;
+        type C = [v128; 2];
+        const W: usize = 4;
+        #[inline(always)]
+        unsafe fn zero() -> v128 {
+            f32x4_splat(0.0)
+        }
+        #[inline(always)]
+        unsafe fn splat(x: f32) -> v128 {
+            f32x4_splat(x)
+        }
+        #[inline(always)]
+        unsafe fn load(p: *const f32) -> v128 {
+            v128_load(p as *const v128)
+        }
+        #[inline(always)]
+        unsafe fn store(p: *mut f32, v: v128) {
+            v128_store(p as *mut v128, v)
+        }
+        #[inline(always)]
+        unsafe fn add(a: v128, b: v128) -> v128 {
+            f32x4_add(a, b)
+        }
+        #[inline(always)]
+        unsafe fn mul(a: v128, b: v128) -> v128 {
+            f32x4_mul(a, b)
+        }
+        #[inline(always)]
+        unsafe fn fma(a: v128, b: v128, c: v128) -> v128 {
+            f32x4_add(f32x4_mul(a, b), c)
+        }
+        #[inline(always)]
+        unsafe fn hsum(v: v128) -> f32 {
+            f32x4_extract_lane::<0>(v)
+                + f32x4_extract_lane::<1>(v)
+                + f32x4_extract_lane::<2>(v)
+                + f32x4_extract_lane::<3>(v)
+        }
+        #[inline(always)]
+        unsafe fn exp(x: v128) -> v128 {
+            f32x4(
+                f32x4_extract_lane::<0>(x).exp(),
+                f32x4_extract_lane::<1>(x).exp(),
+                f32x4_extract_lane::<2>(x).exp(),
+                f32x4_extract_lane::<3>(x).exp(),
+            )
+        }
+        #[inline(always)]
+        unsafe fn div(a: v128, b: v128) -> v128 {
+            f32x4_div(a, b)
+        }
+        #[inline(always)]
+        unsafe fn czero() -> Self::C {
+            [f32x4_splat(0.0); 2]
+        }
+        #[inline(always)]
+        unsafe fn cload(p: *const f32) -> Self::C {
+            [Self::load(p), Self::load(p.add(4))]
+        }
+        #[inline(always)]
+        unsafe fn cstore(p: *mut f32, v: Self::C) {
+            Self::store(p, v[0]);
+            Self::store(p.add(4), v[1]);
+        }
+        #[inline(always)]
+        unsafe fn cmul(a: Self::C, b: Self::C) -> Self::C {
+            [f32x4_mul(a[0], b[0]), f32x4_mul(a[1], b[1])]
+        }
+        #[inline(always)]
+        unsafe fn cadd(a: Self::C, b: Self::C) -> Self::C {
+            [f32x4_add(a[0], b[0]), f32x4_add(a[1], b[1])]
+        }
+        #[inline(always)]
+        unsafe fn caxpy(acc: Self::C, a: f32, x: Self::C) -> Self::C {
+            let av = f32x4_splat(a);
+            [Self::fma(av, x[0], acc[0]), Self::fma(av, x[1], acc[1])]
+        }
+        #[inline(always)]
+        unsafe fn cfma(acc: Self::C, p: Self::C, q: Self::C) -> Self::C {
+            [Self::fma(p[0], q[0], acc[0]), Self::fma(p[1], q[1], acc[1])]
+        }
+        #[inline(always)]
+        unsafe fn gemm(
+            m: usize,
+            n: usize,
+            k: usize,
+            a: *const f32,
+            lda: usize,
+            b: *const f32,
+            ldb: usize,
+            c: *mut f32,
+            ldc: usize,
+        ) {
+            gemm_blocked::<Self, 4>(m, n, k, a, lda, b, ldb, c, ldc)
         }
     }
 }

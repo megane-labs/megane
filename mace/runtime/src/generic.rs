@@ -52,7 +52,13 @@ pub struct EdgeGeom {
     pub tp_cut: Vec<f64>,
 }
 
-pub fn edge_geometry(d: &ModelDesc, w: &[f64], positions: &[[f64; 3]], edges: &EdgeList, shifts: &[[f64; 3]]) -> EdgeGeom {
+pub fn edge_geometry(
+    d: &ModelDesc,
+    w: &[f64],
+    positions: &[[f64; 3]],
+    edges: &EdgeList,
+    shifts: &[[f64; 3]],
+) -> EdgeGeom {
     let ne = edges.len();
     let n_sh = d.n_sh();
     let nb = d.n_bessel;
@@ -79,7 +85,10 @@ pub fn edge_geometry(d: &ModelDesc, w: &[f64], positions: &[[f64; 3]], edges: &E
         let u = [v[0] * inv, v[1] * inv, v[2] * inv];
         let y = &mut g.sh[e * n_sh..(e + 1) * n_sh];
         for t in d.sh_terms {
-            y[t.comp] += t.coef * u[0].powi(t.pow[0] as i32) * u[1].powi(t.pow[1] as i32) * u[2].powi(t.pow[2] as i32);
+            y[t.comp] += t.coef
+                * u[0].powi(t.pow[0] as i32)
+                * u[1].powi(t.pow[1] as i32)
+                * u[2].powi(t.pow[2] as i32);
         }
         let (cut, _) = poly_cutoff(len, d.r_max, d.cutoff_p);
         let f = &mut g.feats[e * nb..(e + 1) * nb];
@@ -97,7 +106,14 @@ pub fn edge_geometry(d: &ModelDesc, w: &[f64], positions: &[[f64; 3]], edges: &E
 }
 
 /// `y += x . W` for every path, on `n` rows.
-pub fn lin_apply(lin: &BlockLinear, w: &[f64], x: &[f64], n: usize, species: &[usize], y: &mut [f64]) {
+pub fn lin_apply(
+    lin: &BlockLinear,
+    w: &[f64],
+    x: &[f64],
+    n: usize,
+    species: &[usize],
+    y: &mut [f64],
+) {
     let din = irreps_dim(lin.irreps_in);
     let dout = irreps_dim(lin.irreps_out);
     let oi = irreps_offsets(lin.irreps_in);
@@ -107,7 +123,11 @@ pub fn lin_apply(lin: &BlockLinear, w: &[f64], x: &[f64], n: usize, species: &[u
         let ib = lin.irreps_out[p.b];
         let (ma, mb, dd) = (ia.mul, ib.mul, ia.d());
         for i in 0..n {
-            let wm = if lin.per_element { &w[p.w_off + species[i] * ma * mb..] } else { &w[p.w_off..] };
+            let wm = if lin.per_element {
+                &w[p.w_off + species[i] * ma * mb..]
+            } else {
+                &w[p.w_off..]
+            };
             let xr = &x[i * din + oi[p.a]..];
             let yr = &mut y[i * dout + oo[p.b]..];
             for u in 0..ma {
@@ -124,7 +144,13 @@ pub fn lin_apply(lin: &BlockLinear, w: &[f64], x: &[f64], n: usize, species: &[u
 
 /// Radial MLP for one edge; `acts[i]` receives the pre-activation of
 /// hidden layer `i` when requested (needed by the backward pass).
-pub fn mlp_forward(m: &Mlp, w: &[f64], x: &[f64], out: &mut [f64], mut pre: Option<&mut Vec<Vec<f64>>>) {
+pub fn mlp_forward(
+    m: &Mlp,
+    w: &[f64],
+    x: &[f64],
+    out: &mut [f64],
+    mut pre: Option<&mut Vec<Vec<f64>>>,
+) {
     let mut cur = x.to_vec();
     let nl = m.dims.len() - 1;
     for l in 0..nl {
@@ -168,7 +194,9 @@ pub fn tp_accumulate(tp: &ConvTp, w: &[f64], x1: &[f64], x2: &[f64], tw: &[f64],
                 let mut acc = 0.0;
                 for i in 0..d1 {
                     for j in 0..d2 {
-                        acc += cg[(i * d2 + j) * d3 + k] * x1[o1[p.i1] + u * d1 + i] * x2[o2[p.i2] + j];
+                        acc += cg[(i * d2 + j) * d3 + k]
+                            * x1[o1[p.i1] + u * d1 + i]
+                            * x2[o2[p.i2] + j];
                     }
                 }
                 msg[oo[p.io] + u * d3 + k] += wu * acc;
@@ -206,7 +234,14 @@ pub struct ContractionTables {
     pub t: Vec<Vec<Vec<f64>>>,
 }
 
-pub fn contraction_tables(c: &Contraction, w: &[f64], n_ell: usize, k: usize, n_elem: usize, present: &[bool]) -> ContractionTables {
+pub fn contraction_tables(
+    c: &Contraction,
+    w: &[f64],
+    n_ell: usize,
+    k: usize,
+    n_elem: usize,
+    present: &[bool],
+) -> ContractionTables {
     let dm = 2 * c.l + 1;
     let mut t = Vec::new();
     for nu in 1..=c.correlation {
@@ -240,7 +275,15 @@ pub fn contraction_tables(c: &Contraction, w: &[f64], n_ell: usize, k: usize, n_
 }
 
 /// Contract one channel: `a` is `[n_ell]`, returns `[2L+1]`.
-pub fn contract_channel(c: &Contraction, tabs: &ContractionTables, elem: usize, ch: usize, n_ell: usize, a: &[f64], out: &mut [f64]) {
+pub fn contract_channel(
+    c: &Contraction,
+    tabs: &ContractionTables,
+    elem: usize,
+    ch: usize,
+    n_ell: usize,
+    a: &[f64],
+    out: &mut [f64],
+) {
     let dm = 2 * c.l + 1;
     let nu_max = c.correlation;
     let width = |nu: usize| dm * n_ell.pow(nu as u32);
@@ -287,7 +330,14 @@ pub struct Forward {
     pub tape: Tape,
 }
 
-pub fn forward(d: &ModelDesc, w: &[f64], positions: &[[f64; 3]], species: &[usize], edges: &EdgeList, shifts: &[[f64; 3]]) -> Forward {
+pub fn forward(
+    d: &ModelDesc,
+    w: &[f64],
+    positions: &[[f64; 3]],
+    species: &[usize],
+    edges: &EdgeList,
+    shifts: &[[f64; 3]],
+) -> Forward {
     let n = positions.len();
     let geom = edge_geometry(d, w, positions, edges, shifts);
     let n_elem = d.n_elem();
@@ -299,9 +349,17 @@ pub fn forward(d: &ModelDesc, w: &[f64], positions: &[[f64; 3]], species: &[usiz
     let k0 = d.n_feat0;
     let mut h = vec![0.0; n * k0];
     for i in 0..n {
-        h[i * k0..(i + 1) * k0].copy_from_slice(&w[d.embedding_off + species[i] * k0..d.embedding_off + (species[i] + 1) * k0]);
+        h[i * k0..(i + 1) * k0].copy_from_slice(
+            &w[d.embedding_off + species[i] * k0..d.embedding_off + (species[i] + 1) * k0],
+        );
     }
-    let mut tape = Tape { geom, h: Vec::new(), hup: Vec::new(), a: Vec::new(), tables: Vec::new() };
+    let mut tape = Tape {
+        geom,
+        h: Vec::new(),
+        hup: Vec::new(),
+        a: Vec::new(),
+        tables: Vec::new(),
+    };
     let mut node_inter = vec![0.0; n];
     for (t, layer) in d.layers.iter().enumerate() {
         let din = irreps_dim(layer.irreps_in);
@@ -321,14 +379,27 @@ pub fn forward(d: &ModelDesc, w: &[f64], positions: &[[f64; 3]], species: &[usiz
         for e in 0..edges.len() {
             let s = edges.sender[e] as usize;
             let r = edges.receiver[e] as usize;
-            mlp_forward(&layer.radial, w, &geom.feats[e * geom.n_feat..(e + 1) * geom.n_feat], &mut tw, None);
+            mlp_forward(
+                &layer.radial,
+                w,
+                &geom.feats[e * geom.n_feat..(e + 1) * geom.n_feat],
+                &mut tw,
+                None,
+            );
             let cut = geom.tp_cut[e];
             if cut != 1.0 {
                 for v in tw.iter_mut() {
                     *v *= cut;
                 }
             }
-            tp_accumulate(&layer.tp, w, &hup[s * din..(s + 1) * din], &geom.sh[e * geom.n_sh..(e + 1) * geom.n_sh], &tw, &mut msg[r * dmid..(r + 1) * dmid]);
+            tp_accumulate(
+                &layer.tp,
+                w,
+                &hup[s * din..(s + 1) * din],
+                &geom.sh[e * geom.n_sh..(e + 1) * geom.n_sh],
+                &tw,
+                &mut msg[r * dmid..(r + 1) * dmid],
+            );
         }
         let mut lin = vec![0.0; n * dtgt];
         lin_apply(&layer.linear, w, &msg, n, species, &mut lin);
@@ -355,7 +426,15 @@ pub fn forward(d: &ModelDesc, w: &[f64], positions: &[[f64; 3]], species: &[usiz
                 let dm = 2 * c.l + 1;
                 for ch in 0..kch {
                     let ai = &a[(i * kch + ch) * n_ell..(i * kch + ch + 1) * n_ell];
-                    contract_channel(c, tab, species[i], ch, n_ell, ai, &mut b[i * dhid + off + ch * dm..i * dhid + off + (ch + 1) * dm]);
+                    contract_channel(
+                        c,
+                        tab,
+                        species[i],
+                        ch,
+                        n_ell,
+                        ai,
+                        &mut b[i * dhid + off + ch * dm..i * dhid + off + (ch + 1) * dm],
+                    );
                 }
                 off += kch * dm;
             }
@@ -384,15 +463,30 @@ pub fn forward(d: &ModelDesc, w: &[f64], positions: &[[f64; 3]], species: &[usiz
     let (mut e0_sum, mut inter_sum) = (0.0, 0.0);
     for i in 0..n {
         let e0 = w[d.e0_off + species[i]];
-        let inter = if d.scale_shift { d.scale * node_inter[i] + d.shift } else { node_inter[i] };
+        let inter = if d.scale_shift {
+            d.scale * node_inter[i] + d.shift
+        } else {
+            node_inter[i]
+        };
         node_energy[i] = e0 + inter;
         e0_sum += e0;
         inter_sum += inter;
     }
-    Forward { energy: e0_sum + inter_sum, interaction_energy: inter_sum, node_energy, tape }
+    Forward {
+        energy: e0_sum + inter_sum,
+        interaction_energy: inter_sum,
+        node_energy,
+        tape,
+    }
 }
 
-pub fn readout_forward(ro: &Readout, w: &[f64], h: &[f64], n: usize, species: &[usize]) -> Vec<f64> {
+pub fn readout_forward(
+    ro: &Readout,
+    w: &[f64],
+    h: &[f64],
+    n: usize,
+    species: &[usize],
+) -> Vec<f64> {
     let d1 = irreps_dim(ro.linear1.irreps_out);
     let mut y = vec![0.0; n * d1];
     lin_apply(&ro.linear1, w, h, n, species, &mut y);
@@ -413,7 +507,14 @@ pub fn readout_forward(ro: &Readout, w: &[f64], h: &[f64], n: usize, species: &[
 // Backward pass (forces). Written out by hand, no automatic differentiation.
 
 /// `gx += gy . W^T` for every path (adjoint of [`lin_apply`]).
-pub fn lin_apply_t(lin: &BlockLinear, w: &[f64], gy: &[f64], n: usize, species: &[usize], gx: &mut [f64]) {
+pub fn lin_apply_t(
+    lin: &BlockLinear,
+    w: &[f64],
+    gy: &[f64],
+    n: usize,
+    species: &[usize],
+    gx: &mut [f64],
+) {
     let din = irreps_dim(lin.irreps_in);
     let dout = irreps_dim(lin.irreps_out);
     let oi = irreps_offsets(lin.irreps_in);
@@ -423,7 +524,11 @@ pub fn lin_apply_t(lin: &BlockLinear, w: &[f64], gy: &[f64], n: usize, species: 
         let ib = lin.irreps_out[p.b];
         let (ma, mb, dd) = (ia.mul, ib.mul, ia.d());
         for i in 0..n {
-            let wm = if lin.per_element { &w[p.w_off + species[i] * ma * mb..] } else { &w[p.w_off..] };
+            let wm = if lin.per_element {
+                &w[p.w_off + species[i] * ma * mb..]
+            } else {
+                &w[p.w_off..]
+            };
             let gyr = &gy[i * dout + oo[p.b]..];
             let gxr = &mut gx[i * din + oi[p.a]..];
             for u in 0..ma {
@@ -439,7 +544,15 @@ pub fn lin_apply_t(lin: &BlockLinear, w: &[f64], gy: &[f64], n: usize, species: 
 }
 
 /// d(readout)/dh for every node (the readout output is one scalar per node).
-pub fn readout_backward(ro: &Readout, w: &[f64], h: &[f64], n: usize, species: &[usize], scale: f64, gh: &mut [f64]) {
+pub fn readout_backward(
+    ro: &Readout,
+    w: &[f64],
+    h: &[f64],
+    n: usize,
+    species: &[usize],
+    scale: f64,
+    gh: &mut [f64],
+) {
     let d1 = irreps_dim(ro.linear1.irreps_out);
     match &ro.linear2 {
         None => {
@@ -461,7 +574,16 @@ pub fn readout_backward(ro: &Readout, w: &[f64], h: &[f64], n: usize, species: &
 }
 
 /// Backward of [`contract_channel`]: `ga += (dB/da)^T gb`.
-pub fn contract_channel_backward(c: &Contraction, tabs: &ContractionTables, elem: usize, ch: usize, n_ell: usize, a: &[f64], gb: &[f64], ga: &mut [f64]) {
+pub fn contract_channel_backward(
+    c: &Contraction,
+    tabs: &ContractionTables,
+    elem: usize,
+    ch: usize,
+    n_ell: usize,
+    a: &[f64],
+    gb: &[f64],
+    ga: &mut [f64],
+) {
     let dm = 2 * c.l + 1;
     let nu_max = c.correlation;
     let width = |nu: usize| dm * n_ell.pow(nu as u32);
@@ -470,14 +592,22 @@ pub fn contract_channel_backward(c: &Contraction, tabs: &ContractionTables, elem
     let mut ys: Vec<Vec<f64>> = vec![Vec::new(); nu_max];
     let mut cur = vec![0.0; width(nu_max - 1)];
     for (x, v) in cur.iter_mut().enumerate() {
-        *v = tmax[x * n_ell..(x + 1) * n_ell].iter().zip(a).map(|(p, q)| p * q).sum();
+        *v = tmax[x * n_ell..(x + 1) * n_ell]
+            .iter()
+            .zip(a)
+            .map(|(p, q)| p * q)
+            .sum();
     }
     for nu in (1..nu_max).rev() {
         let t = &tabs.t[nu - 1][elem][ch * width(nu)..(ch + 1) * width(nu)];
         let y: Vec<f64> = cur.iter().zip(t).map(|(p, q)| p + q).collect();
         let mut next = vec![0.0; width(nu - 1)];
         for (x, v) in next.iter_mut().enumerate() {
-            *v = y[x * n_ell..(x + 1) * n_ell].iter().zip(a).map(|(p, q)| p * q).sum();
+            *v = y[x * n_ell..(x + 1) * n_ell]
+                .iter()
+                .zip(a)
+                .map(|(p, q)| p * q)
+                .sum();
         }
         ys[nu] = y;
         cur = next;
@@ -504,7 +634,17 @@ pub fn contract_channel_backward(c: &Contraction, tabs: &ContractionTables, elem
 
 /// Backward of [`tp_accumulate`] for one edge.
 #[allow(clippy::too_many_arguments)]
-pub fn tp_backward(tp: &ConvTp, w: &[f64], x1: &[f64], x2: &[f64], tw: &[f64], g: &[f64], gx1: &mut [f64], gx2: &mut [f64], gtw: &mut [f64]) {
+pub fn tp_backward(
+    tp: &ConvTp,
+    w: &[f64],
+    x1: &[f64],
+    x2: &[f64],
+    tw: &[f64],
+    g: &[f64],
+    gx1: &mut [f64],
+    gx2: &mut [f64],
+    gtw: &mut [f64],
+) {
     let o1 = irreps_offsets(tp.irreps_in1);
     let o2 = irreps_offsets(tp.irreps_in2);
     let oo = irreps_offsets(tp.irreps_out);
@@ -560,7 +700,14 @@ pub fn mlp_backward(m: &Mlp, w: &[f64], pre: &[Vec<f64>], gout: &[f64], gx: &mut
 }
 
 /// Forces `-dE/dr` from a forward tape.
-pub fn backward(d: &ModelDesc, w: &[f64], positions: &[[f64; 3]], species: &[usize], edges: &EdgeList, fwd: &Forward) -> Vec<[f64; 3]> {
+pub fn backward(
+    d: &ModelDesc,
+    w: &[f64],
+    positions: &[[f64; 3]],
+    species: &[usize],
+    edges: &EdgeList,
+    fwd: &Forward,
+) -> Vec<[f64; 3]> {
     let n = positions.len();
     let ne = edges.len();
     let tape = &fwd.tape;
@@ -579,7 +726,15 @@ pub fn backward(d: &ModelDesc, w: &[f64], positions: &[[f64; 3]], species: &[usi
         let dhid = irreps_dim(layer.hidden_out);
         let dmid = irreps_dim(layer.tp.irreps_out);
         let dtgt = irreps_dim(layer.target_irreps);
-        readout_backward(&d.readouts[t], w, &tape.h[t + 1], n, species, escale, &mut gh_next);
+        readout_backward(
+            &d.readouts[t],
+            w,
+            &tape.h[t + 1],
+            n,
+            species,
+            escale,
+            &mut gh_next,
+        );
         // product: h = LinProd(B) + sc
         let mut gb = vec![0.0; n * irreps_dim(layer.product_linear.irreps_in)];
         lin_apply_t(&layer.product_linear, w, &gh_next, n, species, &mut gb);
@@ -595,7 +750,16 @@ pub fn backward(d: &ModelDesc, w: &[f64], positions: &[[f64; 3]], species: &[usi
                 for ch in 0..kch {
                     let base = (i * kch + ch) * n_ell;
                     let gbi = &gb[i * dhid + off + ch * dm..i * dhid + off + (ch + 1) * dm];
-                    contract_channel_backward(c, tab, species[i], ch, n_ell, &a[base..base + n_ell], gbi, &mut ga[base..base + n_ell]);
+                    contract_channel_backward(
+                        c,
+                        tab,
+                        species[i],
+                        ch,
+                        n_ell,
+                        &a[base..base + n_ell],
+                        gbi,
+                        &mut ga[base..base + n_ell],
+                    );
                 }
                 off += kch * dm;
             }
@@ -630,14 +794,22 @@ pub fn backward(d: &ModelDesc, w: &[f64], positions: &[[f64; 3]], species: &[usi
         let mut ghup = vec![0.0; n * din];
         let numel = layer.tp.weight_numel;
         let nhid = layer.radial.dims.len() - 2;
-        let mut pre: Vec<Vec<f64>> = (0..nhid).map(|l| vec![0.0; layer.radial.dims[l + 1]]).collect();
+        let mut pre: Vec<Vec<f64>> = (0..nhid)
+            .map(|l| vec![0.0; layer.radial.dims[l + 1]])
+            .collect();
         let mut tw = vec![0.0; numel];
         let mut gtw = vec![0.0; numel];
         let mut gf = vec![0.0; nb];
         for e in 0..ne {
             let s = edges.sender[e] as usize;
             let r = edges.receiver[e] as usize;
-            mlp_forward(&layer.radial, w, &geom.feats[e * nb..(e + 1) * nb], &mut tw, Some(&mut pre));
+            mlp_forward(
+                &layer.radial,
+                w,
+                &geom.feats[e * nb..(e + 1) * nb],
+                &mut tw,
+                Some(&mut pre),
+            );
             let cut = geom.tp_cut[e];
             let raw = tw.clone();
             if cut != 1.0 {
@@ -646,7 +818,17 @@ pub fn backward(d: &ModelDesc, w: &[f64], positions: &[[f64; 3]], species: &[usi
                 }
             }
             gtw.iter_mut().for_each(|v| *v = 0.0);
-            tp_backward(&layer.tp, w, &hup[s * din..(s + 1) * din], &geom.sh[e * n_sh..(e + 1) * n_sh], &tw, &gmsg[r * dmid..(r + 1) * dmid], &mut ghup[s * din..(s + 1) * din], &mut g_sh[e * n_sh..(e + 1) * n_sh], &mut gtw);
+            tp_backward(
+                &layer.tp,
+                w,
+                &hup[s * din..(s + 1) * din],
+                &geom.sh[e * n_sh..(e + 1) * n_sh],
+                &tw,
+                &gmsg[r * dmid..(r + 1) * dmid],
+                &mut ghup[s * din..(s + 1) * din],
+                &mut g_sh[e * n_sh..(e + 1) * n_sh],
+                &mut gtw,
+            );
             if !d.cutoff_on_features {
                 g_cut[e] += gtw.iter().zip(&raw).map(|(a, b)| a * b).sum::<f64>();
                 for v in gtw.iter_mut() {
@@ -696,7 +878,11 @@ pub fn backward(d: &ModelDesc, w: &[f64], positions: &[[f64; 3]], species: &[usi
             }
         }
         let gdot = gu[0] * u[0] + gu[1] * u[1] + gu[2] * u[2];
-        let mut gv = [(gu[0] - gdot * u[0]) * inv, (gu[1] - gdot * u[1]) * inv, (gu[2] - gdot * u[2]) * inv];
+        let mut gv = [
+            (gu[0] - gdot * u[0]) * inv,
+            (gu[1] - gdot * u[1]) * inv,
+            (gu[2] - gdot * u[2]) * inv,
+        ];
         // radial features
         let (cut, dcut) = poly_cutoff(len, d.r_max, d.cutoff_p);
         let mut glen = 0.0;
@@ -704,7 +890,11 @@ pub fn backward(d: &ModelDesc, w: &[f64], positions: &[[f64; 3]], species: &[usi
             let (sn, cs) = (bw[k] * len).sin_cos();
             let b = d.bessel_prefactor * sn / len;
             let db = d.bessel_prefactor * (bw[k] * cs / len - sn / (len * len));
-            let df = if d.cutoff_on_features { db * cut + b * dcut } else { db };
+            let df = if d.cutoff_on_features {
+                db * cut + b * dcut
+            } else {
+                db
+            };
             glen += g_feat[e * nb + k] * df;
         }
         glen += g_cut[e] * dcut;

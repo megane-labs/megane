@@ -31,7 +31,11 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 fn norm(a: [f64; 3]) -> f64 {
     dot(a, a).sqrt()
@@ -106,9 +110,17 @@ fn invert(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
 }
 
 /// Build the directed edge list.
-pub fn build(positions: &[[f64; 3]], cell: &[[f64; 3]; 3], pbc: [bool; 3], cutoff: f64) -> EdgeList {
+pub fn build(
+    positions: &[[f64; 3]],
+    cell: &[[f64; 3]; 3],
+    pbc: [bool; 3],
+    cutoff: f64,
+) -> EdgeList {
     let n = positions.len();
-    let mut out = EdgeList { offsets: vec![0; n + 1], ..Default::default() };
+    let mut out = EdgeList {
+        offsets: vec![0; n + 1],
+        ..Default::default()
+    };
     if n == 0 {
         return out;
     }
@@ -161,8 +173,16 @@ pub fn build(positions: &[[f64; 3]], cell: &[[f64; 3]; 3], pbc: [bool; 3], cutof
             let extent = (mx - mn).max(0.0);
             nbins[d] = ((extent / span).floor() as usize).clamp(1, 1 << 16);
             lo[d] = mn;
-            width[d] = if extent > 0.0 { extent / nbins[d] as f64 } else { 1.0 };
-            reach[d] = if nbins[d] > 1 { (span / width[d]).ceil() as i64 } else { 0 };
+            width[d] = if extent > 0.0 {
+                extent / nbins[d] as f64
+            } else {
+                1.0
+            };
+            reach[d] = if nbins[d] > 1 {
+                (span / width[d]).ceil() as i64
+            } else {
+                0
+            };
         }
     }
     let total_bins = nbins[0] * nbins[1] * nbins[2];
@@ -280,7 +300,12 @@ pub fn shifts(edges: &EdgeList, cell: &[[f64; 3]; 3]) -> Vec<[f64; 3]> {
 mod tests {
     use super::*;
 
-    fn brute(positions: &[[f64; 3]], cell: &[[f64; 3]; 3], pbc: [bool; 3], rc: f64) -> Vec<(u32, u32, [i32; 3])> {
+    fn brute(
+        positions: &[[f64; 3]],
+        cell: &[[f64; 3]; 3],
+        pbc: [bool; 3],
+        rc: f64,
+    ) -> Vec<(u32, u32, [i32; 3])> {
         let r = |d: usize| if pbc[d] { 9 } else { 0 };
         let mut v = Vec::new();
         for i in 0..positions.len() {
@@ -293,7 +318,9 @@ mod tests {
                             }
                             let mut d = sub(positions[j], positions[i]);
                             for k in 0..3 {
-                                d[k] += a as f64 * cell[0][k] + b as f64 * cell[1][k] + c as f64 * cell[2][k];
+                                d[k] += a as f64 * cell[0][k]
+                                    + b as f64 * cell[1][k]
+                                    + c as f64 * cell[2][k];
                             }
                             if dot(d, d) < rc * rc {
                                 v.push((i as u32, j as u32, [a, b, c]));
@@ -308,17 +335,27 @@ mod tests {
     }
 
     fn lcg(seed: &mut u64) -> f64 {
-        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((*seed >> 11) as f64) / ((1u64 << 53) as f64)
     }
 
     fn check(cell: [[f64; 3]; 3], pbc: [bool; 3], n: usize, rc: f64, seed: u64, spread: f64) {
         let mut s = seed;
         let pos: Vec<[f64; 3]> = (0..n)
-            .map(|_| [lcg(&mut s) * spread - 1.0, lcg(&mut s) * spread + 2.0, lcg(&mut s) * spread - 3.0])
+            .map(|_| {
+                [
+                    lcg(&mut s) * spread - 1.0,
+                    lcg(&mut s) * spread + 2.0,
+                    lcg(&mut s) * spread - 3.0,
+                ]
+            })
             .collect();
         let e = build(&pos, &cell, pbc, rc);
-        let mut got: Vec<_> = (0..e.len()).map(|k| (e.sender[k], e.receiver[k], e.unit_shift[k])).collect();
+        let mut got: Vec<_> = (0..e.len())
+            .map(|k| (e.sender[k], e.receiver[k], e.unit_shift[k]))
+            .collect();
         // receiver grouping
         for j in 0..n {
             for k in e.offsets[j]..e.offsets[j + 1] {
@@ -326,7 +363,11 @@ mod tests {
             }
         }
         got.sort();
-        assert_eq!(got, brute(&pos, &cell, pbc, rc), "cell {cell:?} pbc {pbc:?}");
+        assert_eq!(
+            got,
+            brute(&pos, &cell, pbc, rc),
+            "cell {cell:?} pbc {pbc:?}"
+        );
     }
 
     #[test]
@@ -336,7 +377,12 @@ mod tests {
         let tric = [[4.6, 0.0, 0.0], [1.3, 4.9, 0.0], [-0.8, 1.1, 5.3]];
         let skew = [[3.0, 0.0, 0.0], [2.6, 1.6, 0.0], [1.4, 0.9, 2.2]];
         for (k, cell) in [cubic, small, tric, skew].into_iter().enumerate() {
-            for pbc in [[true; 3], [false; 3], [true, true, false], [false, true, false]] {
+            for pbc in [
+                [true; 3],
+                [false; 3],
+                [true, true, false],
+                [false, true, false],
+            ] {
                 check(cell, pbc, 23, 4.0, 7 + k as u64, 5.0);
                 check(cell, pbc, 9, 2.0, 11 + k as u64, 9.0);
             }
@@ -348,7 +394,12 @@ mod tests {
         let cell = [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 5.0]];
         assert!(build(&[], &cell, [true; 3], 3.0).is_empty());
         // one atom in a small periodic cell sees its own images
-        let e = build(&[[0.1, 0.2, 0.3]], &[[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]], [true; 3], 2.1);
+        let e = build(
+            &[[0.1, 0.2, 0.3]],
+            &[[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]],
+            [true; 3],
+            2.1,
+        );
         assert_eq!(e.len(), 6);
         assert!(build(&[[0.1, 0.2, 0.3]], &cell, [false; 3], 3.0).is_empty());
     }

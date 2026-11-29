@@ -1,0 +1,83 @@
+name: mace-rs
+
+# Code generator + Rust kernels for MACE models (mace/). Self-contained:
+# none of megane's own jobs build or test anything under mace/.
+on:
+  push:
+    branches: ["**"]
+    paths: ["mace/**", ".github/workflows/mace.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["mace/**", ".github/workflows/mace.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mace-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-unit:
+    name: Rust unit tests, fmt, clippy
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: mace } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: "rustfmt, clippy" }
+      - run: cargo fmt --all -- --check
+      # no generated models: the runtime builds and tests on its own
+      - run: cargo clippy -p mace-runtime --all-targets -- -D warnings
+      - run: cargo test --release -p mace-runtime
+
+  validate:
+    name: torch comparison, invariance, NVE, wasm
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    defaults: { run: { working-directory: mace } }
+    strategy:
+      fail-fast: false
+      matrix:
+        # the kernels of every model are compiled into one extension; split
+        # the models over two runners to keep the build time per job down
+        models:
+          - "rand-l0-res,rand-l0-plain,rand-l1-res,rand-l1-plain,rand-l1-res-mace,rand-l1-res-p6,mace-off23-small"
+          - "mace-mp-0-small,mace-mp-0-medium"
+    env:
+      MACE_MODELS: ${{ matrix.models }}
+      MACE_REQUIRE_FOUNDATION: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: wasm32-unknown-unknown }
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Python environment (CPU torch, mace-torch 0.3.17)
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          uv pip install --python .venv/bin/python mace-torch==0.3.17 ase pytest maturin
+      - uses: actions/cache@v4
+        with:
+          path: mace/models
+          key: mace-models-v1-${{ hashFiles('mace/scripts/fetch_models.sh') }}
+      - name: Foundation models (checksum-pinned)
+        run: bash scripts/fetch_models.sh
+      - name: Generate kernels (random test models + foundation models)
+        run: PYTHONPATH=codegen .venv/bin/python -m mace_codegen test-models --foundation
+      - name: Build the Python extension
+        working-directory: mace/bindings
+        run: VIRTUAL_ENV=$GITHUB_WORKSPACE/mace/.venv maturin develop --release --uv
+      - name: Tests (all phases; per-ISA kernels)
+        run: |
+          .venv/bin/python -m pytest tests -m "not slow" -q
+          MACE_RS_ISA=avx2 .venv/bin/python -m pytest tests/test_phase4_kernel.py tests/test_phase4_f32.py -q
+          MACE_RS_ISA=scalar .venv/bin/python -m pytest tests/test_phase4_kernel.py tests/test_phase4_f32.py -q
+      - name: NVE energy conservation
+        run: .venv/bin/python -m pytest tests/test_validation.py -m slow -q
+      - name: wasm32 + SIMD128 build, checked against the native kernels
+        run: |
+          RUSTFLAGS="-C target-feature=+simd128" cargo build --release -p mace-wasm --target wasm32-unknown-unknown
+          .venv/bin/python -m pytest tests/test_wasm.py -q

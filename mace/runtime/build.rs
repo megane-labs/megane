@@ -7,18 +7,23 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let dir = env::var("MACE_GENERATED_DIR").map(PathBuf::from).unwrap_or_else(|_| manifest.join("../generated"));
+    let dir = env::var("MACE_GENERATED_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| manifest.join("../generated"));
     println!("cargo:rerun-if-env-changed=MACE_GENERATED_DIR");
     println!("cargo:rerun-if-env-changed=MACE_MODELS");
     println!("cargo:rerun-if-changed={}", dir.display());
-    let only: Option<Vec<String>> = env::var("MACE_MODELS").ok().filter(|s| !s.is_empty()).map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
+    let only: Option<Vec<String>> = env::var("MACE_MODELS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
     let mut names = Vec::new();
     if let Ok(rd) = fs::read_dir(&dir) {
         for entry in rd.flatten() {
             let p = entry.path();
             if p.join("model.rs").is_file() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if only.as_ref().map_or(true, |o| o.contains(&name)) {
+                if only.as_ref().is_none_or(|o| o.contains(&name)) {
                     names.push((name, p.canonicalize().unwrap()));
                 }
             }
@@ -30,8 +35,14 @@ fn main() {
     for (name, path) in &names {
         let m = name.replace(['-', '.', '@'], "_");
         println!("cargo:rerun-if-changed={}", path.join("model.rs").display());
-        println!("cargo:rerun-if-changed={}", path.join("weights.bin").display());
-        println!("cargo:rerun-if-changed={}", path.join("kernel.rs").display());
+        println!(
+            "cargo:rerun-if-changed={}",
+            path.join("weights.bin").display()
+        );
+        println!(
+            "cargo:rerun-if-changed={}",
+            path.join("kernel.rs").display()
+        );
         src.push_str(&format!(
             "#[allow(clippy::all, dead_code)]\npub mod {m} {{\n    include!({:?});\n    #[allow(unused, clippy::all, non_snake_case)]\n    pub mod kernel {{ include!({:?}); }}\n}}\n",
             path.join("model.rs"),

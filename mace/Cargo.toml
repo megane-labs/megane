@@ -1,7 +1,7 @@
 # Separate workspace from megane's root one: nothing here is built by the
 # megane CI jobs, and megane's crates do not depend on it (yet).
 [workspace]
-members = ["runtime", "bindings"]
+members = ["runtime", "bindings", "wasm"]
 resolver = "2"
 
 [profile.release]

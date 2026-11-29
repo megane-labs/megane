@@ -1,0 +1,13 @@
+[package]
+name = "mace-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "wasm32 build of the generated MACE kernels (plain C ABI, no JS glue)"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# No threads on wasm32-unknown-unknown: build the runtime without rayon.
+mace-runtime = { path = "../runtime", default-features = false }

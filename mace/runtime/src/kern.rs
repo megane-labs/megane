@@ -48,7 +48,17 @@ pub fn to_f32_flushed(w: &[f64]) -> Vec<f32> {
 /// `C[m x n] += A[m x k] . B[k x n]` (row-major, leading dimensions given).
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub fn gemm_nn(m: usize, n: usize, k: usize, a: &[f64], lda: usize, b: &[f64], ldb: usize, c: &mut [f64], ldc: usize) {
+pub fn gemm_nn(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f64],
+    lda: usize,
+    b: &[f64],
+    ldb: usize,
+    c: &mut [f64],
+    ldc: usize,
+) {
     for i in 0..m {
         let ci = &mut c[i * ldc..i * ldc + n];
         for p in 0..k {
@@ -67,7 +77,17 @@ pub fn gemm_nn(m: usize, n: usize, k: usize, a: &[f64], lda: usize, b: &[f64], l
 /// `C[m x n] += A[m x k] . B^T` where `B` is `[n x k]`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub fn gemm_nt(m: usize, n: usize, k: usize, a: &[f64], lda: usize, b: &[f64], ldb: usize, c: &mut [f64], ldc: usize) {
+pub fn gemm_nt(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f64],
+    lda: usize,
+    b: &[f64],
+    ldb: usize,
+    c: &mut [f64],
+    ldc: usize,
+) {
     for i in 0..m {
         let ai = &a[i * lda..i * lda + k];
         for j in 0..n {
@@ -91,7 +111,16 @@ pub fn poly_cutoff(r: f64, r_max: f64, p: i32) -> (f64, f64) {
 /// and, when `df` is given, `d f[k] / dr`. Returns `(u(r), u'(r))`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub fn radial_features<T: Real>(r: f64, bw: &[f64], pref: f64, r_max: f64, p: i32, on_features: bool, f: &mut [T], df: Option<&mut [f64]>) -> (f64, f64) {
+pub fn radial_features<T: Real>(
+    r: f64,
+    bw: &[f64],
+    pref: f64,
+    r_max: f64,
+    p: i32,
+    on_features: bool,
+    f: &mut [T],
+    df: Option<&mut [f64]>,
+) -> (f64, f64) {
     let (u, du) = poly_cutoff(r, r_max, p);
     let inv = 1.0 / r;
     match df {
@@ -156,7 +185,9 @@ pub fn now() -> f64 {
     {
         use std::sync::OnceLock;
         static T0: OnceLock<std::time::Instant> = OnceLock::new();
-        T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+        T0.get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_secs_f64()
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -255,7 +286,11 @@ pub fn prod_rule(gm: &mut [Chunk], idx: usize, pre: usize, last: usize, mono: &[
 
 /// Copy of the matrices listed in `regions` (src, rows, cols, count, dst),
 /// each transposed, so that every backward GEMM is a plain `A . B`.
-pub fn build_transposed(w: &[f64], regions: &[(usize, usize, usize, usize, usize)], len: usize) -> Vec<f64> {
+pub fn build_transposed(
+    w: &[f64],
+    regions: &[(usize, usize, usize, usize, usize)],
+    len: usize,
+) -> Vec<f64> {
     let mut out = vec![0.0; len];
     for &(src, rows, cols, count, dst) in regions {
         for c in 0..count {
@@ -276,7 +311,12 @@ pub fn build_transposed(w: &[f64], regions: &[(usize, usize, usize, usize, usize
 pub fn fused_block_bytes() -> f64 {
     use std::sync::OnceLock;
     static B: OnceLock<f64> = OnceLock::new();
-    *B.get_or_init(|| std::env::var("MACE_RS_FUSED_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_FUSED_BYTES))
+    *B.get_or_init(|| {
+        std::env::var("MACE_RS_FUSED_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_FUSED_BYTES)
+    })
 }
 pub const DEFAULT_FUSED_BYTES: f64 = 2.0e6;
 
@@ -299,7 +339,10 @@ unsafe impl<T> Sync for SyncPtr<T> {}
 
 impl<T> SyncPtr<T> {
     pub fn new(s: &mut [T]) -> Self {
-        SyncPtr { p: s.as_mut_ptr(), len: s.len() }
+        SyncPtr {
+            p: s.as_mut_ptr(),
+            len: s.len(),
+        }
     }
     pub fn len(&self) -> usize {
         self.len
@@ -374,21 +417,43 @@ pub struct Par {
 impl Par {
     /// `threads == 0` uses every available core.
     pub fn new(threads: usize) -> Self {
-        let threads = if threads == 0 { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) } else { threads };
+        let threads = if threads == 0 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        } else {
+            threads
+        };
         #[cfg(feature = "parallel")]
         {
             if threads <= 1 {
-                return Par { threads: 1, pool: None };
+                return Par {
+                    threads: 1,
+                    pool: None,
+                };
             }
             use std::collections::HashMap;
             use std::sync::{Arc, Mutex, OnceLock};
             static POOLS: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
-            let mut map = POOLS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+            let mut map = POOLS
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap();
             let pool = map
                 .entry(threads)
-                .or_insert_with(|| Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("thread pool")))
+                .or_insert_with(|| {
+                    Arc::new(
+                        rayon::ThreadPoolBuilder::new()
+                            .num_threads(threads)
+                            .build()
+                            .expect("thread pool"),
+                    )
+                })
                 .clone();
-            Par { threads, pool: Some(pool) }
+            Par {
+                threads,
+                pool: Some(pool),
+            }
         }
         #[cfg(not(feature = "parallel"))]
         {
@@ -482,7 +547,12 @@ macro_rules! pooled {
             fn pool() -> &'static std::sync::Mutex<Pool<$t>> {
                 use std::sync::{Mutex, OnceLock};
                 static P: OnceLock<Mutex<Pool<$t>>> = OnceLock::new();
-                P.get_or_init(|| Mutex::new(Pool { free: Vec::new(), bytes: 0 }))
+                P.get_or_init(|| {
+                    Mutex::new(Pool {
+                        free: Vec::new(),
+                        bytes: 0,
+                    })
+                })
             }
         }
     };
@@ -493,14 +563,16 @@ pooled!(f32);
 /// Take a zeroed buffer of `len` elements (reusing a pooled allocation).
 pub fn buf<T: Pooled>(len: usize) -> Buf<T> {
     if len < 4096 {
-        return Buf { v: vec![T::default(); len] };
+        return Buf {
+            v: vec![T::default(); len],
+        };
     }
     let mut taken = None;
     {
         let mut p = T::pool().lock().unwrap();
         let mut best: Option<usize> = None;
         for (i, b) in p.free.iter().enumerate() {
-            if b.capacity() >= len && best.map_or(true, |j| b.capacity() < p.free[j].capacity()) {
+            if b.capacity() >= len && best.is_none_or(|j| b.capacity() < p.free[j].capacity()) {
                 best = Some(i);
             }
         }
@@ -516,7 +588,9 @@ pub fn buf<T: Pooled>(len: usize) -> Buf<T> {
             v.resize(len, T::default());
             Buf { v }
         }
-        None => Buf { v: vec![T::default(); len] },
+        None => Buf {
+            v: vec![T::default(); len],
+        },
     }
 }
 

@@ -9,7 +9,9 @@ fn vec3(py: Python<'_>, obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<[f64
     let buf: PyBuffer<f64> = PyBuffer::get(obj)?;
     let v = buf.to_vec(py)?;
     if v.len() % 3 != 0 {
-        return Err(PyValueError::new_err(format!("{what} must have shape (n, 3)")));
+        return Err(PyValueError::new_err(format!(
+            "{what} must have shape (n, 3)"
+        )));
     }
     Ok(v.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect())
 }
@@ -29,17 +31,29 @@ fn available_models() -> Vec<&'static str> {
 
 /// Directed edges `(sender, receiver, unit_shifts)` as flat lists.
 #[pyfunction]
-fn neighbor_list(py: Python<'_>, positions: &Bound<'_, PyAny>, cell: Vec<f64>, pbc: [bool; 3], cutoff: f64) -> PyResult<(Vec<u32>, Vec<u32>, Vec<i32>)> {
+fn neighbor_list(
+    py: Python<'_>,
+    positions: &Bound<'_, PyAny>,
+    cell: Vec<f64>,
+    pbc: [bool; 3],
+    cutoff: f64,
+) -> PyResult<(Vec<u32>, Vec<u32>, Vec<i32>)> {
     let pos = vec3(py, positions, "positions")?;
     let e = neighbor::build(&pos, &cell3(cell)?, pbc, cutoff);
-    Ok((e.sender, e.receiver, e.unit_shift.into_iter().flatten().collect()))
+    Ok((
+        e.sender,
+        e.receiver,
+        e.unit_shift.into_iter().flatten().collect(),
+    ))
 }
 
 fn parse_dtype(dtype: &str) -> PyResult<mace_runtime::kern::Precision> {
     match dtype {
         "float64" | "f64" => Ok(mace_runtime::kern::Precision::F64),
         "float32" | "f32" => Ok(mace_runtime::kern::Precision::F32),
-        _ => Err(PyValueError::new_err(format!("dtype must be float64 or float32, got {dtype:?}"))),
+        _ => Err(PyValueError::new_err(format!(
+            "dtype must be float64 or float32, got {dtype:?}"
+        ))),
     }
 }
 
@@ -48,7 +62,11 @@ fn output_dict(py: Python<'_>, out: mace_runtime::Output) -> PyResult<Bound<'_, 
     d.set_item("energy", out.energy)?;
     d.set_item("interaction_energy", out.interaction_energy)?;
     d.set_item("node_energy", out.node_energy)?;
-    d.set_item("forces", out.forces.map(|f| f.into_iter().flatten().collect::<Vec<f64>>()))?;
+    d.set_item(
+        "forces",
+        out.forces
+            .map(|f| f.into_iter().flatten().collect::<Vec<f64>>()),
+    )?;
     d.set_item("n_edges", out.n_edges)?;
     d.set_item("timings", out.timings)?;
     Ok(d)
@@ -63,7 +81,9 @@ struct Model {
 impl Model {
     #[new]
     fn new(name: &str) -> PyResult<Self> {
-        find_model(name).map(|entry| Model { entry }).ok_or_else(|| PyKeyError::new_err(format!("model {name:?} is not compiled in")))
+        find_model(name)
+            .map(|entry| Model { entry })
+            .ok_or_else(|| PyKeyError::new_err(format!("model {name:?} is not compiled in")))
     }
     #[getter]
     fn name(&self) -> &'static str {
@@ -93,7 +113,12 @@ impl Model {
         if sender.len() != receiver.len() || sender.len() != sh.len() {
             return Err(PyValueError::new_err("edge arrays differ in length"));
         }
-        let edges = neighbor::EdgeList { offsets: Vec::new(), sender, receiver, unit_shift: Vec::new() };
+        let edges = neighbor::EdgeList {
+            offsets: Vec::new(),
+            sender,
+            receiver,
+            unit_shift: Vec::new(),
+        };
         let d = self.entry.desc;
         let w = (self.entry.weights)();
         let f = py.detach(|| generic::forward(d, w, &pos, &species, &edges, &sh));
@@ -119,7 +144,20 @@ impl Model {
         let pos = vec3(py, positions, "positions")?;
         let cell = cell3(cell)?;
         let out = py
-            .detach(|| mace_runtime::compute(self.entry, &mace_runtime::System { positions: &pos, numbers: &numbers, cell, pbc }, forces, threads, precision))
+            .detach(|| {
+                mace_runtime::compute(
+                    self.entry,
+                    &mace_runtime::System {
+                        positions: &pos,
+                        numbers: &numbers,
+                        cell,
+                        pbc,
+                    },
+                    forces,
+                    threads,
+                    precision,
+                )
+            })
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         output_dict(py, out)
     }
@@ -140,7 +178,18 @@ impl Model {
         let pos = vec3(py, positions, "positions")?;
         let cell = cell3(cell)?;
         let out = py
-            .detach(|| mace_runtime::compute_generic(self.entry, &mace_runtime::System { positions: &pos, numbers: &numbers, cell, pbc }, forces))
+            .detach(|| {
+                mace_runtime::compute_generic(
+                    self.entry,
+                    &mace_runtime::System {
+                        positions: &pos,
+                        numbers: &numbers,
+                        cell,
+                        pbc,
+                    },
+                    forces,
+                )
+            })
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         output_dict(py, out)
     }
@@ -158,11 +207,15 @@ impl Session {
     #[new]
     #[pyo3(signature = (name, skin=1.0))]
     fn new(name: &str, skin: f64) -> PyResult<Self> {
-        let entry = find_model(name).ok_or_else(|| PyKeyError::new_err(format!("model {name:?} is not compiled in")))?;
+        let entry = find_model(name)
+            .ok_or_else(|| PyKeyError::new_err(format!("model {name:?} is not compiled in")))?;
         if !(skin >= 0.0) {
             return Err(PyValueError::new_err("skin must be >= 0"));
         }
-        Ok(Session { entry, cache: std::sync::Mutex::new(mace_runtime::verlet::NeighborCache::new(skin)) })
+        Ok(Session {
+            entry,
+            cache: std::sync::Mutex::new(mace_runtime::verlet::NeighborCache::new(skin)),
+        })
     }
     #[getter]
     fn rebuilds(&self) -> usize {
@@ -192,7 +245,19 @@ impl Session {
         let out = py
             .detach(|| {
                 let mut cache = self.cache.lock().unwrap();
-                mace_runtime::compute_cached(entry, &mace_runtime::System { positions: &pos, numbers: &numbers, cell, pbc }, forces, threads, precision, &mut cache)
+                mace_runtime::compute_cached(
+                    entry,
+                    &mace_runtime::System {
+                        positions: &pos,
+                        numbers: &numbers,
+                        cell,
+                        pbc,
+                    },
+                    forces,
+                    threads,
+                    precision,
+                    &mut cache,
+                )
             })
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         output_dict(py, out)
