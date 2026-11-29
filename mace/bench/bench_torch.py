@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import resource
 import sys
 import time
 from pathlib import Path
@@ -27,6 +28,8 @@ def make_system(name: str):
         return systems.water_box(512, seed=0)
     if name == "srtio3-5000":
         return systems.srtio3_n(5000, rattle=0.02, seed=0)
+    if name == "srtio3-625":  # 5x5x5: small enough for mace-torch in 15 GB
+        return systems.srtio3((5, 5, 5), rattle=0.02, seed=0)
     raise ValueError(name)
 
 
@@ -72,6 +75,7 @@ def main():
                 "median_s": sorted(times)[len(times) // 2],
                 "us_per_atom": best / len(atoms) * 1e6,
                 "energy": float(out["energy"][0]),
+                "peak_rss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
             }
         )
     )

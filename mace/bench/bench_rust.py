@@ -4,9 +4,10 @@ Usage: python bench/bench_rust.py MODEL SYSTEM [--method compute|compute_generic
        [--threads N] [--repeat R]
 
 Prints one JSON line. ``compute`` runs the specialised generated kernel,
-``compute_generic`` the generic reference engine. Unless ``--include-nl``
-is given, the neighbour list is built once and reused (as in an MD step
-inside the skin), which is how mace-torch is timed in bench_torch.py.
+``compute_generic`` the generic reference engine. Every timed call builds
+its own neighbour list (``Model.compute``), whereas bench_torch.py builds
+the graph outside the timed region: the comparison is conservative for
+Rust (the list is ``timings["neighbor_list"]``, under 1 % of a step).
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import resource
 import sys
 import time
 from pathlib import Path
@@ -72,6 +74,7 @@ def main():
                 "us_per_atom": best / len(atoms) * 1e6,
                 "energy": out["energy"],
                 "timings": out.get("timings"),
+                "peak_rss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
             }
         )
     )

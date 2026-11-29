@@ -42,4 +42,6 @@ Anything else is rejected at extraction with an explicit error.
    how far to unroll the contraction: docs/unrolling.md)
 5. PyO3 ASE calculator, `wasm32` build with SIMD128 — done (docs/phase5-exit.md)
 
-See `docs/` for the findings of each phase.
+See `docs/` for the findings of each phase, and `bench/RESULTS.md` for
+the benchmarks against mace-torch and Symmetrix (time per step, per atom,
+thread scaling, memory, accuracy).
