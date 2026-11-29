@@ -106,11 +106,10 @@ impl Model {
         forces: bool,
         threads: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let _ = threads;
         let pos = vec3(py, positions, "positions")?;
         let cell = cell3(cell)?;
         let out = py
-            .detach(|| mace_runtime::compute(self.entry, &mace_runtime::System { positions: &pos, numbers: &numbers, cell, pbc }, forces))
+            .detach(|| mace_runtime::compute(self.entry, &mace_runtime::System { positions: &pos, numbers: &numbers, cell, pbc }, forces, threads))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         output_dict(py, out)
     }
@@ -175,14 +174,13 @@ impl Session {
         forces: bool,
         threads: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let _ = threads;
         let pos = vec3(py, positions, "positions")?;
         let cell = cell3(cell)?;
         let entry = self.entry;
         let out = py
             .detach(|| {
                 let mut cache = self.cache.lock().unwrap();
-                mace_runtime::compute_cached(entry, &mace_runtime::System { positions: &pos, numbers: &numbers, cell, pbc }, forces, &mut cache)
+                mace_runtime::compute_cached(entry, &mace_runtime::System { positions: &pos, numbers: &numbers, cell, pbc }, forces, threads, &mut cache)
             })
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         output_dict(py, out)

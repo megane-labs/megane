@@ -6,6 +6,16 @@ description = "Runtime (neighbour list, driver, memory) for generated MACE kerne
 license = "MIT"
 build = "build.rs"
 
+[features]
+default = ["parallel"]
+# Multi-threading over atoms and edges (rayon). Off for wasm32 builds,
+# which have no threads without SharedArrayBuffer support.
+parallel = ["dep:rayon"]
+
 [dependencies]
+# The only dependency besides std: a work-stealing thread pool. Used only
+# as a pool (static, edge-balanced partitions -> deterministic results for
+# a fixed thread count).
+rayon = { version = "1.10", optional = true }
 
 [dev-dependencies]

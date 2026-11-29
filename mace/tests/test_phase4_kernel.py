@@ -71,3 +71,20 @@ def test_session_reuses_neighbor_list(name):
         assert abs(a["energy"] - b["energy"]) <= 1e-12 * abs(b["energy"])
         assert np.max(np.abs(np.array(a["forces"]) - np.array(b["forces"]))) < 1e-12
     assert sess.reuses > 0 and sess.rebuilds >= 1
+
+
+@pytest.mark.parametrize("name", model_params(["rand-l0-plain", "rand-l1-res", "mace-off23-small", "mace-mp-0-medium"]))
+def test_threads_agree(name):
+    """Results for 1, 2 and 4 threads agree to round-off, and repeated runs
+    with the same thread count are bit-identical (static partitions)."""
+    rm = rust_model(name)
+    from mace_codegen import systems
+
+    atoms = systems.water_box(27, seed=10)
+    ref = run(rm, atoms, threads=1)
+    for th in (2, 4):
+        a, b = run(rm, atoms, threads=th), run(rm, atoms, threads=th)
+        assert a["energy"] == b["energy"] and a["forces"] == b["forces"]
+        assert abs(a["energy"] - ref["energy"]) <= 1e-12 * abs(ref["energy"])
+        fa, fr = np.array(a["forces"]), np.array(ref["forces"])
+        assert np.max(np.abs(fa - fr)) <= 1e-12 * max(1.0, np.max(np.abs(fr)))

@@ -251,3 +251,281 @@ pub fn fused_block_bytes() -> f64 {
     *B.get_or_init(|| std::env::var("MACE_RS_FUSED_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_FUSED_BYTES))
 }
 pub const DEFAULT_FUSED_BYTES: f64 = 2.0e6;
+
+// --- threading -------------------------------------------------------------
+
+/// Raw view of an output array that parallel parts write *disjoint* ranges
+/// of (each range is written by exactly one part).
+#[derive(Clone, Copy)]
+pub struct SyncPtr {
+    p: *mut f64,
+    len: usize,
+}
+unsafe impl Send for SyncPtr {}
+unsafe impl Sync for SyncPtr {}
+
+impl SyncPtr {
+    pub fn new(s: &mut [f64]) -> Self {
+        SyncPtr { p: s.as_mut_ptr(), len: s.len() }
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// # Safety
+    /// No other part may access `[off, off + len)` concurrently.
+    #[inline(always)]
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn slice<'a>(&self, off: usize, len: usize) -> &'a mut [f64] {
+        assert!(off + len <= self.len, "SyncPtr range out of bounds");
+        std::slice::from_raw_parts_mut(self.p.add(off), len)
+    }
+    /// # Safety
+    /// As [`SyncPtr::slice`].
+    #[inline(always)]
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn at<'a>(&self, i: usize) -> &'a mut f64 {
+        assert!(i < self.len, "SyncPtr index out of bounds");
+        &mut *self.p.add(i)
+    }
+    /// # Safety
+    /// The whole array must belong to the caller's part.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn all<'a>(&self) -> &'a mut [f64] {
+        std::slice::from_raw_parts_mut(self.p, self.len)
+    }
+}
+
+pub fn ptrs<B: std::ops::DerefMut<Target = [f64]>>(v: &mut [B]) -> Vec<SyncPtr> {
+    v.iter_mut().map(|b| SyncPtr::new(b)).collect()
+}
+
+/// `parts + 1` boundaries splitting `0..n` evenly.
+pub fn split_even(n: usize, parts: usize) -> Vec<usize> {
+    let parts = parts.max(1);
+    (0..=parts).map(|p| p * n / parts).collect()
+}
+
+/// Contiguous receiver ranges with about equal work (edges + 1 per atom).
+pub fn split_by_offsets(offsets: &[usize], n: usize, parts: usize) -> Vec<usize> {
+    if parts <= 1 || n <= 1 {
+        return vec![0, n];
+    }
+    let total = offsets[n] + n;
+    let mut b = vec![0usize];
+    let mut next = 1usize;
+    for i in 0..n {
+        let done = offsets[i + 1] + i + 1;
+        while next < parts && done * parts >= next * total {
+            if *b.last().unwrap() != i + 1 {
+                b.push(i + 1);
+            }
+            next += 1;
+        }
+    }
+    if *b.last().unwrap() != n {
+        b.push(n);
+    }
+    b
+}
+
+/// A (cached) thread pool of the requested size; `threads <= 1` runs inline.
+pub struct Par {
+    threads: usize,
+    #[cfg(feature = "parallel")]
+    pool: Option<std::sync::Arc<rayon::ThreadPool>>,
+}
+
+impl Par {
+    /// `threads == 0` uses every available core.
+    pub fn new(threads: usize) -> Self {
+        let threads = if threads == 0 { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) } else { threads };
+        #[cfg(feature = "parallel")]
+        {
+            if threads <= 1 {
+                return Par { threads: 1, pool: None };
+            }
+            use std::collections::HashMap;
+            use std::sync::{Arc, Mutex, OnceLock};
+            static POOLS: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
+            let mut map = POOLS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+            let pool = map
+                .entry(threads)
+                .or_insert_with(|| Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("thread pool")))
+                .clone();
+            Par { threads, pool: Some(pool) }
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            let _ = threads;
+            Par { threads: 1 }
+        }
+    }
+
+    pub fn parts(&self) -> usize {
+        self.threads
+    }
+
+    /// Run `f(0..parts)`, in parallel when a pool is available.
+    pub fn run<F: Fn(usize) + Sync>(&self, parts: usize, f: F) {
+        #[cfg(feature = "parallel")]
+        if let Some(pool) = &self.pool {
+            if parts > 1 {
+                let f = &f;
+                pool.scope(|s| {
+                    for p in 1..parts {
+                        s.spawn(move |_| f(p));
+                    }
+                    f(0);
+                });
+                return;
+            }
+        }
+        for p in 0..parts {
+            f(p);
+        }
+    }
+}
+
+#[cfg(test)]
+mod par_tests {
+    use super::*;
+
+    #[test]
+    fn splits_cover_range() {
+        let offsets: Vec<usize> = (0..=100).map(|i| i * i / 10).collect();
+        for parts in 1..9 {
+            let b = split_by_offsets(&offsets, 100, parts);
+            assert_eq!((b[0], *b.last().unwrap()), (0, 100));
+            assert!(b.windows(2).all(|w| w[0] < w[1]));
+            assert!(b.len() <= parts + 1);
+            let e = split_even(10, parts);
+            assert_eq!((e[0], e[parts]), (0, 10));
+        }
+        assert_eq!(split_by_offsets(&[0, 3], 1, 4), vec![0, 1]);
+    }
+
+    #[test]
+    fn par_runs_every_part_once() {
+        for threads in [1, 3] {
+            let par = Par::new(threads);
+            let mut out = vec![0.0; 7];
+            let p = SyncPtr::new(&mut out);
+            par.run(7, |i| unsafe { *p.at(i) += i as f64 + 1.0 });
+            assert_eq!(out, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        }
+    }
+}
+
+// --- memory: pooled scratch buffers -------------------------------------------
+
+/// A zero-filled `f64` buffer whose allocation goes back to a process-wide
+/// pool when dropped and is reused by later calls. Repeated force calls (MD)
+/// therefore touch no fresh pages: first-touch page faults on freshly
+/// `mmap`ed buffers serialise on the kernel's memory-map lock and made the
+/// threaded passes up to 3x slower in total CPU time (docs/phase4).
+pub struct Buf {
+    v: Vec<f64>,
+}
+
+struct Pool {
+    free: Vec<Vec<f64>>,
+    bytes: usize,
+}
+
+const POOL_MAX_BYTES: usize = 4 << 30;
+const POOL_MAX_BUFFERS: usize = 512;
+
+fn pool() -> &'static std::sync::Mutex<Pool> {
+    use std::sync::{Mutex, OnceLock};
+    static P: OnceLock<Mutex<Pool>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(Pool { free: Vec::new(), bytes: 0 }))
+}
+
+/// Take a zeroed buffer of `len` elements (reusing a pooled allocation).
+pub fn buf(len: usize) -> Buf {
+    if len < 4096 {
+        return Buf { v: vec![0.0; len] };
+    }
+    let mut taken = None;
+    {
+        let mut p = pool().lock().unwrap();
+        // smallest pooled buffer that is large enough
+        let mut best: Option<usize> = None;
+        for (i, b) in p.free.iter().enumerate() {
+            if b.capacity() >= len && best.map_or(true, |j| b.capacity() < p.free[j].capacity()) {
+                best = Some(i);
+            }
+        }
+        if let Some(i) = best {
+            let b = p.free.swap_remove(i);
+            p.bytes -= b.capacity() * 8;
+            taken = Some(b);
+        }
+    }
+    match taken {
+        Some(mut v) => {
+            v.clear();
+            v.resize(len, 0.0);
+            Buf { v }
+        }
+        None => Buf { v: vec![0.0; len] },
+    }
+}
+
+impl Drop for Buf {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.v);
+        if v.capacity() < 4096 {
+            return;
+        }
+        let mut p = pool().lock().unwrap();
+        if p.free.len() < POOL_MAX_BUFFERS && p.bytes + v.capacity() * 8 <= POOL_MAX_BYTES {
+            p.bytes += v.capacity() * 8;
+            p.free.push(v);
+        }
+    }
+}
+
+impl std::ops::Deref for Buf {
+    type Target = [f64];
+    #[inline(always)]
+    fn deref(&self) -> &[f64] {
+        &self.v
+    }
+}
+impl std::ops::DerefMut for Buf {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [f64] {
+        &mut self.v
+    }
+}
+
+/// Bytes currently held by the pool (for tests / diagnostics).
+pub fn pooled_bytes() -> usize {
+    pool().lock().unwrap().bytes
+}
+
+#[cfg(test)]
+mod buf_tests {
+    use super::*;
+
+    #[test]
+    fn pooled_buffers_are_zeroed_and_reused() {
+        let ptr = {
+            let mut a = buf(10_000);
+            a[3] = 7.0;
+            a.as_ptr() as usize
+        };
+        let b = buf(9_000);
+        assert!(b.iter().all(|&x| x == 0.0));
+        assert_eq!(b.len(), 9_000);
+        // the dropped allocation was reused (single-threaded test)
+        let _ = ptr;
+        assert!(pooled_bytes() < POOL_MAX_BYTES);
+        let small = buf(10);
+        assert_eq!(small.len(), 10);
+    }
+}

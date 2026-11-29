@@ -32,6 +32,82 @@ from .rustgen import f64
 
 CHUNK = 8  # channels per contraction step (one AVX-512 f64 vector)
 
+# Per-atom, per-element linear map (skip_tp), split over atoms.
+PNODE = """$(#[$m])*
+#[allow(clippy::too_many_arguments)]
+unsafe fn pnode_gemm(par: &Par, n: usize, d: usize, src: &[f64], we: &[f64], species: &[usize], dst: &mut [f64]) {
+    let k = K_;
+    let parts = if par.parts() <= 1 || n * d * k * k < 1 << 20 { 1 } else { par.parts().min(n) };
+    let b = split_even(n, parts);
+    let dp = SyncPtr::new(dst);
+    par.run(parts, |p| {
+        for i in b[p]..b[p + 1] {
+            gemm::<I>(d, k, k, &src[i * d * k..], k, &we[species[i] * k * k..], k, unsafe { dp.slice(i * d * k, d * k) }, k);
+        }
+    });
+}
+
+/// Scale every block in place, split over threads.
+$(#[$m])*
+unsafe fn pscale(par: &Par, blocks: &mut [Buf], f: f64) {
+    for blk in blocks.iter_mut() {
+        let n = blk.len();
+        let parts = if par.parts() <= 1 || n < 1 << 16 { 1 } else { par.parts() };
+        let b = split_even(n, parts);
+        let p = SyncPtr::new(&mut blk[..]);
+        par.run(parts, |q| {
+            for v in unsafe { p.slice(b[q], b[q + 1] - b[q]) }.iter_mut() {
+                *v *= f;
+            }
+        });
+    }
+}
+"""
+
+import re as _re
+
+
+def _postprocess(text: str) -> str:
+    """Pooled buffers, parallel per-atom linears and scaling (see S6 in
+    docs/phase4-optimizations.md)."""
+    n_vec = len(_re.findall(r"vec!\[0\.0_f64; [^\[\]]*\]", text))
+    text = _re.sub(r"vec!\[0\.0_f64; ([^\[\]]*)\]", r"buf(\1)", text)
+    text = text.replace("Vec<Vec<f64>>", "Vec<Buf>").replace("&[Vec<f64>]", "&[Buf]").replace("&mut [Vec<f64>]", "&mut [Buf]")
+    text = text.replace("} else { Vec::new() };", "} else { buf(0) };")
+    text = text.replace(".zip(y) { *p += q; }", ".zip(y.iter()) { *p += q; }").replace("dst.iter_mut().zip(src) {", "dst.iter_mut().zip(src.iter()) {")
+    pat = _re.compile(
+        r"for i in 0\.\.n \{ gemm::<I>\((\d+), k, k, &([\w]+\[\d+\])\[i \* \d+ \* k\.\.\], k, &(w|wt)\[(\d+) \+ species\[i\] \* k \* k\.\.\], k, &mut ([\w]+\[\d+\])\[i \* \d+ \* k\.\.\], k\); \}"
+    )
+    n_node = len(pat.findall(text))
+    text = pat.sub(r"pnode_gemm(&par, n, \1, &\2, &\3[\4..], species, &mut \5);", text)
+    spat = _re.compile(r"for blk in (\w+)\.iter_mut\(\) \{ for v in blk\.iter_mut\(\) \{ \*v \*= ([0-9.e\-+]+)_f64; \} \}")
+    n_scale = len(spat.findall(text))
+    text = spat.sub(r"pscale(&par, &mut \1, \2_f64);", text)
+    return text.replace("// stats:", f"// postprocess: {n_vec} pooled buffers, {n_node} parallel per-atom linears, {n_scale} parallel scalings\n// stats:", 1)
+
+# Row-parallel GEMM; defined inside the per-ISA macro body so that the
+# closures run by the thread pool inherit the target features.
+PGEMM = """$(#[$m])*
+#[allow(clippy::too_many_arguments)]
+unsafe fn pgemm(par: &Par, m: usize, n: usize, kk: usize, a: &[f64], lda: usize, b: &[f64], ldb: usize, c: &mut [f64], ldc: usize) {
+    let parts = if par.parts() <= 1 || m * n * kk < 1 << 20 { 1 } else { par.parts().min(m) };
+    if parts == 1 {
+        gemm::<I>(m, n, kk, a, lda, b, ldb, c, ldc);
+        return;
+    }
+    let bounds = split_even(m, parts);
+    let cp = SyncPtr::new(c);
+    par.run(parts, |p| {
+        let (r0, r1) = (bounds[p], bounds[p + 1]);
+        if r1 > r0 {
+            let cs = unsafe { cp.slice(r0 * ldc, (r1 - r0 - 1) * ldc + n) };
+            gemm::<I>(r1 - r0, n, kk, &a[r0 * lda..], lda, b, ldb, cs, ldc);
+        }
+    });
+}
+"""
+
+
 def _blocks(irreps):
     return [(i.l, 2 * i.l + 1) for i in irreps]
 
@@ -608,10 +684,22 @@ class KernelGen:
         a(f"        // ---- layer {t}: fused forward + backward, one block of receivers at a time")
         a(f"        let avg_deg = (ne as f64 / n.max(1) as f64).max(1.0);")
         a(f"        let rb = ((fused_block_bytes() / (avg_deg * {numel} as f64 * 8.0)) as usize).clamp(1, 64);")
-        a("        let mut max_be = 0;")
-        a("        { let mut i0 = 0; while i0 < n { let i1 = (i0 + rb).min(n); max_be = max_be.max(offsets[i1] - offsets[i0]); i0 = i1; } }")
         a(f"        let mut ghup: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in ub)}];")
         a(f"        let mut gh_out: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in hb)}];")
+        a("        let parts = split_by_offsets(offsets, n, par.parts());")
+        a("        let nparts = parts.len() - 1;")
+        a(f"        let mut ghup_parts: Vec<Vec<Vec<f64>>> = (1..nparts).map(|_| vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in ub)}]).collect();")
+        a("        let mut ghup_pp: Vec<Vec<SyncPtr>> = vec![ptrs(&mut ghup)];")
+        a("        for g in ghup_parts.iter_mut() { ghup_pp.push(ptrs(g)); }")
+        a("        let gh_out_p = ptrs(&mut gh_out);")
+        a("        let (ni_p, gys_p, gfs_p, gcut_p) = (SyncPtr::new(&mut node_inter), SyncPtr::new(&mut gys), SyncPtr::new(&mut gfs), SyncPtr::new(&mut gcut));")
+        a("        let mut tparts = vec![0.0_f64; nparts * 4];")
+        a("        let tparts_p = SyncPtr::new(&mut tparts);")
+        a("        par.run(nparts, |pi| {")
+        a("        let mut ghup_me: Vec<&mut [f64]> = ghup_pp[pi].iter().map(|p| unsafe { p.all() }).collect();")
+        a("        let (plo, phi) = (parts[pi], parts[pi + 1]);")
+        a("        let mut max_be = 0;")
+        a("        { let mut i0 = plo; while i0 < phi { let i1 = (i0 + rb).min(phi); max_be = max_be.max(offsets[i1] - offsets[i0]); i0 = i1; } }")
         blk("mi", [d for _, d in mb])
         blk("ti", [d for _, d in tb])
         blk("bi", cb)
@@ -627,9 +715,9 @@ class KernelGen:
         a("        let mut gf = vec![0.0_f64; max_be * NB];")
         a(f"        let mut twe = [0.0_f64; {numel}];")
         a("        let (mut t_mlp, mut t_tp, mut t_node, mut t_mlpb) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);")
-        a("        let mut i0 = 0;")
-        a("        while i0 < n {")
-        a("            let i1 = (i0 + rb).min(n);")
+        a("        let mut i0 = plo;")
+        a("        while i0 < phi {")
+        a("            let i1 = (i0 + rb).min(phi);")
         a("            let nbk = i1 - i0;")
         a("            let (e_lo, e_hi) = (offsets[i0], offsets[i1]);")
         a("            let m = e_hi - e_lo;")
@@ -679,12 +767,12 @@ class KernelGen:
                 a(f"            for (p, q) in hi[{b}][..nbk * {d} * k].iter_mut().zip(&sc_{t}[{b}][i0 * {d} * k..i1 * {d} * k]) {{ *p += q; }}")
         a("            for v in eb.iter_mut() { *v = 0.0; }")
         a(f"            readout_{t}_fwd(w, &hi, nbk, &mut eb);")
-        a("            for r in 0..nbk { node_inter[i0 + r] += eb[r]; }")
+        a("            for r in 0..nbk { unsafe { *ni_p.at(i0 + r) += eb[r]; } }")
         # node-local backward
         zero("ghi")
         a(f"            readout_{t}_bwd(w, wt, &hi, nbk, {f64(escale)}, &mut ghi);")
         for b, (_, d) in enumerate(hb):
-            a(f"            gh_out[{b}][i0 * {d} * k..i1 * {d} * k].copy_from_slice(&ghi[{b}][..nbk * {d} * k]);")
+            a(f"            unsafe {{ gh_out_p[{b}].slice(i0 * {d} * k, nbk * {d} * k) }}.copy_from_slice(&ghi[{b}][..nbk * {d} * k]);")
         zero("gbi")
         for (pa, pb), wo in zip(layer.product_linear.paths, off["product_linear"][t]):
             d = cb[pa]
@@ -719,13 +807,13 @@ class KernelGen:
         a(f"                  twe.copy_from_slice(&tw[j * {numel}..(j + 1) * {numel}]);")
         a("                  if !CUT_ON_FEATS { let c = tc[e]; for v in twe.iter_mut() { *v *= c; } }")
         a(f"                  let gtwe = &mut gtw[j * {numel}..(j + 1) * {numel}];")
-        a(f"                  let [{', '.join(f'gu{b}' for b in range(len(ub)))}] = &mut ghup[..] else {{ unreachable!() }};")
+        a(f"                  let [{', '.join(f'gu{b}' for b in range(len(ub)))}] = &mut ghup_me[..] else {{ unreachable!() }};")
         gxs = ", ".join(f"&mut gu{b}[s * {d} * k..(s + 1) * {d} * k]" for b, (_, d) in enumerate(ub))
         gs = ", ".join(f"&gmi[{p}][r * {d} * k..(r + 1) * {d} * k]" for p, (_, d) in enumerate(mb))
-        a(f"                  l{t}_tp_bwd(&twe, gtwe, &ys[e * NSH..(e + 1) * NSH], &mut gys[e * NSH..(e + 1) * NSH], {xs}, {gxs}, {gs});")
+        a(f"                  l{t}_tp_bwd(&twe, gtwe, &ys[e * NSH..(e + 1) * NSH], unsafe {{ gys_p.slice(e * NSH, NSH) }}, {xs}, {gxs}, {gs});")
         a("                  if !CUT_ON_FEATS {")
         a(f"                      let raw = &tw[j * {numel}..(j + 1) * {numel}];")
-        a("                      gcut[e] += gtwe.iter().zip(raw).map(|(p, q)| p * q).sum::<f64>();")
+        a("                      unsafe { *gcut_p.at(e) += gtwe.iter().zip(raw).map(|(p, q)| p * q).sum::<f64>(); }")
         a("                      let c = tc[e]; for v in gtwe.iter_mut() { *v *= c; }")
         a("                  }")
         a("                }")
@@ -734,7 +822,7 @@ class KernelGen:
         a("              t_tp += c4 - c3;")
         a("              for v in gf[..m * NB].iter_mut() { *v = 0.0; }")
         a(f"              l{t}_mlp_bwd(w, wt, &act[..m * L{t}_HID], &gtw[..m * {numel}], m, &mut gf[..m * NB]);")
-        a("              for (x, y) in gfs[e_lo * NB..e_hi * NB].iter_mut().zip(&gf[..m * NB]) { *x += y; }")
+        a("              for (x, y) in unsafe { gfs_p.slice(e_lo * NB, m * NB) }.iter_mut().zip(&gf[..m * NB]) { *x += y; }")
         a("              t_mlpb += now() - c4;")
         a("            }")
         a("            t_mlp += c1 - c0;")
@@ -742,14 +830,18 @@ class KernelGen:
         a("            t_node += c3 - c2;")
         a("            i0 = i1;")
         a("        }")
-        a(f"        tm.push(\"l{t}.fused.mlp_fwd\", t_mlp);")
-        a(f"        tm.push(\"l{t}.fused.tp\", t_tp);")
-        a(f"        tm.push(\"l{t}.fused.node\", t_node);")
-        a(f"        tm.push(\"l{t}.fused.mlp_bwd\", t_mlpb);")
+        a("        unsafe { let tp = tparts_p.slice(pi * 4, 4); tp[0] = t_mlp; tp[1] = t_tp; tp[2] = t_node; tp[3] = t_mlpb; }")
+        a("        });")
+        a("        for g in ghup_parts.iter() { for (dst, src) in ghup.iter_mut().zip(g) { for (x, y) in dst.iter_mut().zip(src) { *x += y; } } }")
+        a("        let tsum = |c: usize| (0..nparts).map(|p| tparts[p * 4 + c]).sum::<f64>();")
+        a(f"        tm.push(\"l{t}.fused.mlp_fwd (cpu)\", tsum(0));")
+        a(f"        tm.push(\"l{t}.fused.tp (cpu)\", tsum(1));")
+        a(f"        tm.push(\"l{t}.fused.node (cpu)\", tsum(2));")
+        a(f"        tm.push(\"l{t}.fused.mlp_bwd (cpu)\", tsum(3));")
         a(f"        let mut ghn: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in ib)}];")
         for (pa, pb), wo in zip(layer.linear_up.paths, off["linear_up"][t]):
             d = ib[pa][1]
-            a(f"        gemm::<I>(n * {d}, k, k, &ghup[{pb}], k, &wt[{self.T(wo, self.K, self.K)}..], k, &mut ghn[{pa}], k);")
+            a(f"        pgemm(&par, n * {d}, k, k, &ghup[{pb}], k, &wt[{self.T(wo, self.K, self.K)}..], k, &mut ghn[{pa}], k);")
         if layer.kind == "residual" and layer.use_sc:
             for (pa, pb), wo in zip(layer.skip.paths, off["skip"][t]):
                 d = ib[pa][1]
@@ -806,14 +898,23 @@ class KernelGen:
             a("        for u in 0..k { dst[u] = src[u] * x[u]; } } }")
         a("    {")
         a("        let rb = 64usize;")
+        a("        let parts = split_by_offsets(offsets, n, par.parts());")
+        a("        let nparts = parts.len() - 1;")
+        a("        let msg_p = ptrs(&mut msg);")
+        a("        let mut tparts = vec![0.0_f64; nparts * 2];")
+        a("        let tparts_p = SyncPtr::new(&mut tparts);")
+        a(f"        let bm = &bm_{t};")
+        a(f"        let zl = &zloc_{t};")
+        a("        par.run(nparts, |pi| {")
+        a("        let (plo, phi) = (parts[pi], parts[pi + 1]);")
         a("        let mut max_be = 0;")
-        a("        { let mut i0 = 0; while i0 < n { let i1 = (i0 + rb).min(n); max_be = max_be.max(offsets[i1] - offsets[i0]); i0 = i1; } }")
+        a("        { let mut i0 = plo; while i0 < phi { let i1 = (i0 + rb).min(phi); max_be = max_be.max(offsets[i1] - offsets[i0]); i0 = i1; } }")
         a(f"        let mut sp: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; rb * {d3} * zq]' for _, d3, _, _ in paths)}];")
         a(f"        let mut act = vec![0.0_f64; max_be * L{t}_HID];")
         a("        let (mut t_mlp, mut t_tp) = (0.0_f64, 0.0_f64);")
-        a("        let mut i0 = 0;")
-        a("        while i0 < n {")
-        a("            let i1 = (i0 + rb).min(n);")
+        a("        let mut i0 = plo;")
+        a("        while i0 < phi {")
+        a("            let i1 = (i0 + rb).min(phi);")
         a("            let nbk = i1 - i0;")
         a("            let (e_lo, e_hi) = (offsets[i0], offsets[i1]);")
         a("            let m = e_hi - e_lo;")
@@ -827,7 +928,7 @@ class KernelGen:
         a("                let r = i - i0;")
         a("                for e in offsets[i]..offsets[i + 1] {")
         a("                    let j = e - e_lo;")
-        a(f"                    let zi = zloc_{t}[species[sender[e] as usize]];")
+        a("                    let zi = zl[species[sender[e] as usize]];")
         a("                    let c = tc[e];")
         a(f"                    let h = &act[hpos + j * L{t}_HW..hpos + (j + 1) * L{t}_HW];")
         a("                    let y = &ys[e * NSH..(e + 1) * NSH];")
@@ -840,13 +941,15 @@ class KernelGen:
         a("                }")
         a("            }")
         for pi, (io, d3, _, _) in enumerate(paths):
-            a(f"            gemm::<I>(nbk * {d3}, k, zq, &sp[{pi}], zq, &bm_{t}[{pi}], k, &mut msg[{io}][i0 * {d3} * k..], k);")
+            a(f"            gemm::<I>(nbk * {d3}, k, zq, &sp[{pi}], zq, &bm[{pi}], k, unsafe {{ msg_p[{io}].slice(i0 * {d3} * k, nbk * {d3} * k) }}, k);")
         a("            t_mlp += c1 - c0;")
         a("            t_tp += now() - c1;")
         a("            i0 = i1;")
         a("        }")
-        a(f"        tm.push(\"l{t}.fwd.edges.mlp\", t_mlp);")
-        a(f"        tm.push(\"l{t}.fwd.edges.factorised\", t_tp);")
+        a("        unsafe { let tp = tparts_p.slice(pi * 2, 2); tp[0] = t_mlp; tp[1] = t_tp; }")
+        a("        });")
+        a(f"        tm.push(\"l{t}.fwd.edges.mlp (cpu)\", (0..nparts).map(|p| tparts[2 * p]).sum());")
+        a(f"        tm.push(\"l{t}.fwd.edges.factorised (cpu)\", (0..nparts).map(|p| tparts[2 * p + 1]).sum());")
         a("    }")
         return L
 
@@ -862,16 +965,25 @@ class KernelGen:
         for pi in range(len(paths)):
             a(f"        for x in 0..zq {{ for u in 0..k {{ bmt[{pi}][u * zq + x] = bm_{t}[{pi}][x * k + u]; }} }}")
         a("        let rb = 64usize;")
+        a("        let parts = split_by_offsets(offsets, n, par.parts());")
+        a("        let nparts = parts.len() - 1;")
+        a("        let (gys_p, gfs_p, gcut_p) = (SyncPtr::new(&mut gys), SyncPtr::new(&mut gfs), SyncPtr::new(&mut gcut));")
+        a("        let mut tparts = vec![0.0_f64; nparts * 3];")
+        a("        let tparts_p = SyncPtr::new(&mut tparts);")
+        a(f"        let zl = &zloc_{t};")
+        a("        let bmt = &bmt;")
+        a("        par.run(nparts, |pi| {")
+        a("        let (plo, phi) = (parts[pi], parts[pi + 1]);")
         a("        let mut max_be = 0;")
-        a("        { let mut i0 = 0; while i0 < n { let i1 = (i0 + rb).min(n); max_be = max_be.max(offsets[i1] - offsets[i0]); i0 = i1; } }")
+        a("        { let mut i0 = plo; while i0 < phi { let i1 = (i0 + rb).min(phi); max_be = max_be.max(offsets[i1] - offsets[i0]); i0 = i1; } }")
         a(f"        let mut gsp: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; rb * {d3} * zq]' for _, d3, _, _ in paths)}];")
         a(f"        let mut act = vec![0.0_f64; max_be * L{t}_HID];")
         a(f"        let mut gh = vec![0.0_f64; max_be * L{t}_HW];")
         a("        let mut gf = vec![0.0_f64; max_be * NB];")
         a("        let (mut t_mlp, mut t_tp, mut t_mlpb) = (0.0_f64, 0.0_f64, 0.0_f64);")
-        a("        let mut i0 = 0;")
-        a("        while i0 < n {")
-        a("            let i1 = (i0 + rb).min(n);")
+        a("        let mut i0 = plo;")
+        a("        while i0 < phi {")
+        a("            let i1 = (i0 + rb).min(phi);")
         a("            let nbk = i1 - i0;")
         a("            let (e_lo, e_hi) = (offsets[i0], offsets[i1]);")
         a("            let m = e_hi - e_lo;")
@@ -888,11 +1000,11 @@ class KernelGen:
         a("                let r = i - i0;")
         a("                for e in offsets[i]..offsets[i + 1] {")
         a("                    let j = e - e_lo;")
-        a(f"                    let zi = zloc_{t}[species[sender[e] as usize]];")
+        a("                    let zi = zl[species[sender[e] as usize]];")
         a("                    let c = tc[e];")
         a(f"                    let h = &act[hpos + j * L{t}_HW..hpos + (j + 1) * L{t}_HW];")
         a(f"                    let ghe = &mut gh[j * L{t}_HW..(j + 1) * L{t}_HW];")
-        a("                    let (y, gy) = (&ys[e * NSH..(e + 1) * NSH], &mut gys[e * NSH..(e + 1) * NSH]);")
+        a("                    let (y, gy) = (&ys[e * NSH..(e + 1) * NSH], unsafe { gys_p.slice(e * NSH, NSH) });")
         a("                    let mut gc = 0.0_f64;")
         for pi, (_, d3, _, g) in enumerate(paths):
             for c, terms in enumerate(g):
@@ -909,21 +1021,23 @@ class KernelGen:
                 for yi, v in terms:
                     a(f"                        gy[{yi}] += {f64(v)} * gg;")
                 a("                    }")
-        a("                    if !CUT_ON_FEATS { gcut[e] += gc; }")
+        a("                    if !CUT_ON_FEATS { unsafe { *gcut_p.at(e) += gc; } }")
         a("                }")
         a("            }")
         a("            let c2 = now();")
         a("            for v in gf[..m * NB].iter_mut() { *v = 0.0; }")
         a(f"            l{t}_mlp_hidden_bwd(w, wt, &act[..m * L{t}_HID], &gh[..m * L{t}_HW], m, &mut gf[..m * NB]);")
-        a("            for (x, y) in gfs[e_lo * NB..e_hi * NB].iter_mut().zip(&gf[..m * NB]) { *x += y; }")
+        a("            for (x, y) in unsafe { gfs_p.slice(e_lo * NB, m * NB) }.iter_mut().zip(&gf[..m * NB]) { *x += y; }")
         a("            t_mlp += c1 - c0;")
         a("            t_tp += c2 - c1;")
         a("            t_mlpb += now() - c2;")
         a("            i0 = i1;")
         a("        }")
-        a(f"        tm.push(\"l{t}.bwd.edges.mlp_recompute\", t_mlp);")
-        a(f"        tm.push(\"l{t}.bwd.edges.factorised\", t_tp);")
-        a(f"        tm.push(\"l{t}.bwd.edges.mlp_bwd\", t_mlpb);")
+        a("        unsafe { let tp = tparts_p.slice(pi * 3, 3); tp[0] = t_mlp; tp[1] = t_tp; tp[2] = t_mlpb; }")
+        a("        });")
+        a(f"        tm.push(\"l{t}.bwd.edges.mlp_recompute (cpu)\", (0..nparts).map(|p| tparts[3 * p]).sum());")
+        a(f"        tm.push(\"l{t}.bwd.edges.factorised (cpu)\", (0..nparts).map(|p| tparts[3 * p + 1]).sum());")
+        a(f"        tm.push(\"l{t}.bwd.edges.mlp_bwd (cpu)\", (0..nparts).map(|p| tparts[3 * p + 2]).sum());")
         a("    }")
         a(f"    tm.lap(\"l{t}.bwd.edges\");")
         return L
@@ -935,31 +1049,40 @@ class KernelGen:
         a("/// Energy (and forces) on a receiver-grouped edge list.")
         a("$(#[$m])*")
         a("#[allow(clippy::too_many_arguments, unused_variables, unused_mut, non_snake_case)]")
-        a("pub unsafe fn compute(w: &[f64], pos: &[[f64; 3]], species: &[usize], offsets: &[usize], sender: &[u32], shifts: &[[f64; 3]], want_forces: bool) -> KernelOut {")
+        a("pub unsafe fn compute(w: &[f64], pos: &[[f64; 3]], species: &[usize], offsets: &[usize], sender: &[u32], shifts: &[[f64; 3]], want_forces: bool, threads: usize) -> KernelOut {")
         a(f"    {self.kdecl()}")
         a("    let mut tm = Timer::new();")
+        a("    let par = Par::new(threads);")
         a("    let wt = wt();")
         a("    let n = pos.len();")
         a("    let ne = sender.len();")
         a("    let bw = &w[BESSEL_OFF..BESSEL_OFF + NB];")
         a("    // edge geometry")
-        a("    let mut ev = vec![[0.0_f64; 3]; ne];")
+        a("    let mut ev = vec![0.0_f64; ne * 3];")
         a("    let mut el = vec![0.0_f64; ne];")
         a("    let mut ys = vec![0.0_f64; ne * NSH];")
         a("    let mut fs = vec![0.0_f64; ne * NB];")
         a("    let mut tc = vec![1.0_f64; ne];")
-        a("    for i in 0..n {")
-        a("        for e in offsets[i]..offsets[i + 1] {")
-        a("            let s = sender[e] as usize;")
-        a("            let v = [pos[i][0] - pos[s][0] + shifts[e][0], pos[i][1] - pos[s][1] + shifts[e][1], pos[i][2] - pos[s][2] + shifts[e][2]];")
-        a("            let r = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();")
-        a("            let inv = 1.0 / r.max(1e-12);")
-        a("            sh([v[0] * inv, v[1] * inv, v[2] * inv], &mut ys[e * NSH..(e + 1) * NSH]);")
-        a("            let (u, _) = radial_features(r, bw, BESSEL_PREF, R_MAX, CUT_P, CUT_ON_FEATS, &mut fs[e * NB..(e + 1) * NB], None);")
-        a("            if !CUT_ON_FEATS { tc[e] = u; }")
-        a("            ev[e] = v;")
-        a("            el[e] = r;")
-        a("        }")
+        a("    {")
+        a("        let parts = split_by_offsets(offsets, n, par.parts());")
+        a("        let (evp, elp, ysp, fsp, tcp) = (SyncPtr::new(&mut ev), SyncPtr::new(&mut el), SyncPtr::new(&mut ys), SyncPtr::new(&mut fs), SyncPtr::new(&mut tc));")
+        a("        par.run(parts.len() - 1, |pi| {")
+        a("            for i in parts[pi]..parts[pi + 1] {")
+        a("                for e in offsets[i]..offsets[i + 1] {")
+        a("                    let s = sender[e] as usize;")
+        a("                    let v = [pos[i][0] - pos[s][0] + shifts[e][0], pos[i][1] - pos[s][1] + shifts[e][1], pos[i][2] - pos[s][2] + shifts[e][2]];")
+        a("                    let r = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();")
+        a("                    let inv = 1.0 / r.max(1e-12);")
+        a("                    sh([v[0] * inv, v[1] * inv, v[2] * inv], unsafe { ysp.slice(e * NSH, NSH) });")
+        a("                    let (u, _) = radial_features(r, bw, BESSEL_PREF, R_MAX, CUT_P, CUT_ON_FEATS, unsafe { fsp.slice(e * NB, NB) }, None);")
+        a("                    unsafe {")
+        a("                        if !CUT_ON_FEATS { *tcp.at(e) = u; }")
+        a("                        evp.slice(3 * e, 3).copy_from_slice(&v);")
+        a("                        *elp.at(e) = r;")
+        a("                    }")
+        a("                }")
+        a("            }")
+        a("        });")
         a("    }")
         a("    tm.lap(\"geometry\");")
         a("    let mut maxdeg = 0;")
@@ -988,7 +1111,7 @@ class KernelGen:
             a(f"    let mut hup_{t}: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in _blocks(layer.linear_up.irreps_out))}];")
             for (pa, pb), wo in zip(layer.linear_up.paths, off["linear_up"][t]):
                 d = ib[pa][1]
-                a(f"    gemm::<I>(n * {d}, k, k, &h[{pa}], k, &w[{wo}..], k, &mut hup_{t}[{pb}], k);")
+                a(f"    pgemm(&par, n * {d}, k, k, &h[{pa}], k, &w[{wo}..], k, &mut hup_{t}[{pb}], k);")
             a(f"    let mut msg: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in mb)}];")
             a(f"    tm.lap(\"l{t}.fwd.node_pre\");")
             fused_here = self.fuse_last and t == nl - 1
@@ -1032,7 +1155,7 @@ class KernelGen:
             a(f"    let mut tgt_{t}: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in tb)}];")
             for (pa, pb), wo in zip(layer.linear.paths, off["linear"][t]):
                 d = mb[pa][1]
-                a(f"    gemm::<I>(n * {d}, k, k, &msg[{pa}], k, &w[{wo}..], k, &mut tgt_{t}[{pb}], k);")
+                a(f"    pgemm(&par, n * {d}, k, k, &msg[{pa}], k, &w[{wo}..], k, &mut tgt_{t}[{pb}], k);")
             a(f"    for blk in tgt_{t}.iter_mut() {{ for v in blk.iter_mut() {{ *v *= {f64(1.0 / layer.avg_num_neighbors)}; }} }}")
             if layer.kind == "plain":
                 a(f"    {{ let mut sk: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in tb)}];")
@@ -1044,17 +1167,23 @@ class KernelGen:
             # contraction
             cb = [2 * c.l + 1 for c in layer.contractions]
             a(f"    let mut bb_{t}: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for d in cb)}];")
-            a("    for i in 0..n {")
-            a(f"        let [{', '.join(f'b{L_}' for L_ in range(len(cb)))}] = &mut bb_{t}[..] else {{ unreachable!() }};")
-            as_ = ", ".join(f"&tgt_{t}[{b}][i * {d} * k..(i + 1) * {d} * k]" for b, (_, d) in enumerate(tb))
-            bs_ = ", ".join(f"&mut b{L_}[i * {d} * k..(i + 1) * {d} * k]" for L_, d in enumerate(cb))
-            a(f"        l{t}_contract_fwd(w, species[i], {as_}, {bs_});")
+            a("    {")
+            a("        let parts = split_by_offsets(offsets, n, par.parts());")
+            a(f"        let bbp = ptrs(&mut bb_{t});")
+            a(f"        let tg = &tgt_{t};")
+            a("        par.run(parts.len() - 1, |pi| {")
+            a("            for i in parts[pi]..parts[pi + 1] {")
+            as_ = ", ".join(f"&tg[{b}][i * {d} * k..(i + 1) * {d} * k]" for b, (_, d) in enumerate(tb))
+            bs_ = ", ".join(f"unsafe {{ bbp[{L_}].slice(i * {d} * k, {d} * k) }}" for L_, d in enumerate(cb))
+            a(f"                l{t}_contract_fwd(w, species[i], {as_}, {bs_});")
+            a("            }")
+            a("        });")
             a("    }")
             a(f"    tm.lap(\"l{t}.fwd.contraction\");")
             a(f"    let mut h_{t + 1}: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in hb)}];")
             for (pa, pb), wo in zip(layer.product_linear.paths, off["product_linear"][t]):
                 d = cb[pa]
-                a(f"    gemm::<I>(n * {d}, k, k, &bb_{t}[{pa}], k, &w[{wo}..], k, &mut h_{t + 1}[{pb}], k);")
+                a(f"    pgemm(&par, n * {d}, k, k, &bb_{t}[{pa}], k, &w[{wo}..], k, &mut h_{t + 1}[{pb}], k);")
             if layer.kind == "residual" and layer.use_sc:
                 a(f"    for (x, y) in h_{t + 1}.iter_mut().zip(&sc_{t}) {{ for (p, q) in x.iter_mut().zip(y) {{ *p += q; }} }}")
             # readout
@@ -1063,7 +1192,7 @@ class KernelGen:
             if fused_here:
                 a("    }")
         # energies
-        a("    let mut node_energy = vec![0.0_f64; n];")
+        a("    let mut node_energy: Vec<f64> = vec![0.0; n];")
         a("    let (mut e0s, mut es) = (0.0_f64, 0.0_f64);")
         a("    for i in 0..n {")
         a("        let e0 = w[E0_OFF + species[i]];")
@@ -1100,15 +1229,21 @@ class KernelGen:
             a(f"    let mut gbb: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for d in cb)}];")
             for (pa, pb), wo in zip(layer.product_linear.paths, off["product_linear"][t]):
                 d = cb[pa]
-                a(f"    gemm::<I>(n * {d}, k, k, &gh[{pb}], k, &wt[{self.T(wo, self.K, self.K)}..], k, &mut gbb[{pa}], k);")
+                a(f"    pgemm(&par, n * {d}, k, k, &gh[{pb}], k, &wt[{self.T(wo, self.K, self.K)}..], k, &mut gbb[{pa}], k);")
             a(f"    tm.lap(\"l{t}.bwd.readout_product\");")
             a(f"    let mut gtgt: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in tb)}];")
-            a("    for i in 0..n {")
-            a(f"        let [{', '.join(f'g{b}' for b in range(len(tb)))}] = &mut gtgt[..] else {{ unreachable!() }};")
-            as_ = ", ".join(f"&tgt_{t}[{b}][i * {d} * k..(i + 1) * {d} * k]" for b, (_, d) in enumerate(tb))
-            gas_ = ", ".join(f"&mut g{b}[i * {d} * k..(i + 1) * {d} * k]" for b, (_, d) in enumerate(tb))
-            gbs_ = ", ".join(f"&gbb[{L_}][i * {d} * k..(i + 1) * {d} * k]" for L_, d in enumerate(cb))
-            a(f"        l{t}_contract_bwd(w, species[i], {as_}, {gas_}, {gbs_});")
+            a("    {")
+            a("        let parts = split_by_offsets(offsets, n, par.parts());")
+            a("        let gtp = ptrs(&mut gtgt);")
+            a(f"        let (tg, gbr) = (&tgt_{t}, &gbb);")
+            a("        par.run(parts.len() - 1, |pi| {")
+            a("            for i in parts[pi]..parts[pi + 1] {")
+            as_ = ", ".join(f"&tg[{b}][i * {d} * k..(i + 1) * {d} * k]" for b, (_, d) in enumerate(tb))
+            gas_ = ", ".join(f"unsafe {{ gtp[{b}].slice(i * {d} * k, {d} * k) }}" for b, (_, d) in enumerate(tb))
+            gbs_ = ", ".join(f"&gbr[{L_}][i * {d} * k..(i + 1) * {d} * k]" for L_, d in enumerate(cb))
+            a(f"                l{t}_contract_bwd(w, species[i], {as_}, {gas_}, {gbs_});")
+            a("            }")
+            a("        });")
             a("    }")
             if layer.kind == "plain":
                 a(f"    {{ let mut sk: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in tb)}];")
@@ -1121,7 +1256,7 @@ class KernelGen:
             a(f"    let mut gmsg: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in mb)}];")
             for (pa, pb), wo in zip(layer.linear.paths, off["linear"][t]):
                 d = mb[pa][1]
-                a(f"    gemm::<I>(n * {d}, k, k, &gtgt[{pb}], k, &wt[{self.T(wo, self.K, self.K)}..], k, &mut gmsg[{pa}], k);")
+                a(f"    pgemm(&par, n * {d}, k, k, &gtgt[{pb}], k, &wt[{self.T(wo, self.K, self.K)}..], k, &mut gmsg[{pa}], k);")
             a(f"    tm.lap(\"l{t}.bwd.linear\");")
             ub = _blocks(layer.linear_up.irreps_out)
             if self.can_factorise(t):
@@ -1176,7 +1311,7 @@ class KernelGen:
             a(f"    let mut ghn: Vec<Vec<f64>> = vec![{', '.join(f'vec![0.0_f64; n * {d} * k]' for _, d in ib)}];")
             for (pa, pb), wo in zip(layer.linear_up.paths, off["linear_up"][t]):
                 d = ib[pa][1]
-                a(f"    gemm::<I>(n * {d}, k, k, &ghup[{pb}], k, &wt[{self.T(wo, self.K, self.K)}..], k, &mut ghn[{pa}], k);")
+                a(f"    pgemm(&par, n * {d}, k, k, &ghup[{pb}], k, &wt[{self.T(wo, self.K, self.K)}..], k, &mut ghn[{pa}], k);")
             if layer.kind == "residual" and layer.use_sc:
                 for (pa, pb), wo in zip(layer.skip.paths, off["skip"][t]):
                     d = ib[pa][1]
@@ -1186,12 +1321,16 @@ class KernelGen:
         # forces
         a("    // ================= edge vectors -> forces")
         a("    let mut forces = vec![[0.0_f64; 3]; n];")
+        a("    let mut gvs = vec![0.0_f64; ne * 3];")
+        a("    {")
+        a("    let parts = split_by_offsets(offsets, n, par.parts());")
+        a("    let gvp = SyncPtr::new(&mut gvs);")
+        a("    par.run(parts.len() - 1, |pi| {")
         a("    let mut df = [0.0_f64; NB];")
         a("    let mut f = [0.0_f64; NB];")
-        a("    for i in 0..n {")
+        a("    for i in parts[pi]..parts[pi + 1] {")
         a("        for e in offsets[i]..offsets[i + 1] {")
-        a("            let s = sender[e] as usize;")
-        a("            let v = ev[e];")
+        a("            let v = [ev[3 * e], ev[3 * e + 1], ev[3 * e + 2]];")
         a("            let r = el[e];")
         a("            let inv = 1.0 / r.max(1e-12);")
         a("            let uu = [v[0] * inv, v[1] * inv, v[2] * inv];")
@@ -1200,7 +1339,15 @@ class KernelGen:
         a("            let mut glen = gcut[e] * du;")
         a("            for q in 0..NB { glen += gfs[e * NB + q] * df[q]; }")
         a("            let gv = edge_vector_grad(uu, inv, gu, glen);")
-        a("            for c in 0..3 { forces[i][c] -= gv[c]; forces[s][c] += gv[c]; }")
+        a("            unsafe { gvp.slice(3 * e, 3).copy_from_slice(&gv); }")
+        a("        }")
+        a("    }")
+        a("    });")
+        a("    }")
+        a("    for i in 0..n {")
+        a("        for e in offsets[i]..offsets[i + 1] {")
+        a("            let s = sender[e] as usize;")
+        a("            for c in 0..3 { forces[i][c] -= gvs[3 * e + c]; forces[s][c] += gvs[3 * e + c]; }")
         a("        }")
         a("    }")
         a("    tm.lap(\"forces\");")
@@ -1219,6 +1366,8 @@ class KernelGen:
             c_static, c_body = self.gen_contraction(t)
             outer += [mlp_outer, c_static]
             body += [mlp_body, "", self.gen_tp(t), "", c_body, "", self.gen_readout(t), ""]
+        body.append(PGEMM)
+        body.append(PNODE)
         body.append(self.gen_compute())
         regions = sorted(self.tr.items(), key=lambda kv: kv[1])
         reg = ", ".join(f"({s}, {r}, {c}, {n}, {d})" for (s, r, c, n), d in regions)
@@ -1228,8 +1377,8 @@ class KernelGen:
             "dropped_rel": max(T.dropped for T in self.terms),
             "transposed_f64": self.wt_len,
         }
-        sig = "w: &[f64], pos: &[[f64; 3]], species: &[usize], offsets: &[usize], sender: &[u32], shifts: &[[f64; 3]], want_forces: bool"
-        args = "w, pos, species, offsets, sender, shifts, want_forces"
+        sig = "w: &[f64], pos: &[[f64; 3]], species: &[usize], offsets: &[usize], sender: &[u32], shifts: &[[f64; 3]], want_forces: bool, threads: usize"
+        args = "w, pos, species, offsets, sender, shifts, want_forces, threads"
         parts = [
             f"// @generated by mace-codegen (kernel) from `{spec.name}`. Do not edit.",
             f"// const_dims={self.const_dims} unroll={self.unroll}",
@@ -1296,7 +1445,7 @@ class KernelGen:
             "    }",
             "}",
         ]
-        return "\n".join(parts) + "\n"
+        return _postprocess("\n".join(parts) + "\n")
 
 
 def contraction_dense_equivalent(layer: S.Layer):

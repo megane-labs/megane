@@ -26,6 +26,7 @@ reference: OFF23-small 1.25 s, MP-0 small 3.40 s, MP-0 medium 8.77 s on
 | S4 + skin neighbour list reused (MD loop, see below) | no change in kernel time | | |
 | S5 + last layer's backward fused into its forward *(interleaved A/B, median of 5)* | 109 (vs 119) | 262 (vs 284) | 471 (vs 531) |
 | E2 + layer 0 factorised by element *(interleaved, same rounds)* | 95 | 235 | 439 |
+| S6 + rayon, 1 / 2 / 4 threads (buffer pool included) | 72 / 42 / 27 | 193 / 108 / 62 | 396 / 237 / 121 |
 
 From S5 on, single measurements on this VM spread by 5–35 % between
 processes, more than the effect of a step. Those steps were therefore
@@ -163,3 +164,45 @@ input is constant no gradient flows back to the senders at all. Exact up to
 round-off (same tests as every other step). Not in the original list of
 optimisations; included because it removes the largest remaining per-edge
 cost of layer 0 (`--no-elem-fact` disables it).
+
+## S6: threads (rayon) and pooled buffers
+
+Static, edge-balanced partitions (`kern::split_by_offsets`): every parallel
+phase splits the receivers into one contiguous range per thread with about
+equal `edges + atoms`. Phases: edge geometry; every node-wide GEMM (rows
+split, `pgemm`); per-atom per-element linears (`pnode_gemm`); contraction
+forward/backward; the element-factorised layer 0 (forward and backward); the
+fused last layer, whose only scatter — the gradient sent back to the sender
+atoms — goes to a per-thread buffer reduced in fixed order afterwards;
+per-edge force gradients (followed by a serial scatter of `E` additions).
+Results are bit-identical between runs for a fixed thread count and agree
+with one thread to round-off (`test_threads_agree`). All closures that run
+on the pool are written inside the per-ISA `#[target_feature]` functions,
+so they inherit the vector ISA (checked: a closure inside a target-feature
+function runs at the same speed as the function itself; inheritance is
+lexical, so a closure created in a generic helper would *not*).
+
+The first version scaled poorly on the 1536-atom box (OFF23 small 2 threads
+1.09x, 4 threads 1.54x). Per-phase timers summed over threads showed the
+element-factorised forward taking **3x more CPU time** on 4 threads than on
+1, while its backward (the same arithmetic) scaled: the forward writes into
+freshly allocated, never-touched arrays (`msg` alone is 19 MB there), and
+the first-touch page faults of several threads serialise on the kernel's
+memory-map lock. The runtime now hands out scratch arrays from a pool
+(`kern::Buf`: zero-filled on reuse, returned on drop, capped at 4 GB), so a
+repeated call (MD) touches no new pages; the remaining serial per-atom loops
+were parallelised at the same time.
+
+Water, E+F, f64, AVX-512 (`bench/run_step.py`, best of 3):
+
+| system | model | 1 thread | 2 threads | 4 threads | speed-up (4) |
+| ------ | ----- | -------- | --------- | --------- | ------------ |
+| water 192  | OFF23 small | 71.6 ms | 42.2 ms | 27.5 ms | 2.6x |
+| water 192  | MP-0 small  | 193 ms  | 108 ms  | 61.6 ms | 3.1x |
+| water 192  | MP-0 medium | 396 ms  | 237 ms  | 121 ms  | 3.3x |
+| water 1536 | OFF23 small | 569 ms  | 363 ms  | 209 ms  | 2.7x |
+| water 1536 | MP-0 small  | 1700 ms | 789 ms  | 474 ms  | 3.6x |
+| water 1536 | MP-0 medium | 3109 ms | 1732 ms | 845 ms  | 3.7x |
+
+Before the buffer pool, water 1536 on 4 threads: OFF23 small 404 ms, MP-0
+medium 1392 ms.
