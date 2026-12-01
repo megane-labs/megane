@@ -225,6 +225,11 @@ describe("MeganeViewer ui options", () => {
     expect(anchor!.style.right).toBe("504px");
   });
 
+  it("isolates its overlays' z-indices from the host page", () => {
+    render(<MeganeViewer onUploadStructure={() => {}} />);
+    expect(screen.getByTestId("megane-viewer").style.isolation).toBe("isolate");
+  });
+
   it("keeps the Viewport when every tool is switched off", () => {
     const allOff = Object.fromEntries(TOOL_KEYS.map((k) => [k, false])) as MeganeViewerUiOptions;
     render(<MeganeViewer onUploadStructure={() => {}} ui={allOff} />);

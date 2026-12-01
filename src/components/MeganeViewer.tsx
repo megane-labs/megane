@@ -624,7 +624,17 @@ export function MeganeViewer({
       data-bond-count={bondCount}
       data-total-frames={totalFrames}
       data-current-frame={currentFrame}
-      style={{ width, height, position: "relative", overflow: "hidden", outline: "none" }}
+      style={{
+        width,
+        height,
+        position: "relative",
+        overflow: "hidden",
+        outline: "none",
+        // Its own stacking context: the overlays' z-indices (10–100) rank
+        // only among themselves, so they never paint over a host page's
+        // dropdown or header that sits above the viewer at a lower z-index.
+        isolation: "isolate",
+      }}
     >
       <Viewport
         snapshot={snapshot}
