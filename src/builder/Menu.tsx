@@ -10,9 +10,14 @@
  * or Tab closes it — Escape giving focus back to the trigger. A disabled
  * item keeps its `title`, which can say why it cannot run.
  *
- * The list is portalled to `<body>` and placed under (or beside) the trigger
- * with fixed coordinates, kept inside the window: the rail it sits in scrolls
- * and clips its overflow, and a backdrop blur would capture fixed positioning.
+ * The list stays in the trigger's DOM but is shown as a manual popover, so it
+ * paints in the browser's top layer: above every z-index of the page that
+ * embeds the viewer (a host modal at z 1300 included), unclipped by the rail
+ * that scrolls and clips its overflow, and immune to a backdrop blur that
+ * would capture fixed positioning. Staying in the DOM keeps it inside a host's
+ * native modal `<dialog>`, which would make a list portalled to `<body>`
+ * inert. It is placed under (or beside) the trigger with fixed coordinates,
+ * kept inside the window.
  */
 
 import {
@@ -24,7 +29,6 @@ import {
   type ReactNode,
 } from "react";
 import { useDismiss } from "../hooks/useDismiss";
-import { createPortal } from "react-dom";
 import {
   dropdownItemStyle,
   dropdownStyle,
@@ -150,6 +154,17 @@ export function Menu({
 
   useDismiss({ onDismiss: close, enabled: open, inside: [triggerRef, menuRef] });
 
+  // Into the top layer before it is measured and placed below. Without the
+  // Popover API (old browsers, jsdom) the list stays a fixed box at z 1000.
+  useLayoutEffect(() => {
+    const el = menuRef.current;
+    if (!open || !el || typeof el.showPopover !== "function") return;
+    el.showPopover();
+    // StrictMode re-runs this on mount; hiding first keeps the second
+    // showPopover() from throwing on an already-open popover.
+    return () => el.hidePopover();
+  }, [open]);
+
   // Under the trigger (or beside it), pulled back when it would run off the
   // window or out of the Builder (see `menuBounds`).
   useLayoutEffect(() => {
@@ -264,101 +279,102 @@ export function Menu({
           </span>
         )}
       </button>
-      {open &&
-        createPortal(
-          <div
-            ref={menuRef}
-            role="menu"
-            aria-label={ariaLabel ?? (typeof label === "string" ? label : undefined)}
-            data-testid={testId ? `${testId}-menu` : undefined}
-            onKeyDown={onMenuKeyDown}
-            style={{
-              ...dropdownStyle,
-              position: "fixed",
-              top: pos?.top ?? 0,
-              left: pos?.left ?? 0,
-              right: "auto",
-              marginTop: 0,
-              zIndex: 1000,
-              maxHeight: pos ? Math.max(0, pos.bottom - pos.top - EDGE) : undefined,
-              overflowY: "auto",
-              display: "flex",
-              flexDirection: "column",
-              // Hidden for the one frame before it has been measured and placed.
-              visibility: pos ? "visible" : "hidden",
-            }}
-          >
-            {heading && (
-              <div
-                data-testid={testId ? `${testId}-heading` : undefined}
+      {open && (
+        <div
+          ref={menuRef}
+          popover="manual"
+          role="menu"
+          aria-label={ariaLabel ?? (typeof label === "string" ? label : undefined)}
+          data-testid={testId ? `${testId}-menu` : undefined}
+          onKeyDown={onMenuKeyDown}
+          style={{
+            ...dropdownStyle,
+            position: "fixed",
+            top: pos?.top ?? 0,
+            left: pos?.left ?? 0,
+            right: "auto",
+            bottom: "auto",
+            // The UA's [popover] box centres itself with margin: auto.
+            margin: 0,
+            zIndex: 1000,
+            maxHeight: pos ? Math.max(0, pos.bottom - pos.top - EDGE) : undefined,
+            overflowY: "auto",
+            display: "flex",
+            flexDirection: "column",
+            // Hidden for the one frame before it has been measured and placed.
+            visibility: pos ? "visible" : "hidden",
+          }}
+        >
+          {heading && (
+            <div
+              data-testid={testId ? `${testId}-heading` : undefined}
+              style={{
+                padding: "4px 14px 6px",
+                marginBottom: 2,
+                fontSize: 12,
+                fontWeight: 600,
+                letterSpacing: "-0.01em",
+                whiteSpace: "nowrap",
+                color: "var(--megane-text, #1e293b)",
+                borderBottom: "1px solid var(--megane-border-solid, #e2e8f0)",
+              }}
+            >
+              {heading}
+            </div>
+          )}
+          {items.map((item, i) => {
+            if ("separator" in item) {
+              return (
+                <div
+                  key={i}
+                  role="separator"
+                  style={{
+                    height: 1,
+                    margin: "4px 0",
+                    background: "var(--megane-border-solid, #e2e8f0)",
+                  }}
+                />
+              );
+            }
+            if (!isAction(item)) {
+              return (
+                <div
+                  key={i}
+                  data-testid={item.testId}
+                  style={{ ...groupHeaderStyle, whiteSpace: "nowrap" }}
+                >
+                  {item.caption}
+                </div>
+              );
+            }
+            return (
+              <button
+                key={i}
+                type="button"
+                role="menuitem"
+                data-testid={item.testId}
+                disabled={item.disabled}
+                aria-disabled={item.disabled || undefined}
+                tabIndex={-1}
+                title={item.title}
+                onClick={() => select(item)}
                 style={{
-                  padding: "4px 14px 6px",
-                  marginBottom: 2,
-                  fontSize: 12,
-                  fontWeight: 600,
-                  letterSpacing: "-0.01em",
+                  ...dropdownItemStyle,
+                  padding: "6px 14px",
+                  fontFamily: "inherit",
                   whiteSpace: "nowrap",
-                  color: "var(--megane-text, #1e293b)",
-                  borderBottom: "1px solid var(--megane-border-solid, #e2e8f0)",
+                  color: item.disabled
+                    ? "var(--megane-text-muted, #94a3b8)"
+                    : "var(--megane-text, #1e293b)",
+                  cursor: item.disabled ? "default" : "pointer",
                 }}
               >
-                {heading}
-              </div>
-            )}
-            {items.map((item, i) => {
-              if ("separator" in item) {
-                return (
-                  <div
-                    key={i}
-                    role="separator"
-                    style={{
-                      height: 1,
-                      margin: "4px 0",
-                      background: "var(--megane-border-solid, #e2e8f0)",
-                    }}
-                  />
-                );
-              }
-              if (!isAction(item)) {
-                return (
-                  <div
-                    key={i}
-                    data-testid={item.testId}
-                    style={{ ...groupHeaderStyle, whiteSpace: "nowrap" }}
-                  >
-                    {item.caption}
-                  </div>
-                );
-              }
-              return (
-                <button
-                  key={i}
-                  type="button"
-                  role="menuitem"
-                  data-testid={item.testId}
-                  disabled={item.disabled}
-                  aria-disabled={item.disabled || undefined}
-                  tabIndex={-1}
-                  title={item.title}
-                  onClick={() => select(item)}
-                  style={{
-                    ...dropdownItemStyle,
-                    padding: "6px 14px",
-                    fontFamily: "inherit",
-                    whiteSpace: "nowrap",
-                    color: item.disabled
-                      ? "var(--megane-text-muted, #94a3b8)"
-                      : "var(--megane-text, #1e293b)",
-                    cursor: item.disabled ? "default" : "pointer",
-                  }}
-                >
-                  {item.label}
-                </button>
-              );
-            })}
-          </div>,
-          document.body,
-        )}
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
     </>
   );
 }

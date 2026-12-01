@@ -76,6 +76,28 @@ describe("Menu", () => {
     expect(onSelect).toHaveBeenCalledTimes(1);
   });
 
+  it("shows the list in the top layer when the Popover API exists", () => {
+    type PopoverEl = HTMLElement & { showPopover?: () => void; hidePopover?: () => void };
+    const proto = HTMLElement.prototype as PopoverEl;
+    const open = new Set<Element>();
+    proto.showPopover = function (this: HTMLElement) {
+      open.add(this);
+    };
+    proto.hidePopover = function (this: HTMLElement) {
+      open.delete(this);
+    };
+    try {
+      render(<Menu testId="save" label="Save" items={items()} />);
+      fireEvent.click(screen.getByTestId("save"));
+      expect([...open]).toEqual([screen.getByTestId("save-menu")]);
+      fireEvent.click(screen.getByTestId("save"));
+      expect(open.size).toBe(0);
+    } finally {
+      delete proto.showPopover;
+      delete proto.hidePopover;
+    }
+  });
+
   it("places the list under its trigger, inside the window", () => {
     render(<Menu testId="save" label="Save" items={items()} />);
     const trigger = screen.getByTestId("save");
@@ -83,9 +105,10 @@ describe("Menu", () => {
       ({ left, bottom: 40, top: 20, right: left + 60, width: 60, height: 20 }) as DOMRect;
     const spy = vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue(rect(100));
     fireEvent.click(trigger);
-    // Portalled out of the (clipping) panel into <body>.
+    // Kept next to its trigger as a manual popover (top layer), not portalled.
     const menu = screen.getByTestId("save-menu");
-    expect(menu.parentElement).toBe(document.body);
+    expect(menu.parentElement).toBe(trigger.parentElement);
+    expect(menu.getAttribute("popover")).toBe("manual");
     expect(menu.style.position).toBe("fixed");
     expect(menu.style.left).toBe("100px");
     expect(menu.style.top).toBe("44px");
