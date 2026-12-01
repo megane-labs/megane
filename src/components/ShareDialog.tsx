@@ -1,7 +1,9 @@
 /**
  * Share dialog – shows the encoded pipeline URL and offers copy / open-in-tab.
  *
- * Mounted via portal so it escapes the React Flow z-index / overflow stack.
+ * Shown as a top-layer `TopLayerDialog`, above the React Flow stack and any
+ * z-index of the page that embeds the viewer.
+ *
  * Copy uses the modern Clipboard API with an `execCommand('copy')` fallback;
  * even if every clipboard path fails the URL is selectable from the dialog
  * input and from the address bar.
@@ -9,7 +11,7 @@
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useDismiss } from "../hooks/useDismiss";
-import { createPortal } from "react-dom";
+import { TopLayerDialog } from "./TopLayerDialog";
 import { copyShareUrl as defaultCopy } from "../pipeline/shareLink";
 
 type CopyState = "idle" | "copying" | "copied" | "failed";
@@ -192,72 +194,66 @@ export function ShareDialog({ open, url, tooLong, onClose, copy }: ShareDialogPr
 
   const copyDisabled = tooLong || copyState === "copying";
 
-  return createPortal(
-    <div style={backdropStyle} onClick={onClose} data-testid="share-dialog-backdrop">
-      <div
-        style={panelStyle}
-        onClick={(e) => e.stopPropagation()}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        data-testid="share-dialog"
-      >
-        <div style={headerRowStyle}>
-          <span id={titleId} style={titleStyle}>
-            Share pipeline
-          </span>
-          <button
-            type="button"
-            onClick={onClose}
-            style={closeBtnStyle}
-            aria-label="Close"
-            data-testid="share-dialog-close"
-          >
-            ✕
-          </button>
-        </div>
-
-        {tooLong && (
-          <div style={warningStyle} data-testid="share-dialog-warning">
-            Pipeline too large to share via URL (over 8000 characters). Use Export instead.
+  return (
+    <TopLayerDialog aria-labelledby={titleId}>
+      <div style={backdropStyle} onClick={onClose} data-testid="share-dialog-backdrop">
+        <div style={panelStyle} onClick={(e) => e.stopPropagation()} data-testid="share-dialog">
+          <div style={headerRowStyle}>
+            <span id={titleId} style={titleStyle}>
+              Share pipeline
+            </span>
+            <button
+              type="button"
+              onClick={onClose}
+              style={closeBtnStyle}
+              aria-label="Close"
+              data-testid="share-dialog-close"
+            >
+              ✕
+            </button>
           </div>
-        )}
 
-        <input
-          ref={inputRef}
-          type="text"
-          readOnly
-          value={url}
-          style={inputStyle}
-          onFocus={(e) => e.currentTarget.select()}
-          onClick={(e) => e.currentTarget.select()}
-          data-testid="share-dialog-url-input"
-          aria-label="Share URL"
-        />
+          {tooLong && (
+            <div style={warningStyle} data-testid="share-dialog-warning">
+              Pipeline too large to share via URL (over 8000 characters). Use Export instead.
+            </div>
+          )}
 
-        <div style={buttonRowStyle}>
-          <button
-            type="button"
-            onClick={handleCopy}
-            disabled={copyDisabled}
-            style={copyBtnStyleFor(copyState, copyDisabled)}
-            data-testid="share-dialog-copy"
-            data-state={copyState}
-          >
-            {copyBtnLabel(copyState)}
-          </button>
-          <a
-            href={url}
-            target="_blank"
-            rel="noopener noreferrer"
-            style={openTabStyle}
-            data-testid="share-dialog-open-tab"
-          >
-            Open in new tab
-          </a>
+          <input
+            ref={inputRef}
+            type="text"
+            readOnly
+            value={url}
+            style={inputStyle}
+            onFocus={(e) => e.currentTarget.select()}
+            onClick={(e) => e.currentTarget.select()}
+            data-testid="share-dialog-url-input"
+            aria-label="Share URL"
+          />
+
+          <div style={buttonRowStyle}>
+            <button
+              type="button"
+              onClick={handleCopy}
+              disabled={copyDisabled}
+              style={copyBtnStyleFor(copyState, copyDisabled)}
+              data-testid="share-dialog-copy"
+              data-state={copyState}
+            >
+              {copyBtnLabel(copyState)}
+            </button>
+            <a
+              href={url}
+              target="_blank"
+              rel="noopener noreferrer"
+              style={openTabStyle}
+              data-testid="share-dialog-open-tab"
+            >
+              Open in new tab
+            </a>
+          </div>
         </div>
       </div>
-    </div>,
-    document.body,
+    </TopLayerDialog>
   );
 }

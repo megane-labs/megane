@@ -16,6 +16,7 @@ import { Viewport } from "./Viewport";
 import { PipelineEditor } from "./PipelineEditor";
 import { Timeline } from "./Timeline";
 import { Tooltip } from "./Tooltip";
+import { OverlayRootContext } from "./TopLayerDialog";
 import { MeasurementPanel } from "./MeasurementPanel";
 import { MeasurementListPanel } from "./MeasurementListPanel";
 import { PerfHud, type PerfHudStats } from "./PerfHud";
@@ -281,6 +282,13 @@ export function MeganeViewer({
     useAtomSelection(rendererRef, onMeasurementChange, onSelectionChange);
 
   const viewerRootRef = useRef<HTMLDivElement | null>(null);
+  // The same element as state, for the dialogs that portal into it (see
+  // `TopLayerDialog`): a ref would not re-render them once it is attached.
+  const [overlayRoot, setOverlayRoot] = useState<HTMLDivElement | null>(null);
+  const setViewerRoot = useCallback((el: HTMLDivElement | null) => {
+    viewerRootRef.current = el;
+    setOverlayRoot(el);
+  }, []);
 
   // Selecting an atom takes keyboard focus, which is what lets the Escape
   // handler below tell whether an Escape was aimed at this viewer: a page can
@@ -609,7 +617,7 @@ export function MeganeViewer({
 
   return (
     <div
-      ref={viewerRootRef}
+      ref={setViewerRoot}
       // Focusable (programmatically only) so the Escape handler above can scope
       // itself to the viewer the user last interacted with.
       tabIndex={-1}
@@ -636,139 +644,148 @@ export function MeganeViewer({
         isolation: "isolate",
       }}
     >
-      <Viewport
-        snapshot={snapshot}
-        frame={frame}
-        atomLabels={null}
-        atomVectors={null}
-        onRendererReady={handleRendererReady}
-        // Skipping the callback entirely (rather than rendering no Tooltip)
-        // avoids a viewer-wide re-render on every mousemove for a component
-        // that is not in the tree.
-        onHover={showTooltip ? setHoverInfo : undefined}
-        onAtomRightClick={handleAtomRightClickFocused}
-        onFrameUpdated={handleFrameUpdated}
-        // Gated on the panel, not on `inspectorActive`, so the default
-        // configuration behaves exactly as before: these carry Inspector
-        // state that only the panel can produce or clear.
-        previewIndices={showPipelineEditor ? previewIndices : null}
-        boxSelectActive={showPipelineEditor && boxSelectActive}
-        onBoxSelect={publishBoxResult}
-        onInspectorPick={handleInspectorPick}
-        inspectorActive={inspectorActive}
-        preserveCameraKey={editRevision}
-      />
-      <div
-        ref={tourAnchorRef}
-        data-tour-anchor="viewport"
-        aria-hidden="true"
-        style={{
-          position: "absolute",
-          top: 24,
-          left: 24,
-          right: !showPipelineEditor ? 24 : pipelineCollapsed ? 60 : pipelineWidthRef.current + 24,
-          bottom: timelineVisible ? 80 : 24,
-          pointerEvents: "none",
-          opacity: 0,
-        }}
-      />
-      {(showResetView || showViewAxes) && (
-        // Reset View and the axis buttons stack in the top-left corner; the
-        // column keeps the button exactly where it always was (the perf HUD's
-        // default `left` is tuned to clear it) and hangs the axis rows below.
+      <OverlayRootContext.Provider value={overlayRoot}>
+        <Viewport
+          snapshot={snapshot}
+          frame={frame}
+          atomLabels={null}
+          atomVectors={null}
+          onRendererReady={handleRendererReady}
+          // Skipping the callback entirely (rather than rendering no Tooltip)
+          // avoids a viewer-wide re-render on every mousemove for a component
+          // that is not in the tree.
+          onHover={showTooltip ? setHoverInfo : undefined}
+          onAtomRightClick={handleAtomRightClickFocused}
+          onFrameUpdated={handleFrameUpdated}
+          // Gated on the panel, not on `inspectorActive`, so the default
+          // configuration behaves exactly as before: these carry Inspector
+          // state that only the panel can produce or clear.
+          previewIndices={showPipelineEditor ? previewIndices : null}
+          boxSelectActive={showPipelineEditor && boxSelectActive}
+          onBoxSelect={publishBoxResult}
+          onInspectorPick={handleInspectorPick}
+          inspectorActive={inspectorActive}
+          preserveCameraKey={editRevision}
+        />
         <div
-          data-testid="view-controls"
+          ref={tourAnchorRef}
+          data-tour-anchor="viewport"
+          aria-hidden="true"
           style={{
             position: "absolute",
-            top: OVERLAY_INSET,
-            left: OVERLAY_INSET,
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "flex-start",
-            gap: 4,
-            zIndex: 10,
+            top: 24,
+            left: 24,
+            right: !showPipelineEditor
+              ? 24
+              : pipelineCollapsed
+                ? 60
+                : pipelineWidthRef.current + 24,
+            bottom: timelineVisible ? 80 : 24,
+            pointerEvents: "none",
+            opacity: 0,
           }}
-        >
-          {showResetView && (
-            <button
-              data-testid="reset-view-btn"
-              title="Reset view (fit to structure, standard orientation)"
-              onClick={handleResetView}
-              style={overlayButtonStyle}
-            >
-              Reset View
-            </button>
-          )}
-          {showViewAxes && <ViewAxisControls hasCell={hasCell} onAlign={handleAlignView} />}
-          <XRControls
-            getTarget={getXRTarget}
-            playback={{
-              currentFrame,
-              totalFrames,
-              playing: effectivePlaying,
-              onSeek: effectiveOnSeek,
-              onPlayPause: effectiveOnPlayPause,
+        />
+        {(showResetView || showViewAxes) && (
+          // Reset View and the axis buttons stack in the top-left corner; the
+          // column keeps the button exactly where it always was (the perf HUD's
+          // default `left` is tuned to clear it) and hangs the axis rows below.
+          <div
+            data-testid="view-controls"
+            style={{
+              position: "absolute",
+              top: OVERLAY_INSET,
+              left: OVERLAY_INSET,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "flex-start",
+              gap: 4,
+              zIndex: 10,
             }}
-            onToggleMeasureAtom={handleAtomRightClick}
-            onClearMeasurement={handleClearSelection}
+          >
+            {showResetView && (
+              <button
+                data-testid="reset-view-btn"
+                title="Reset view (fit to structure, standard orientation)"
+                onClick={handleResetView}
+                style={overlayButtonStyle}
+              >
+                Reset View
+              </button>
+            )}
+            {showViewAxes && <ViewAxisControls hasCell={hasCell} onAlign={handleAlignView} />}
+            <XRControls
+              getTarget={getXRTarget}
+              playback={{
+                currentFrame,
+                totalFrames,
+                playing: effectivePlaying,
+                onSeek: effectiveOnSeek,
+                onPlayPause: effectiveOnPlayPause,
+              }}
+              onToggleMeasureAtom={handleAtomRightClick}
+              onClearMeasurement={handleClearSelection}
+            />
+          </div>
+        )}
+        {showPerfHud && (
+          <PerfHud
+            atomCount={snapshot?.nAtoms ?? 0}
+            bondCount={bondCount}
+            getStats={getRenderStats}
+            stable={hudStable}
+            // Slide into the Reset View slot when that button is hidden so the
+            // HUD never floats with a gap on its left.
+            left={showResetView ? PERF_HUD_LEFT_DEFAULT : OVERLAY_INSET}
           />
-        </div>
-      )}
-      {showPerfHud && (
-        <PerfHud
-          atomCount={snapshot?.nAtoms ?? 0}
-          bondCount={bondCount}
-          getStats={getRenderStats}
-          stable={hudStable}
-          // Slide into the Reset View slot when that button is hidden so the
-          // HUD never floats with a gap on its left.
-          left={showResetView ? PERF_HUD_LEFT_DEFAULT : OVERLAY_INSET}
-        />
-      )}
-      {showPipelineEditor && (
-        <PipelineEditor
-          showAssistant={showAiAssistant}
-          collapsed={pipelineCollapsed}
-          onToggleCollapse={handleTogglePipeline}
-          onWidthChange={handlePipelineWidthChange}
-          bottom={PANEL_BOTTOM}
-          rendererRef={rendererRef}
-          totalFrames={totalFrames}
-          currentFrame={currentFrame}
-          onSeek={effectiveOnSeek}
-        />
-      )}
-      {timelineVisible && (
-        <Timeline
-          currentFrame={currentFrame}
-          totalFrames={totalFrames}
-          playing={effectivePlaying}
-          fps={effectiveFps}
-          speedMultiplier={storeSpeedMultiplier}
-          loopStart={storeLoopStart}
-          loopEnd={storeLoopEnd}
-          onSeek={effectiveOnSeek}
-          onPlayPause={effectiveOnPlayPause}
-          onFpsChange={effectiveOnFpsChange}
-          onSpeedChange={storeSetSpeedMultiplier}
-          onLoopRangeChange={storeSetLoopRange}
-          onStepBackward={storeStepBackward}
-          onStepForward={storeStepForward}
-        />
-      )}
-      {showTooltip && <Tooltip info={hoverInfo} />}
-      {showMeasurement && (
-        <>
-          <MeasurementPanel
-            selection={selection}
-            measurement={measurement}
-            elements={snapshot?.elements ?? null}
-            onClear={handleClearSelection}
-            bottom={measurementBottom}
+        )}
+        {showPipelineEditor && (
+          <PipelineEditor
+            showAssistant={showAiAssistant}
+            collapsed={pipelineCollapsed}
+            onToggleCollapse={handleTogglePipeline}
+            onWidthChange={handlePipelineWidthChange}
+            bottom={PANEL_BOTTOM}
+            rendererRef={rendererRef}
+            totalFrames={totalFrames}
+            currentFrame={currentFrame}
+            onSeek={effectiveOnSeek}
           />
-          <MeasurementListPanel elements={snapshot?.elements ?? null} bottom={measurementBottom} />
-        </>
-      )}
+        )}
+        {timelineVisible && (
+          <Timeline
+            currentFrame={currentFrame}
+            totalFrames={totalFrames}
+            playing={effectivePlaying}
+            fps={effectiveFps}
+            speedMultiplier={storeSpeedMultiplier}
+            loopStart={storeLoopStart}
+            loopEnd={storeLoopEnd}
+            onSeek={effectiveOnSeek}
+            onPlayPause={effectiveOnPlayPause}
+            onFpsChange={effectiveOnFpsChange}
+            onSpeedChange={storeSetSpeedMultiplier}
+            onLoopRangeChange={storeSetLoopRange}
+            onStepBackward={storeStepBackward}
+            onStepForward={storeStepForward}
+          />
+        )}
+        {showTooltip && <Tooltip info={hoverInfo} />}
+        {showMeasurement && (
+          <>
+            <MeasurementPanel
+              selection={selection}
+              measurement={measurement}
+              elements={snapshot?.elements ?? null}
+              onClear={handleClearSelection}
+              bottom={measurementBottom}
+            />
+            <MeasurementListPanel
+              elements={snapshot?.elements ?? null}
+              bottom={measurementBottom}
+            />
+          </>
+        )}
+      </OverlayRootContext.Provider>
     </div>
   );
 }

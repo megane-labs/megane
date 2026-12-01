@@ -205,7 +205,7 @@ describe("RemoteFileDialog", () => {
     );
     await waitFor(() => entry("a.pdb"));
     // A click inside the panel does not close it.
-    fireEvent.click(screen.getByRole("dialog"));
+    fireEvent.click(screen.getByTestId("remote-file-dialog"));
     expect(onClose).not.toHaveBeenCalled();
     fireEvent.click(screen.getByTestId("remote-file-dialog-close"));
     fireEvent.click(screen.getByText("Cancel"));

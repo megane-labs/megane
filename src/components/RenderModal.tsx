@@ -4,7 +4,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useDismiss } from "../hooks/useDismiss";
-import { createPortal } from "react-dom";
+import { TopLayerDialog } from "./TopLayerDialog";
 import type { MoleculeRenderer } from "../renderer/MoleculeRenderer";
 import {
   captureSnapshot,
@@ -381,246 +381,287 @@ export function RenderModal({
   const hasAnimation = totalFrames > 1;
   const is3DFormat = mode === "snapshot" && (snapshotFormat === "gltf" || snapshotFormat === "obj");
 
-  return createPortal(
-    <div
-      style={backdropStyle}
-      onClick={exporting ? undefined : onClose}
-      data-testid="render-modal-backdrop"
-    >
+  return (
+    <TopLayerDialog>
       <div
-        style={panelStyle}
-        onClick={(e) => e.stopPropagation()}
-        data-testid="render-modal"
-        data-mode={hasAnimation ? "with-animation" : "snapshot-only"}
+        style={backdropStyle}
+        onClick={exporting ? undefined : onClose}
+        data-testid="render-modal-backdrop"
       >
-        {/* Header */}
         <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            marginBottom: 16,
-          }}
+          style={panelStyle}
+          onClick={(e) => e.stopPropagation()}
+          data-testid="render-modal"
+          data-mode={hasAnimation ? "with-animation" : "snapshot-only"}
         >
-          <span style={{ fontSize: 16, fontWeight: 700, color: "var(--megane-text)" }}>Render</span>
-          <button
-            onClick={onClose}
-            disabled={exporting}
-            style={{
-              background: "none",
-              border: "none",
-              cursor: exporting ? "default" : "pointer",
-              fontSize: 18,
-              color: "var(--megane-text-muted)",
-              padding: 4,
-            }}
-          >
-            ✕
-          </button>
-        </div>
-
-        {/* Mode tabs */}
-        <div style={tabContainerStyle}>
-          <TabButton
-            label="Snapshot"
-            testid="render-modal-tab-snapshot"
-            active={mode === "snapshot"}
-            onClick={() => setMode("snapshot")}
-          />
-          <TabButton
-            label="Animation"
-            testid="render-modal-tab-animation"
-            active={mode === "animation"}
-            disabled={!hasAnimation}
-            title={hasAnimation ? undefined : ANIMATION_UNAVAILABLE_HINT}
-            onClick={() => setMode("animation")}
-          />
-        </div>
-        {!hasAnimation && mode === "snapshot" && (
+          {/* Header */}
           <div
-            data-testid="render-modal-animation-hint"
             style={{
-              fontSize: 11,
-              color: "var(--megane-text-muted)",
-              marginBottom: 8,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              marginBottom: 16,
             }}
           >
-            {ANIMATION_UNAVAILABLE_HINT}
+            <span style={{ fontSize: 16, fontWeight: 700, color: "var(--megane-text)" }}>
+              Render
+            </span>
+            <button
+              onClick={onClose}
+              disabled={exporting}
+              style={{
+                background: "none",
+                border: "none",
+                cursor: exporting ? "default" : "pointer",
+                fontSize: 18,
+                color: "var(--megane-text-muted)",
+                padding: 4,
+              }}
+            >
+              ✕
+            </button>
           </div>
-        )}
 
-        {/* Format selector */}
-        <div style={labelStyle}>Format</div>
-        <div style={tabContainerStyle}>
-          {mode === "snapshot" ? (
+          {/* Mode tabs */}
+          <div style={tabContainerStyle}>
+            <TabButton
+              label="Snapshot"
+              testid="render-modal-tab-snapshot"
+              active={mode === "snapshot"}
+              onClick={() => setMode("snapshot")}
+            />
+            <TabButton
+              label="Animation"
+              testid="render-modal-tab-animation"
+              active={mode === "animation"}
+              disabled={!hasAnimation}
+              title={hasAnimation ? undefined : ANIMATION_UNAVAILABLE_HINT}
+              onClick={() => setMode("animation")}
+            />
+          </div>
+          {!hasAnimation && mode === "snapshot" && (
+            <div
+              data-testid="render-modal-animation-hint"
+              style={{
+                fontSize: 11,
+                color: "var(--megane-text-muted)",
+                marginBottom: 8,
+              }}
+            >
+              {ANIMATION_UNAVAILABLE_HINT}
+            </div>
+          )}
+
+          {/* Format selector */}
+          <div style={labelStyle}>Format</div>
+          <div style={tabContainerStyle}>
+            {mode === "snapshot" ? (
+              <>
+                <TabButton
+                  label="PNG"
+                  testid="render-modal-format-png"
+                  active={snapshotFormat === "png"}
+                  onClick={() => setSnapshotFormat("png")}
+                />
+                <TabButton
+                  label="EPS"
+                  testid="render-modal-format-eps"
+                  active={snapshotFormat === "eps"}
+                  onClick={() => setSnapshotFormat("eps")}
+                />
+                <TabButton
+                  label="SVG"
+                  testid="render-modal-format-svg"
+                  active={snapshotFormat === "svg"}
+                  onClick={() => setSnapshotFormat("svg")}
+                />
+                <TabButton
+                  label="glTF"
+                  testid="render-modal-format-gltf"
+                  active={snapshotFormat === "gltf"}
+                  onClick={() => setSnapshotFormat("gltf")}
+                />
+                <TabButton
+                  label="OBJ"
+                  testid="render-modal-format-obj"
+                  active={snapshotFormat === "obj"}
+                  onClick={() => setSnapshotFormat("obj")}
+                />
+              </>
+            ) : (
+              <>
+                <TabButton
+                  label="GIF"
+                  testid="render-modal-format-gif"
+                  active={animationFormat === "gif"}
+                  onClick={() => setAnimationFormat("gif")}
+                />
+                <TabButton
+                  label="MP4"
+                  testid="render-modal-format-mp4"
+                  active={animationFormat === "mp4"}
+                  onClick={() => setAnimationFormat("mp4")}
+                />
+              </>
+            )}
+          </div>
+
+          {/* Quality: the live view, or the accumulated publication render */}
+          {mode === "snapshot" && !is3DFormat && (
             <>
-              <TabButton
-                label="PNG"
-                testid="render-modal-format-png"
-                active={snapshotFormat === "png"}
-                onClick={() => setSnapshotFormat("png")}
-              />
-              <TabButton
-                label="EPS"
-                testid="render-modal-format-eps"
-                active={snapshotFormat === "eps"}
-                onClick={() => setSnapshotFormat("eps")}
-              />
-              <TabButton
-                label="SVG"
-                testid="render-modal-format-svg"
-                active={snapshotFormat === "svg"}
-                onClick={() => setSnapshotFormat("svg")}
-              />
-              <TabButton
-                label="glTF"
-                testid="render-modal-format-gltf"
-                active={snapshotFormat === "gltf"}
-                onClick={() => setSnapshotFormat("gltf")}
-              />
-              <TabButton
-                label="OBJ"
-                testid="render-modal-format-obj"
-                active={snapshotFormat === "obj"}
-                onClick={() => setSnapshotFormat("obj")}
-              />
-            </>
-          ) : (
-            <>
-              <TabButton
-                label="GIF"
-                testid="render-modal-format-gif"
-                active={animationFormat === "gif"}
-                onClick={() => setAnimationFormat("gif")}
-              />
-              <TabButton
-                label="MP4"
-                testid="render-modal-format-mp4"
-                active={animationFormat === "mp4"}
-                onClick={() => setAnimationFormat("mp4")}
-              />
+              <div style={labelStyle}>Quality</div>
+              <div style={tabContainerStyle}>
+                <TabButton
+                  label="Standard"
+                  testid="render-modal-quality-standard"
+                  active={quality === "standard"}
+                  onClick={() => setQuality("standard")}
+                />
+                <TabButton
+                  label="Publication"
+                  testid="render-modal-quality-publication"
+                  active={quality === "publication"}
+                  onClick={() => setQuality("publication")}
+                />
+              </div>
+              {quality === "publication" && (
+                <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
+                  <label style={{ flex: 1 }}>
+                    <div style={{ ...labelStyle, marginTop: 0, marginBottom: 4 }}>Lighting</div>
+                    <select
+                      value={studioStyle}
+                      onChange={(e) => setStudioStyle(e.target.value as StudioStyle)}
+                      style={selectStyle}
+                      disabled={exporting}
+                      data-testid="render-modal-studio-style"
+                    >
+                      {STUDIO_STYLES.map((s) => (
+                        <option key={s} value={s}>
+                          {STUDIO_STYLE_LABELS[s]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label style={{ flex: 1 }}>
+                    <div style={{ ...labelStyle, marginTop: 0, marginBottom: 4 }}>Samples</div>
+                    <select
+                      value={studioSamples}
+                      onChange={(e) => setStudioSamples(parseInt(e.target.value))}
+                      style={selectStyle}
+                      disabled={exporting}
+                      data-testid="render-modal-studio-samples"
+                    >
+                      {STUDIO_SAMPLE_OPTIONS.map((o) => (
+                        <option key={o.samples} value={o.samples}>
+                          {o.label} ({o.samples})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              )}
             </>
           )}
-        </div>
 
-        {/* Quality: the live view, or the accumulated publication render */}
-        {mode === "snapshot" && !is3DFormat && (
-          <>
-            <div style={labelStyle}>Quality</div>
-            <div style={tabContainerStyle}>
-              <TabButton
-                label="Standard"
-                testid="render-modal-quality-standard"
-                active={quality === "standard"}
-                onClick={() => setQuality("standard")}
-              />
-              <TabButton
-                label="Publication"
-                testid="render-modal-quality-publication"
-                active={quality === "publication"}
-                onClick={() => setQuality("publication")}
-              />
-            </div>
-            {quality === "publication" && (
-              <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
-                <label style={{ flex: 1 }}>
-                  <div style={{ ...labelStyle, marginTop: 0, marginBottom: 4 }}>Lighting</div>
-                  <select
-                    value={studioStyle}
-                    onChange={(e) => setStudioStyle(e.target.value as StudioStyle)}
-                    style={selectStyle}
-                    disabled={exporting}
-                    data-testid="render-modal-studio-style"
-                  >
-                    {STUDIO_STYLES.map((s) => (
-                      <option key={s} value={s}>
-                        {STUDIO_STYLE_LABELS[s]}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label style={{ flex: 1 }}>
-                  <div style={{ ...labelStyle, marginTop: 0, marginBottom: 4 }}>Samples</div>
-                  <select
-                    value={studioSamples}
-                    onChange={(e) => setStudioSamples(parseInt(e.target.value))}
-                    style={selectStyle}
-                    disabled={exporting}
-                    data-testid="render-modal-studio-samples"
-                  >
-                    {STUDIO_SAMPLE_OPTIONS.map((o) => (
-                      <option key={o.samples} value={o.samples}>
-                        {o.label} ({o.samples})
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-            )}
-          </>
-        )}
-
-        {/* Resolution (not applicable for 3D exports) */}
-        {!is3DFormat && (
-          <>
-            <div style={labelStyle}>Resolution</div>
-            <select
-              value={activePresetKey}
-              onChange={(e) => handlePresetChange(e.target.value)}
-              style={{ ...selectStyle, marginBottom: 8 }}
-              disabled={exporting}
-              data-testid="render-modal-preset"
-            >
-              {RESOLUTION_PRESETS.map((p) => (
-                <option key={presetKey(p.width, p.height)} value={presetKey(p.width, p.height)}>
-                  {p.label} — {p.width} × {p.height}
+          {/* Resolution (not applicable for 3D exports) */}
+          {!is3DFormat && (
+            <>
+              <div style={labelStyle}>Resolution</div>
+              <select
+                value={activePresetKey}
+                onChange={(e) => handlePresetChange(e.target.value)}
+                style={{ ...selectStyle, marginBottom: 8 }}
+                disabled={exporting}
+                data-testid="render-modal-preset"
+              >
+                {RESOLUTION_PRESETS.map((p) => (
+                  <option key={presetKey(p.width, p.height)} value={presetKey(p.width, p.height)}>
+                    {p.label} — {p.width} × {p.height}
+                  </option>
+                ))}
+                <option value="custom" disabled>
+                  Custom
                 </option>
-              ))}
-              <option value="custom" disabled>
-                Custom
-              </option>
-            </select>
-            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-              <input
-                type="number"
-                value={width}
-                onChange={(e) => handleWidthChange(parseInt(e.target.value) || 1)}
-                style={{ ...inputStyle, width: "auto", flex: 1 }}
-                min={1}
-                max={7680}
-                disabled={exporting}
-                data-testid="render-modal-width"
-              />
-              <span style={{ color: "var(--megane-text-muted)", fontSize: 12, fontWeight: 600 }}>
-                ×
-              </span>
-              <input
-                type="number"
-                value={height}
-                onChange={(e) => handleHeightChange(parseInt(e.target.value) || 1)}
-                style={{ ...inputStyle, width: "auto", flex: 1 }}
-                min={1}
-                max={4320}
-                disabled={exporting}
-                data-testid="render-modal-height"
-              />
-            </div>
-
-            {/* Scale factor + aspect lock */}
-            <div style={{ display: "flex", gap: 12, alignItems: "center", marginTop: 8 }}>
-              <div style={{ flex: 1 }}>
-                <div style={{ ...labelStyle, marginTop: 0, marginBottom: 4 }}>Scale</div>
-                <select
-                  value={scaleFactor}
-                  onChange={(e) => setScaleFactor(parseInt(e.target.value))}
-                  style={selectStyle}
+              </select>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <input
+                  type="number"
+                  value={width}
+                  onChange={(e) => handleWidthChange(parseInt(e.target.value) || 1)}
+                  style={{ ...inputStyle, width: "auto", flex: 1 }}
+                  min={1}
+                  max={7680}
                   disabled={exporting}
-                >
-                  <option value={1}>1×</option>
-                  <option value={2}>2×</option>
-                  <option value={4}>4×</option>
-                </select>
+                  data-testid="render-modal-width"
+                />
+                <span style={{ color: "var(--megane-text-muted)", fontSize: 12, fontWeight: 600 }}>
+                  ×
+                </span>
+                <input
+                  type="number"
+                  value={height}
+                  onChange={(e) => handleHeightChange(parseInt(e.target.value) || 1)}
+                  style={{ ...inputStyle, width: "auto", flex: 1 }}
+                  min={1}
+                  max={4320}
+                  disabled={exporting}
+                  data-testid="render-modal-height"
+                />
               </div>
+
+              {/* Scale factor + aspect lock */}
+              <div style={{ display: "flex", gap: 12, alignItems: "center", marginTop: 8 }}>
+                <div style={{ flex: 1 }}>
+                  <div style={{ ...labelStyle, marginTop: 0, marginBottom: 4 }}>Scale</div>
+                  <select
+                    value={scaleFactor}
+                    onChange={(e) => setScaleFactor(parseInt(e.target.value))}
+                    style={selectStyle}
+                    disabled={exporting}
+                  >
+                    <option value={1}>1×</option>
+                    <option value={2}>2×</option>
+                    <option value={4}>4×</option>
+                  </select>
+                </div>
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                    fontSize: 12,
+                    color: "var(--megane-text-secondary)",
+                    cursor: "pointer",
+                    paddingTop: 16,
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={lockAspect}
+                    onChange={(e) => setLockAspect(e.target.checked)}
+                    disabled={exporting}
+                  />
+                  Lock aspect
+                </label>
+              </div>
+
+              {/* Output resolution preview */}
+              <div
+                style={{
+                  fontSize: 11,
+                  color: "var(--megane-text-muted)",
+                  marginTop: 6,
+                }}
+              >
+                Output: {width * scaleFactor} × {height * scaleFactor} px
+              </div>
+            </>
+          )}
+
+          {/* Transparent background (PNG only for snapshot; hidden for 3D formats) */}
+          {(mode === "snapshot" ? snapshotFormat === "png" : true) && (
+            <>
+              <div style={labelStyle}>Options</div>
               <label
                 style={{
                   display: "flex",
@@ -629,176 +670,141 @@ export function RenderModal({
                   fontSize: 12,
                   color: "var(--megane-text-secondary)",
                   cursor: "pointer",
-                  paddingTop: 16,
                 }}
               >
                 <input
                   type="checkbox"
-                  checked={lockAspect}
-                  onChange={(e) => setLockAspect(e.target.checked)}
+                  checked={transparent}
+                  onChange={(e) => setTransparent(e.target.checked)}
                   disabled={exporting}
                 />
-                Lock aspect
+                Transparent background
               </label>
-            </div>
+            </>
+          )}
 
-            {/* Output resolution preview */}
-            <div
-              style={{
-                fontSize: 11,
-                color: "var(--megane-text-muted)",
-                marginTop: 6,
-              }}
-            >
-              Output: {width * scaleFactor} × {height * scaleFactor} px
-            </div>
-          </>
-        )}
+          {/* Animation settings */}
+          {mode === "animation" && (
+            <>
+              <div style={labelStyle}>Frame Range</div>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <input
+                  type="number"
+                  value={startFrame}
+                  onChange={(e) =>
+                    setStartFrame(Math.max(0, Math.min(parseInt(e.target.value) || 0, endFrame)))
+                  }
+                  style={{ ...inputStyle, width: "auto", flex: 1 }}
+                  min={0}
+                  max={endFrame}
+                  disabled={exporting}
+                  data-testid="render-modal-start-frame"
+                />
+                <span style={{ color: "var(--megane-text-muted)", fontSize: 12, fontWeight: 600 }}>
+                  –
+                </span>
+                <input
+                  type="number"
+                  value={endFrame}
+                  onChange={(e) =>
+                    setEndFrame(
+                      Math.min(
+                        totalFrames - 1,
+                        Math.max(parseInt(e.target.value) || 0, startFrame),
+                      ),
+                    )
+                  }
+                  style={{ ...inputStyle, width: "auto", flex: 1 }}
+                  min={startFrame}
+                  max={totalFrames - 1}
+                  disabled={exporting}
+                  data-testid="render-modal-end-frame"
+                />
+              </div>
+              <div style={{ fontSize: 11, color: "var(--megane-text-muted)", marginTop: 4 }}>
+                {endFrame - startFrame + 1} frames (total: {totalFrames})
+              </div>
 
-        {/* Transparent background (PNG only for snapshot; hidden for 3D formats) */}
-        {(mode === "snapshot" ? snapshotFormat === "png" : true) && (
-          <>
-            <div style={labelStyle}>Options</div>
-            <label
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 6,
-                fontSize: 12,
-                color: "var(--megane-text-secondary)",
-                cursor: "pointer",
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={transparent}
-                onChange={(e) => setTransparent(e.target.checked)}
+              <div style={labelStyle}>FPS</div>
+              <select
+                value={animFps}
+                onChange={(e) => setAnimFps(parseInt(e.target.value))}
+                style={selectStyle}
                 disabled={exporting}
-              />
-              Transparent background
-            </label>
-          </>
-        )}
+              >
+                <option value={10}>10</option>
+                <option value={20}>20</option>
+                <option value={30}>30</option>
+                <option value={60}>60</option>
+              </select>
+            </>
+          )}
 
-        {/* Animation settings */}
-        {mode === "animation" && (
-          <>
-            <div style={labelStyle}>Frame Range</div>
-            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-              <input
-                type="number"
-                value={startFrame}
-                onChange={(e) =>
-                  setStartFrame(Math.max(0, Math.min(parseInt(e.target.value) || 0, endFrame)))
-                }
-                style={{ ...inputStyle, width: "auto", flex: 1 }}
-                min={0}
-                max={endFrame}
-                disabled={exporting}
-                data-testid="render-modal-start-frame"
-              />
-              <span style={{ color: "var(--megane-text-muted)", fontSize: 12, fontWeight: 600 }}>
-                –
-              </span>
-              <input
-                type="number"
-                value={endFrame}
-                onChange={(e) =>
-                  setEndFrame(
-                    Math.min(totalFrames - 1, Math.max(parseInt(e.target.value) || 0, startFrame)),
-                  )
-                }
-                style={{ ...inputStyle, width: "auto", flex: 1 }}
-                min={startFrame}
-                max={totalFrames - 1}
-                disabled={exporting}
-                data-testid="render-modal-end-frame"
-              />
-            </div>
-            <div style={{ fontSize: 11, color: "var(--megane-text-muted)", marginTop: 4 }}>
-              {endFrame - startFrame + 1} frames (total: {totalFrames})
-            </div>
-
-            <div style={labelStyle}>FPS</div>
-            <select
-              value={animFps}
-              onChange={(e) => setAnimFps(parseInt(e.target.value))}
-              style={selectStyle}
-              disabled={exporting}
-            >
-              <option value={10}>10</option>
-              <option value={20}>20</option>
-              <option value={30}>30</option>
-              <option value={60}>60</option>
-            </select>
-          </>
-        )}
-
-        {/* Progress bar */}
-        {exporting && (
-          <div style={{ marginTop: 16 }}>
-            <div
-              style={{
-                height: 6,
-                borderRadius: 3,
-                background: "var(--megane-border-solid)",
-                overflow: "hidden",
-              }}
-            >
+          {/* Progress bar */}
+          {exporting && (
+            <div style={{ marginTop: 16 }}>
               <div
                 style={{
-                  height: "100%",
-                  width: `${Math.round(progress * 100)}%`,
-                  background: "#3b82f6",
+                  height: 6,
                   borderRadius: 3,
-                  transition: "width 0.2s",
+                  background: "var(--megane-border-solid)",
+                  overflow: "hidden",
                 }}
-              />
+              >
+                <div
+                  style={{
+                    height: "100%",
+                    width: `${Math.round(progress * 100)}%`,
+                    background: "#3b82f6",
+                    borderRadius: 3,
+                    transition: "width 0.2s",
+                  }}
+                />
+              </div>
+              <div
+                style={{
+                  fontSize: 11,
+                  color: "var(--megane-text-muted)",
+                  marginTop: 4,
+                  textAlign: "center",
+                }}
+              >
+                Exporting... {Math.round(progress * 100)}%
+              </div>
             </div>
-            <div
-              style={{
-                fontSize: 11,
-                color: "var(--megane-text-muted)",
-                marginTop: 4,
-                textAlign: "center",
-              }}
-            >
-              Exporting... {Math.round(progress * 100)}%
-            </div>
-          </div>
-        )}
+          )}
 
-        {/* Export button */}
-        <button
-          onClick={handleExport}
-          disabled={exporting}
-          data-testid="render-modal-export"
-          style={{
-            width: "100%",
-            marginTop: 20,
-            padding: "10px 0",
-            borderRadius: 10,
-            border: "none",
-            background: exporting ? "#94a3b8" : "#3b82f6",
-            color: "white",
-            fontSize: 14,
-            fontWeight: 600,
-            cursor: exporting ? "default" : "pointer",
-            transition: "all 0.15s",
-          }}
-        >
-          {exporting
-            ? "Exporting..."
-            : mode === "snapshot"
-              ? snapshotFormat === "gltf"
-                ? "Export glTF (.glb)"
-                : snapshotFormat === "obj"
-                  ? "Export OBJ"
-                  : `Export ${snapshotFormat.toUpperCase()}`
-              : `Export ${animationFormat.toUpperCase()}`}
-        </button>
+          {/* Export button */}
+          <button
+            onClick={handleExport}
+            disabled={exporting}
+            data-testid="render-modal-export"
+            style={{
+              width: "100%",
+              marginTop: 20,
+              padding: "10px 0",
+              borderRadius: 10,
+              border: "none",
+              background: exporting ? "#94a3b8" : "#3b82f6",
+              color: "white",
+              fontSize: 14,
+              fontWeight: 600,
+              cursor: exporting ? "default" : "pointer",
+              transition: "all 0.15s",
+            }}
+          >
+            {exporting
+              ? "Exporting..."
+              : mode === "snapshot"
+                ? snapshotFormat === "gltf"
+                  ? "Export glTF (.glb)"
+                  : snapshotFormat === "obj"
+                    ? "Export OBJ"
+                    : `Export ${snapshotFormat.toUpperCase()}`
+                : `Export ${animationFormat.toUpperCase()}`}
+          </button>
+        </div>
       </div>
-    </div>,
-    document.body,
+    </TopLayerDialog>
   );
 }
