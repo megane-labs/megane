@@ -71,6 +71,9 @@ export const MENU_TRIGGER_STYLE = tintedButtonStyle(
 /** Gap kept between the list and the window's edges. */
 const EDGE = 8;
 
+/** The list's `popover` attribute, typed loosely for React 18's types. */
+const POPOVER_MANUAL = { popover: "manual" } as Record<string, string>;
+
 export interface MenuProps {
   label: ReactNode;
   items: MenuItem[];
@@ -282,7 +285,9 @@ export function Menu({
       {open && (
         <div
           ref={menuRef}
-          popover="manual"
+          // Spread because @types/react 18 lacks `popover`; React 18 still
+          // passes the unknown attribute through to the DOM.
+          {...POPOVER_MANUAL}
           role="menu"
           aria-label={ariaLabel ?? (typeof label === "string" ? label : undefined)}
           data-testid={testId ? `${testId}-menu` : undefined}
