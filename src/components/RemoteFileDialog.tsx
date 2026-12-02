@@ -8,8 +8,8 @@
  */
 
 import { useCallback, useEffect, useId, useState } from "react";
-import { createPortal } from "react-dom";
 import { useDismiss } from "../hooks/useDismiss";
+import { TopLayerDialog } from "./TopLayerDialog";
 import type { BrowsableRemoteFileSource, RemoteDirListing } from "../remote/fileSource";
 
 interface RemoteFileDialogProps {
@@ -211,115 +211,113 @@ export function RemoteFileDialog({
     [source, onPick, onClose],
   );
 
-  return createPortal(
-    // React events bubble through a portal to the Load node that opened the
-    // dialog, so they stop here and never reach the node's own handlers.
-    <div
-      style={backdropStyle}
-      onClick={(e) => {
-        e.stopPropagation();
-        onClose();
-      }}
-      onPointerDown={stop}
-      onMouseDown={stop}
-      onDoubleClick={stop}
-      onKeyDown={stop}
-      data-testid="remote-file-dialog-backdrop"
-    >
+  // React events bubble through the portal to the Load node that opened the
+  // dialog, so they stop at the backdrop and never reach the node's handlers.
+  return (
+    <TopLayerDialog aria-labelledby={titleId}>
       <div
-        style={panelStyle}
-        onClick={(e) => e.stopPropagation()}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        data-testid="remote-file-dialog"
+        style={backdropStyle}
+        onClick={(e) => {
+          e.stopPropagation();
+          onClose();
+        }}
+        onPointerDown={stop}
+        onMouseDown={stop}
+        onDoubleClick={stop}
+        onKeyDown={stop}
+        data-testid="remote-file-dialog-backdrop"
       >
-        <div style={headerRowStyle}>
-          <span id={titleId} style={titleStyle}>
-            {title}
-          </span>
-          <button
-            type="button"
-            onClick={onClose}
-            style={closeBtnStyle}
-            aria-label="Close"
-            data-testid="remote-file-dialog-close"
-          >
-            ✕
-          </button>
-        </div>
-
-        <div style={pathRowStyle}>
-          <button
-            type="button"
-            style={smallBtnStyle}
-            disabled={busy || listing?.parent == null}
-            onClick={() => listing?.parent != null && void navigate(listing.parent)}
-            data-testid="remote-file-dialog-up"
-            aria-label="Parent folder"
-          >
-            ↑ Up
-          </button>
-          <span style={pathStyle} data-testid="remote-file-dialog-path" title={listing?.path}>
-            /{listing?.path ?? ""}
-          </span>
-        </div>
-
-        <ul style={listStyle} data-testid="remote-file-dialog-list" aria-busy={busy}>
-          {listing?.entries.length === 0 && <li style={messageStyle}>This folder is empty.</li>}
-          {listing?.entries.map((entry) => {
-            const disabled = !entry.isDir && !accept(entry.name);
-            return (
-              <li key={entry.path}>
-                <button
-                  type="button"
-                  style={entryStyle(selected === entry.path, disabled)}
-                  disabled={disabled || busy}
-                  data-testid="remote-file-dialog-entry"
-                  data-name={entry.name}
-                  data-kind={entry.isDir ? "dir" : "file"}
-                  onClick={() =>
-                    entry.isDir ? void navigate(entry.path) : setSelected(entry.path)
-                  }
-                  onDoubleClick={() => !entry.isDir && void open(entry.path)}
-                >
-                  <span aria-hidden="true">{entry.isDir ? "📁" : "📄"}</span>
-                  <span style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
-                    {entry.name}
-                  </span>
-                  {!entry.isDir && (
-                    <span style={{ color: "var(--megane-text-muted)", fontSize: 11 }}>
-                      {formatSize(entry.size)}
-                    </span>
-                  )}
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-
-        {error && (
-          <div style={errorStyle} role="alert" data-testid="remote-file-dialog-error">
-            {error}
+        <div
+          style={panelStyle}
+          onClick={(e) => e.stopPropagation()}
+          data-testid="remote-file-dialog"
+        >
+          <div style={headerRowStyle}>
+            <span id={titleId} style={titleStyle}>
+              {title}
+            </span>
+            <button
+              type="button"
+              onClick={onClose}
+              style={closeBtnStyle}
+              aria-label="Close"
+              data-testid="remote-file-dialog-close"
+            >
+              ✕
+            </button>
           </div>
-        )}
 
-        <div style={footerStyle}>
-          <button type="button" style={smallBtnStyle} onClick={onClose}>
-            Cancel
-          </button>
-          <button
-            type="button"
-            style={openBtnStyle}
-            disabled={busy || selected === null}
-            onClick={() => selected !== null && void open(selected)}
-            data-testid="remote-file-dialog-open"
-          >
-            Open
-          </button>
+          <div style={pathRowStyle}>
+            <button
+              type="button"
+              style={smallBtnStyle}
+              disabled={busy || listing?.parent == null}
+              onClick={() => listing?.parent != null && void navigate(listing.parent)}
+              data-testid="remote-file-dialog-up"
+              aria-label="Parent folder"
+            >
+              ↑ Up
+            </button>
+            <span style={pathStyle} data-testid="remote-file-dialog-path" title={listing?.path}>
+              /{listing?.path ?? ""}
+            </span>
+          </div>
+
+          <ul style={listStyle} data-testid="remote-file-dialog-list" aria-busy={busy}>
+            {listing?.entries.length === 0 && <li style={messageStyle}>This folder is empty.</li>}
+            {listing?.entries.map((entry) => {
+              const disabled = !entry.isDir && !accept(entry.name);
+              return (
+                <li key={entry.path}>
+                  <button
+                    type="button"
+                    style={entryStyle(selected === entry.path, disabled)}
+                    disabled={disabled || busy}
+                    data-testid="remote-file-dialog-entry"
+                    data-name={entry.name}
+                    data-kind={entry.isDir ? "dir" : "file"}
+                    onClick={() =>
+                      entry.isDir ? void navigate(entry.path) : setSelected(entry.path)
+                    }
+                    onDoubleClick={() => !entry.isDir && void open(entry.path)}
+                  >
+                    <span aria-hidden="true">{entry.isDir ? "📁" : "📄"}</span>
+                    <span style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
+                      {entry.name}
+                    </span>
+                    {!entry.isDir && (
+                      <span style={{ color: "var(--megane-text-muted)", fontSize: 11 }}>
+                        {formatSize(entry.size)}
+                      </span>
+                    )}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+
+          {error && (
+            <div style={errorStyle} role="alert" data-testid="remote-file-dialog-error">
+              {error}
+            </div>
+          )}
+
+          <div style={footerStyle}>
+            <button type="button" style={smallBtnStyle} onClick={onClose}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              style={openBtnStyle}
+              disabled={busy || selected === null}
+              onClick={() => selected !== null && void open(selected)}
+              data-testid="remote-file-dialog-open"
+            >
+              Open
+            </button>
+          </div>
         </div>
       </div>
-    </div>,
-    document.body,
+    </TopLayerDialog>
   );
 }

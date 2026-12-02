@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Menus and dialogs stay usable when `MeganeViewer` sits inside another app's modal.** The pipeline rail's menus (Add Node, Templates, File) and the Share, Render and remote-file dialogs were placed on the page at z-index 1000, so a viewer embedded in a modal above that (an MUI Dialog is at 1300) opened them behind the modal, and inside a native `<dialog>` they could not be clicked at all. Menus now open as popovers and dialogs as modal `<dialog>`s in the browser's top layer, above whatever the host page stacks, and closing one no longer closes the host's own dialog. The viewer also keeps its panels' z-indices to itself (`isolation: isolate`), so a host dropdown that opens over the viewer is no longer hidden under the pipeline panel.
+
 ### Changed
 
 - **Distance bonds use covalent radii, as ASE does.** The Add Bond node's distance source (the default for XYZ, CIF, POSCAR, ASE `.traj`, LAMMPS dumps, …) bonded two atoms within 0.6 × the sum of their van der Waals radii, from a table that gave many elements a placeholder radius (Al, Mg and Na all 1.54 Å). Bond length tracks that sum poorly across the periodic table — from 0.35 of it for O–H to 0.68 for Zn–N — so no single factor fit: trimethylaluminium's Al–C bonds (1.96 Å, cutoff 1.94 Å) went missing, as did those of alumina. Two atoms now bond within **1.3 × the sum of their covalent radii** (Cordero et al. 2008, the table of ASE's `ase.data.covalent_radii`), the criterion every parser already used for files without connectivity, now with a complete table on both sides (the Rust one lacked Al, Ti, Sr, most metals and lanthanides, which fell back to 0.77 Å). On typical bonds — C–H, C–C, Al–C, Al–O, Zn–N in ZIF-8, ZnO, CuO, Au–S, PtO₂, TiO₂, Fe–O, SiO₂ — and non-bonded contacts (H…H, 1,3 C…C, hydrogen bonds) it is right in every case, where the old criterion missed three and ASE's vdW radii eight.
