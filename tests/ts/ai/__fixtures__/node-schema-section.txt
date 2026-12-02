@@ -56,9 +56,10 @@ geometry, so it does not reach the 3D renderer.
 
 ### add_bond
 Detects or infers bonds between atoms.
-- Parameters: `{ type: "add_bond", bondSource: "structure" | "file" | "distance" | "none" }`
+- Parameters: `{ type: "add_bond", bondSource: "structure" | "file" | "distance" | "none", bondScale?: number, bondRadii?: Record<string, number>, metalMetalBonds?: boolean }`
   - "structure": read bonds from structure file
-  - "distance": compute bonds by van der Waals distance
+  - "distance": compute bonds from interatomic distances with covalent radii
+  - bondScale (default 1.3), bondRadii (e.g. {"Al": 1.3}) and metalMetalBonds tune "distance": bond when d <= (r_i + r_j) * bondScale, r = covalent radius
   - "file": read bonds from separate file
   - "none": no bonds
 - Inputs: `particle` (particle data type)

@@ -23,6 +23,7 @@ import {
   type QuickStyleLabels,
 } from "../pipeline/quickStyle";
 import type { ColorMode, RepresentationMode } from "../pipeline/types";
+import { BOND_SCALE_MAX, BOND_SCALE_MIN } from "../parsers/inferBondsJS";
 
 export const COLOR_MODE_LABELS: Record<ColorMode, string> = {
   uniform: "Uniform",
@@ -289,8 +290,8 @@ export function QuickStylePanel({
           testId="quick-style-bond-tolerance"
           label="Bond tolerance"
           value={style.bondTolerance}
-          min={0.3}
-          max={1.2}
+          min={BOND_SCALE_MIN}
+          max={BOND_SCALE_MAX}
           step={0.01}
           format={fixed2}
           onChange={(v) => apply({ bondTolerance: v })}

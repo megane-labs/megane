@@ -1,5 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { serializePipeline, deserializePipeline } from "@/pipeline/serialize";
+import {
+  serializePipeline,
+  deserializePipeline,
+  migrateLegacyVdwScale,
+} from "@/pipeline/serialize";
 import type { PipelineNodeData } from "@/pipeline/execute";
 import type { Node, Edge } from "@xyflow/react";
 import { NODE_PORTS, defaultParams } from "@/pipeline/types";
@@ -66,6 +70,37 @@ describe("serializePipeline", () => {
 });
 
 describe("deserializePipeline", () => {
+  it("converts a legacy add_bond vdwScale to the covalent bondScale", () => {
+    const json = {
+      version: 3,
+      nodes: [
+        { id: "a", type: "add_bond", bondSource: "distance", vdwScale: 0.75 },
+        { id: "b", type: "add_bond", bondSource: "distance", vdwScale: 0.6, bondScale: 1.1 },
+        { id: "c", type: "add_bond", bondSource: "distance", bondRadii: { Al: 1.3 } },
+      ],
+      edges: [],
+    } as unknown as SerializedPipeline;
+    const byId = new Map(deserializePipeline(json).nodes.map((n) => [n.id, n.data.params]));
+    // 0.75 loosened the old 0.6 default by 25 %, and still does (1.625 → 1.63).
+    expect(byId.get("a")).toMatchObject({ bondScale: 1.63 });
+    expect(byId.get("a")).not.toHaveProperty("vdwScale");
+    // An explicit bondScale wins over the legacy value.
+    expect(byId.get("b")).toMatchObject({ bondScale: 1.1 });
+    expect(byId.get("b")).not.toHaveProperty("vdwScale");
+    expect(byId.get("c")).toMatchObject({ bondRadii: { Al: 1.3 } });
+  });
+
+  it("drops a legacy vdwScale it cannot convert", () => {
+    for (const vdwScale of [0, -1, "0.7", null]) {
+      const fields: Record<string, unknown> = { vdwScale };
+      migrateLegacyVdwScale(fields);
+      expect(fields, String(vdwScale)).toEqual({});
+    }
+    const untouched: Record<string, unknown> = { bondScale: 1.2 };
+    migrateLegacyVdwScale(untouched);
+    expect(untouched).toEqual({ bondScale: 1.2 });
+  });
+
   it("throws on unsupported version", () => {
     const json = { version: 1, nodes: [], edges: [] } as any;
     expect(() => deserializePipeline(json)).toThrow("Unsupported pipeline version");

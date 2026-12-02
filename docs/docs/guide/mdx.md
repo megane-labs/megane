@@ -39,7 +39,7 @@ A caffeine molecule solvated by water — 3024 atoms rendered in real time.
 />
 
 The viewer above uses WASM-powered parsing and billboard impostor rendering
-to display all 3024 atoms with bonds inferred from van der Waals radii.
+to display all 3024 atoms with bonds inferred from covalent radii.
 ```
 
 ## Full viewer with `MeganeViewer`

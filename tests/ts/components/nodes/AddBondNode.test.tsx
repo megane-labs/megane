@@ -51,12 +51,12 @@ describe("AddBondNode", () => {
     mockedParseTopBonds.mockResolvedValue(new Uint32Array([0, 1, 2, 3]));
   });
 
-  it("renders three tab buttons: File / VDW / Topology", () => {
+  it("renders three tab buttons: File / Distance / Topology", () => {
     const seeded = seedPipelineStore("add_bond", { id: "ab1" });
     render(<AddBondNode {...nodeProps("ab1", seeded.data.params as AddBondParams)} />);
 
     expect(screen.getByRole("tab", { name: "File" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "VDW" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Distance" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Topology" })).toBeInTheDocument();
   });
 
@@ -144,7 +144,7 @@ describe("AddBondNode", () => {
     expect(Array.from(dispatchedData)).toEqual([0, 1, 2, 3]);
   });
 
-  it("shows the VDW threshold slider only when bondSource='distance'", () => {
+  it("shows the distance controls only when bondSource='distance'", () => {
     const distance = seedPipelineStore("add_bond", {
       id: "ab1",
       params: { bondSource: "distance" },
@@ -152,43 +152,135 @@ describe("AddBondNode", () => {
     const { rerender } = render(
       <AddBondNode {...nodeProps("ab1", distance.data.params as AddBondParams)} />,
     );
-    expect(screen.getByTestId("add-bond-vdw-scale")).toBeInTheDocument();
+    expect(screen.getByTestId("add-bond-scale")).toBeInTheDocument();
+    expect(screen.getByTestId("add-bond-metal-metal")).toBeInTheDocument();
+    expect(screen.getByText("Element radii (Å)")).toBeInTheDocument();
 
     const file = seedPipelineStore("add_bond", {
       id: "ab2",
       params: { bondSource: "file" },
     });
     rerender(<AddBondNode {...nodeProps("ab2", file.data.params as AddBondParams)} />);
-    expect(screen.queryByTestId("add-bond-vdw-scale")).toBeNull();
+    expect(screen.queryByTestId("add-bond-scale")).toBeNull();
+    expect(screen.queryByTestId("add-bond-metal-metal")).toBeNull();
   });
 
-  it("defaults the threshold slider to 0.6 and displays the value", () => {
+  it("defaults the threshold slider to 1.3 and displays the value", () => {
     const seeded = seedPipelineStore("add_bond", {
       id: "ab1",
       params: { bondSource: "distance" },
     });
     render(<AddBondNode {...nodeProps("ab1", seeded.data.params as AddBondParams)} />);
 
-    const slider = screen.getByTestId("add-bond-vdw-scale") as HTMLInputElement;
-    expect(slider.value).toBe("0.6");
-    expect(screen.getByText("0.60")).toBeInTheDocument();
+    const slider = screen.getByTestId("add-bond-scale") as HTMLInputElement;
+    expect(slider.value).toBe("1.3");
+    expect(screen.getByText("1.30")).toBeInTheDocument();
+    expect((screen.getByTestId("add-bond-metal-metal") as HTMLInputElement).checked).toBe(false);
   });
 
-  it("reflects an explicit vdwScale and dispatches changes via updateNodeParams", () => {
+  it("reflects an explicit bondScale and dispatches changes via updateNodeParams", () => {
     const updateNodeParams = vi.fn();
     const seeded = seedPipelineStore("add_bond", {
       id: "ab1",
-      params: { bondSource: "distance", vdwScale: 0.9 },
+      params: { bondSource: "distance", bondScale: 1.5 },
     });
     usePipelineStore.setState({ updateNodeParams });
     render(<AddBondNode {...nodeProps("ab1", seeded.data.params as AddBondParams)} />);
 
-    const slider = screen.getByTestId("add-bond-vdw-scale") as HTMLInputElement;
-    expect(slider.value).toBe("0.9");
-    expect(screen.getByText("0.90")).toBeInTheDocument();
+    const slider = screen.getByTestId("add-bond-scale") as HTMLInputElement;
+    expect(slider.value).toBe("1.5");
+    expect(screen.getByText("1.50")).toBeInTheDocument();
 
-    fireEvent.change(slider, { target: { value: "0.75" } });
-    expect(updateNodeParams).toHaveBeenCalledWith("ab1", { vdwScale: 0.75 });
+    fireEvent.change(slider, { target: { value: "1.2" } });
+    expect(updateNodeParams).toHaveBeenCalledWith("ab1", { bondScale: 1.2 });
+  });
+
+  it("toggles metal–metal bonds", () => {
+    const updateNodeParams = vi.fn();
+    const seeded = seedPipelineStore("add_bond", {
+      id: "ab1",
+      params: { bondSource: "distance", metalMetalBonds: true },
+    });
+    usePipelineStore.setState({ updateNodeParams });
+    render(<AddBondNode {...nodeProps("ab1", seeded.data.params as AddBondParams)} />);
+
+    const toggle = screen.getByTestId("add-bond-metal-metal") as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(toggle);
+    expect(updateNodeParams).toHaveBeenCalledWith("ab1", { metalMetalBonds: false });
+  });
+
+  describe("element radii", () => {
+    function renderDistance(params: Partial<AddBondParams> = {}) {
+      const updateNodeParams = vi.fn();
+      const seeded = seedPipelineStore("add_bond", {
+        id: "ab1",
+        params: { bondSource: "distance", ...params },
+      });
+      usePipelineStore.setState({ updateNodeParams });
+      render(<AddBondNode {...nodeProps("ab1", seeded.data.params as AddBondParams)} />);
+      return updateNodeParams;
+    }
+
+    it("adds an override with the element's canonical symbol", () => {
+      const updateNodeParams = renderDistance({ bondRadii: { Zn: 1.1 } });
+      fireEvent.change(screen.getByLabelText("Element"), { target: { value: "al" } });
+      // The placeholder shows the covalent radius the override replaces.
+      expect((screen.getByLabelText("Radius") as HTMLInputElement).placeholder).toBe("1.21");
+      fireEvent.change(screen.getByLabelText("Radius"), { target: { value: "1.3" } });
+      fireEvent.click(screen.getByRole("button", { name: "Add" }));
+      expect(updateNodeParams).toHaveBeenCalledWith("ab1", { bondRadii: { Zn: 1.1, Al: 1.3 } });
+      expect((screen.getByLabelText("Element") as HTMLInputElement).value).toBe("");
+    });
+
+    it("adds on Enter in the radius field", () => {
+      const updateNodeParams = renderDistance();
+      expect((screen.getByLabelText("Radius") as HTMLInputElement).placeholder).toBe("r (Å)");
+      fireEvent.change(screen.getByLabelText("Element"), { target: { value: "Cu" } });
+      fireEvent.change(screen.getByLabelText("Radius"), { target: { value: "1.5" } });
+      fireEvent.keyDown(screen.getByLabelText("Radius"), { key: "Enter" });
+      expect(updateNodeParams).toHaveBeenCalledWith("ab1", { bondRadii: { Cu: 1.5 } });
+    });
+
+    it("rejects an unknown element or a non-positive radius", () => {
+      const updateNodeParams = renderDistance();
+      fireEvent.change(screen.getByLabelText("Element"), { target: { value: "Qq" } });
+      fireEvent.change(screen.getByLabelText("Radius"), { target: { value: "1.2" } });
+      fireEvent.click(screen.getByRole("button", { name: "Add" }));
+      expect(screen.getByText('Unknown element "Qq"')).toBeInTheDocument();
+
+      fireEvent.change(screen.getByLabelText("Element"), { target: { value: "Al" } });
+      expect(screen.queryByText('Unknown element "Qq"')).toBeNull();
+      fireEvent.change(screen.getByLabelText("Radius"), { target: { value: "0" } });
+      fireEvent.click(screen.getByRole("button", { name: "Add" }));
+      expect(screen.getByText("Radius must be a positive number")).toBeInTheDocument();
+      fireEvent.change(screen.getByLabelText("Radius"), { target: { value: "" } });
+      expect(screen.queryByText("Radius must be a positive number")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Add" }));
+      expect(updateNodeParams).not.toHaveBeenCalled();
+    });
+
+    it("edits an override on blur and restores an invalid entry", () => {
+      const updateNodeParams = renderDistance({ bondRadii: { Al: 1.3 } });
+      const input = screen.getByLabelText("Al radius") as HTMLInputElement;
+      expect(input.value).toBe("1.3");
+      fireEvent.change(input, { target: { value: "1.4" } });
+      fireEvent.blur(input);
+      expect(updateNodeParams).toHaveBeenCalledWith("ab1", { bondRadii: { Al: 1.4 } });
+
+      updateNodeParams.mockClear();
+      fireEvent.change(input, { target: { value: "-1" } });
+      fireEvent.blur(input);
+      expect(updateNodeParams).not.toHaveBeenCalled();
+      expect(input.value).toBe("1.3");
+    });
+
+    it("removes an override", () => {
+      const updateNodeParams = renderDistance({ bondRadii: { Al: 1.3, Zn: 1.1 } });
+      expect(screen.getByTestId("add-bond-radius-row-Zn")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Remove Al radius" }));
+      expect(updateNodeParams).toHaveBeenCalledWith("ab1", { bondRadii: { Zn: 1.1 } });
+    });
   });
 
   it("uploading a non-.top file does not call the parser or dispatch", async () => {

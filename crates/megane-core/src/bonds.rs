@@ -1,17 +1,102 @@
 /// Distance-based bond inference using cell-list spatial search.
 ///
-/// `src/parsers/inferBondsJS.ts` is a deliberate JS port of this module for
-/// the browser's synchronous executor path — keep the two in sync (any
-/// cutoff/tolerance or algorithm change lands in both in the same commit).
+/// Two atoms bond when `MIN_BOND_DIST < d <= (r_i + r_j) * scale`, where `r`
+/// is the covalent radius of Cordero et al. 2008 ([`covalent_radius`], the
+/// same table as ASE's `ase.data.covalent_radii`) unless a [`BondRadii`]
+/// overrides it for that element — except that, unless the criterion allows
+/// it, two metal atoms ([`is_metal`]) never bond. Every parser that has to
+/// infer bonds and the Add Bond node's "distance" source share this
+/// [`BondCriterion`].
+///
+/// `src/parsers/inferBondsJS.ts` is a deliberate JS port of
+/// [`infer_bonds_distance`] for the browser's synchronous executor path — keep
+/// the two in sync (any cutoff/tolerance or algorithm change lands in both in
+/// the same commit).
 use std::collections::HashSet;
 
-use crate::atomic::covalent_radius;
-// Re-export so that `megane_core::bonds::vdw_radius` continues to work.
-pub use crate::atomic::vdw_radius;
+use crate::atomic::{covalent_radius, is_metal};
 
-const BOND_TOLERANCE: f32 = 1.3;
+/// Default scale on the covalent-radius sum (`DEFAULT_BOND_SCALE` in
+/// `src/parsers/inferBondsJS.ts`).
+pub const DEFAULT_BOND_SCALE: f32 = 1.3;
 const MIN_BOND_DIST: f32 = 0.4;
-const VDW_BOND_FACTOR: f32 = 0.6;
+
+/// Bonding radius in Å for every atomic number 0..=255: the covalent radius
+/// ([`covalent_radius`]) unless overridden for that element.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BondRadii([f32; 256]);
+
+impl BondRadii {
+    /// The covalent radii, with no overrides.
+    pub fn covalent() -> Self {
+        BondRadii(std::array::from_fn(|z| covalent_radius(z as u8)))
+    }
+
+    /// The covalent radii with `overrides` — `(atomic number, radius in Å)` —
+    /// applied. A radius that is not finite and positive is ignored.
+    pub fn with_overrides(overrides: &[(u8, f32)]) -> Self {
+        let mut radii = Self::covalent();
+        for &(z, r) in overrides {
+            if r.is_finite() && r > 0.0 {
+                radii.0[z as usize] = r;
+            }
+        }
+        radii
+    }
+
+    /// The bonding radius of atomic number `z`.
+    pub fn get(&self, z: u8) -> f32 {
+        self.0[z as usize]
+    }
+}
+
+impl Default for BondRadii {
+    fn default() -> Self {
+        Self::covalent()
+    }
+}
+
+/// When two atoms are bonded by distance: within `(r_i + r_j) * scale` (and
+/// beyond `MIN_BOND_DIST`), and not both metals unless `metal_metal` is set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BondCriterion {
+    pub radii: BondRadii,
+    pub scale: f32,
+    pub metal_metal: bool,
+}
+
+impl Default for BondCriterion {
+    /// Covalent radii at [`DEFAULT_BOND_SCALE`], no metal–metal bonds.
+    fn default() -> Self {
+        BondCriterion {
+            radii: BondRadii::covalent(),
+            scale: DEFAULT_BOND_SCALE,
+            metal_metal: false,
+        }
+    }
+}
+
+impl BondCriterion {
+    /// The bonding cutoff in Å for elements `zi` and `zj` (0 for a pair the
+    /// criterion never bonds).
+    pub fn cutoff(&self, zi: u8, zj: u8) -> f32 {
+        if !self.metal_metal && is_metal(zi) && is_metal(zj) {
+            return 0.0;
+        }
+        (self.radii.get(zi) + self.radii.get(zj)) * self.scale
+    }
+
+    /// Whether elements `zi` and `zj` at squared distance `dist_sq` are bonded.
+    pub fn bonded(&self, zi: u8, zj: u8, dist_sq: f32) -> bool {
+        let cutoff = self.cutoff(zi, zj);
+        dist_sq > MIN_BOND_DIST * MIN_BOND_DIST && dist_sq <= cutoff * cutoff
+    }
+
+    /// Whether the scale is usable (finite and positive).
+    fn is_usable(&self) -> bool {
+        self.scale.is_finite() && self.scale > 0.0
+    }
+}
 
 /// 13 half-shell neighbor offsets, so each pair of cells is visited once.
 const HALF_SHELL: [(i8, i8, i8); 13] = [
@@ -49,9 +134,9 @@ const WIDE_ATOM_SHARE: usize = 8;
 ///
 /// The half-shell scan only pairs atoms in the same or adjacent cells, so it
 /// is exact only when every cutoff fits in one cell. Heavy atoms have cutoffs
-/// wider than the base cell (covalent Na–Na 4.32 Å and K–K 5.28 Å against a
-/// 2.5 Å cell; vdW S–S 2.16 Å against 2.0 Å), and such pairs were found or
-/// missed depending on where the grid origin fell. Widening every cell to the
+/// wider than the base cell (Na–Na 4.32 Å and K–K 5.28 Å against a 2.5 Å
+/// cell), and such pairs were found or missed depending on where the grid
+/// origin fell. Widening every cell to the
 /// largest cutoff would be exact but slow — one K⁺ in a water box would make
 /// every cell 5.3 Å wide — so the cell is sized for all but a small minority
 /// of *wide* atoms, which instead search `reach` cells along each axis.
@@ -68,7 +153,7 @@ struct ScanPlan {
 impl ScanPlan {
     /// Plan a scan of `elements` whose cutoff is `(radius_i + radius_j) * factor`,
     /// never using cells smaller than `base`.
-    fn new(base: f32, elements: &[u8], radius: fn(u8) -> f32, factor: f32) -> Self {
+    fn new(base: f32, elements: &[u8], radii: &BondRadii, factor: f32) -> Self {
         let cutoff = |r: f32| 2.0 * r * factor * CELL_SLACK;
         let mut counts = [0usize; 256];
         for &e in elements {
@@ -77,7 +162,7 @@ impl ScanPlan {
         // Elements present, widest radius first.
         let mut present: Vec<(f32, usize)> = (0..256)
             .filter(|&z| counts[z] > 0)
-            .map(|z| (radius(z as u8), counts[z]))
+            .map(|z| (radii.get(z as u8), counts[z]))
             .collect();
         present.sort_by(|a, b| b.0.total_cmp(&a.0));
 
@@ -97,7 +182,9 @@ impl ScanPlan {
         }
 
         let max_cutoff = present.first().map_or(0.0, |&(r, _)| cutoff(r));
-        let wide_element: Vec<bool> = (0..=255u8).map(|z| cutoff(radius(z)) > cell_size).collect();
+        let wide_element: Vec<bool> = (0..=255u8)
+            .map(|z| cutoff(radii.get(z)) > cell_size)
+            .collect();
         let wide: Vec<u32> = (0..elements.len() as u32)
             .filter(|&i| wide_element[elements[i as usize] as usize])
             .collect();
@@ -458,7 +545,7 @@ fn invert3x3(m: &[f32; 9]) -> Option<[f32; 9]> {
 /// the cell.
 ///
 /// Connectivity for the unwrap is determined with the minimum-image convention
-/// using the same covalent-radius criterion as `infer_bonds`, so exactly the
+/// using the same default [`BondCriterion`] as `infer_bonds`, so exactly the
 /// bonds that inference would otherwise find (were the molecule contiguous) are
 /// used to knit each component together. A finite molecule has a consistent
 /// lattice shift for every path through its bond graph. An extended periodic
@@ -473,6 +560,7 @@ pub fn unwrap_molecules(positions: &mut [f32], elements: &[u8], box_matrix: &[f3
     if n < 2 {
         return;
     }
+    let criterion = BondCriterion::default();
     let minv = match invert3x3(box_matrix) {
         Some(m) => m,
         None => return,
@@ -504,9 +592,7 @@ pub fn unwrap_molecules(positions: &mut [f32], elements: &[u8], box_matrix: &[f3
             let cy = d0 * box_matrix[1] + d1 * box_matrix[4] + d2 * box_matrix[7];
             let cz = d0 * box_matrix[2] + d1 * box_matrix[5] + d2 * box_matrix[8];
             let dist_sq = cx * cx + cy * cy + cz * cz;
-            let threshold =
-                (covalent_radius(elements[i]) + covalent_radius(elements[j])) * BOND_TOLERANCE;
-            if dist_sq > MIN_BOND_DIST * MIN_BOND_DIST && dist_sq <= threshold * threshold {
+            if criterion.bonded(elements[i], elements[j], dist_sq) {
                 // To place j's minimum image next to i, shift j by -n lattice
                 // vectors; the reverse edge shifts i by +n relative to j.
                 adj[i].push((j, [-(n0 as i32), -(n1 as i32), -(n2 as i32)]));
@@ -564,26 +650,55 @@ pub fn unwrap_molecules(positions: &mut [f32], elements: &[u8], box_matrix: &[f3
     }
 }
 
-/// Infer bonds using a cell-list (spatial hashing) approach.
+/// Infer bonds using a cell-list (spatial hashing) approach with the default
+/// [`BondCriterion`], skipping the pairs in `existing_bonds`. This is what a
+/// parser uses for a format that carries no connectivity.
 pub fn infer_bonds(
     positions: &[f32],
     elements: &[u8],
     n_atoms: usize,
     existing_bonds: &HashSet<(u32, u32)>,
 ) -> Vec<(u32, u32)> {
-    let plan = ScanPlan::new(2.5, &elements[..n_atoms], covalent_radius, BOND_TOLERANCE);
+    scan_distance_bonds(
+        positions,
+        elements,
+        n_atoms,
+        &BondCriterion::default(),
+        existing_bonds,
+    )
+}
+
+/// Infer bonds by distance with a caller-chosen [`BondCriterion`] (the Add
+/// Bond node's "distance" source). A scale that is not finite and positive
+/// finds no bonds.
+pub fn infer_bonds_distance(
+    positions: &[f32],
+    elements: &[u8],
+    n_atoms: usize,
+    criterion: &BondCriterion,
+) -> Vec<(u32, u32)> {
+    if !criterion.is_usable() {
+        return Vec::new();
+    }
+    scan_distance_bonds(positions, elements, n_atoms, criterion, &HashSet::new())
+}
+
+fn scan_distance_bonds(
+    positions: &[f32],
+    elements: &[u8],
+    n_atoms: usize,
+    criterion: &BondCriterion,
+    existing_bonds: &HashSet<(u32, u32)>,
+) -> Vec<(u32, u32)> {
+    let plan = ScanPlan::new(2.5, &elements[..n_atoms], &criterion.radii, criterion.scale);
 
     cell_list_scan(positions, n_atoms, &plan, |i, j| {
-        let ri = covalent_radius(elements[i]);
-        let rj = covalent_radius(elements[j]);
-        let threshold = (ri + rj) * BOND_TOLERANCE;
-
         let dx = positions[j * 3] - positions[i * 3];
         let dy = positions[j * 3 + 1] - positions[i * 3 + 1];
         let dz = positions[j * 3 + 2] - positions[i * 3 + 2];
 
         let dist_sq = dx * dx + dy * dy + dz * dz;
-        if dist_sq > MIN_BOND_DIST * MIN_BOND_DIST && dist_sq <= threshold * threshold {
+        if criterion.bonded(elements[i], elements[j], dist_sq) {
             let a = i.min(j) as u32;
             let b = i.max(j) as u32;
             // Skip pairs already supplied by the file. The lookup runs only
@@ -626,6 +741,7 @@ pub fn infer_bonds_periodic(
         return Vec::new();
     }
 
+    let criterion = BondCriterion::default();
     let grid = PeriodicGrid::new(positions, &elements[..n_atoms], &minv, box_matrix);
     let mut inferred = Vec::with_capacity(n_atoms);
     let mut neighbors: Vec<usize> = Vec::with_capacity(27);
@@ -646,8 +762,9 @@ pub fn infer_bonds_periodic(
                         continue;
                     }
                     let pair = (i as u32, j as u32);
-                    if periodic_pair_bonded(positions, elements, &minv, box_matrix, i, j)
-                        && !existing_bonds.contains(&pair)
+                    if periodic_pair_bonded(
+                        positions, elements, &criterion, &minv, box_matrix, i, j,
+                    ) && !existing_bonds.contains(&pair)
                     {
                         inferred.push(pair);
                     }
@@ -659,13 +776,13 @@ pub fn infer_bonds_periodic(
     inferred
 }
 
-/// The covalent test for atoms `i` and `j` of a periodic structure: their
+/// The bond test for atoms `i` and `j` of a periodic structure: their
 /// separation, reduced to the nearest image by rounding its fractional
-/// components, lies within `(r_i + r_j) * BOND_TOLERANCE` (and beyond
-/// `MIN_BOND_DIST`).
+/// components, passes `criterion`.
 fn periodic_pair_bonded(
     positions: &[f32],
     elements: &[u8],
+    criterion: &BondCriterion,
     minv: &[f32; 9],
     box_matrix: &[f32; 9],
     i: usize,
@@ -687,8 +804,7 @@ fn periodic_pair_bonded(
     dz = fa * box_matrix[2] + fb * box_matrix[5] + fc * box_matrix[8];
 
     let dist_sq = dx * dx + dy * dy + dz * dz;
-    let threshold = (covalent_radius(elements[i]) + covalent_radius(elements[j])) * BOND_TOLERANCE;
-    dist_sq > MIN_BOND_DIST * MIN_BOND_DIST && dist_sq <= threshold * threshold
+    criterion.bonded(elements[i], elements[j], dist_sq)
 }
 
 /// Atoms bucketed by their wrapped fractional coordinates into
@@ -714,7 +830,7 @@ impl PeriodicGrid {
             .iter()
             .map(|&e| covalent_radius(e))
             .fold(0.0, f32::max);
-        let cell = (2.0 * max_radius * BOND_TOLERANCE * 1.001).max(2.5);
+        let cell = (2.0 * max_radius * DEFAULT_BOND_SCALE * 1.001).max(2.5);
         let mut dims = plane_spacings(box_matrix).map(|w| ((w / cell) as usize).max(1));
         // A huge, mostly empty box: coarser cells keep the table proportional
         // to the atoms (cells only ever grow, so the search stays exact).
@@ -815,36 +931,12 @@ fn plane_spacings(m: &[f32; 9]) -> [f32; 3] {
     ]
 }
 
-/// Infer bonds using VDW radii: bond if distance <= (vdw_i + vdw_j) * 0.6.
-pub fn infer_bonds_vdw(positions: &[f32], elements: &[u8], n_atoms: usize) -> Vec<(u32, u32)> {
-    let plan = ScanPlan::new(2.0, &elements[..n_atoms], vdw_radius, VDW_BOND_FACTOR);
-
-    cell_list_scan(positions, n_atoms, &plan, |i, j| {
-        let ri = vdw_radius(elements[i]);
-        let rj = vdw_radius(elements[j]);
-        let threshold = (ri + rj) * VDW_BOND_FACTOR;
-
-        let dx = positions[j * 3] - positions[i * 3];
-        let dy = positions[j * 3 + 1] - positions[i * 3 + 1];
-        let dz = positions[j * 3 + 2] - positions[i * 3 + 2];
-
-        let dist_sq = dx * dx + dy * dy + dz * dz;
-        if dist_sq > MIN_BOND_DIST * MIN_BOND_DIST && dist_sq <= threshold * threshold {
-            let a = i.min(j) as u32;
-            let b = i.max(j) as u32;
-            Some((a, b))
-        } else {
-            None
-        }
-    })
-}
-
 // ── Default bond-source policy ─────────────────────────────────────────────────
 
 /// Structure formats that embed bond information directly in the file
 /// (PDB CONECT records, MOL/SDF bond block, LAMMPS data Bonds section,
 /// CML/Chem3D/Odyssey connectivity). Other supported structure formats
-/// (xyz, gro, cif, traj, ...) carry no bond information, so VDW distance
+/// (xyz, gro, cif, traj, ...) carry no bond information, so distance
 /// inference is the more useful default.
 ///
 /// This list is the single source of truth for every host's default
@@ -878,7 +970,7 @@ pub fn flatten_pairs(pairs: &[(u32, u32)]) -> Vec<u32> {
 }
 
 /// The default AddBond source for a structure file: `"structure"` for
-/// formats that embed bonds, `"distance"` (VDW inference) otherwise.
+/// formats that embed bonds, `"distance"` (distance inference) otherwise.
 /// Matching is by case-insensitive filename suffix, plus LAMMPS's leading
 /// `data.` name (`data.peptide` is LAMMPS data, see
 /// [`crate::formats::lammps_prefix_extension`]).
@@ -936,6 +1028,22 @@ pub(crate) fn drop_inferred_ruled_out_by_file(
 mod tests {
     use super::*;
 
+    /// [`infer_bonds_distance`] at `scale` with `radii`, no metal–metal bonds.
+    fn distance(
+        positions: &[f32],
+        elements: &[u8],
+        n: usize,
+        scale: f32,
+        radii: &BondRadii,
+    ) -> Vec<(u32, u32)> {
+        let criterion = BondCriterion {
+            radii: radii.clone(),
+            scale,
+            metal_metal: false,
+        };
+        infer_bonds_distance(positions, elements, n, &criterion)
+    }
+
     /// A jittered cubic lattice of carbon atoms 1.5 Å apart (bonded to its
     /// axis neighbours), deterministic so dense and sparse scans can be compared.
     fn lattice(n_side: usize) -> (Vec<f32>, Vec<u8>) {
@@ -969,7 +1077,7 @@ mod tests {
                 .map(|k| positions[j * 3 + k] - positions[i * 3 + k])
                 .map(|d| d * d)
                 .sum::<f32>();
-            let t = covalent_radius(6) * 2.0 * BOND_TOLERANCE;
+            let t = covalent_radius(6) * 2.0 * DEFAULT_BOND_SCALE;
             (d2 > MIN_BOND_DIST * MIN_BOND_DIST && d2 <= t * t)
                 .then(|| (i.min(j) as u32, i.max(j) as u32))
         };
@@ -995,11 +1103,12 @@ mod tests {
         elements.push(8);
         let with_outlier = infer_bonds(&positions, &elements, n0 + 1, &HashSet::new());
         assert_eq!(with_outlier, base);
-        // The vdW variant shares the scan.
-        let vdw = infer_bonds_vdw(&positions, &elements, n0 + 1);
+        // The scaled variant shares the scan.
+        let radii = BondRadii::with_overrides(&[(6, 0.7)]);
+        let scaled = distance(&positions, &elements, n0 + 1, 1.5, &radii);
         assert_eq!(
-            vdw,
-            infer_bonds_vdw(&positions[..n0 * 3], &elements[..n0], n0)
+            scaled,
+            distance(&positions[..n0 * 3], &elements[..n0], n0, 1.5, &radii)
         );
         // Absurd and non-finite-looking magnitudes stay in range too.
         let far = [0.0, 0.0, 0.0, 1.0e30, -1.0e30, 1.0e30, 1.2, 0.0, 0.0];
@@ -1248,26 +1357,99 @@ mod tests {
     }
 
     #[test]
-    fn test_infer_bonds_vdw_water() {
+    fn test_infer_bonds_distance_water() {
         let (positions, elements) = water_positions();
-        let bonds = infer_bonds_vdw(&positions, &elements, 3);
-        assert!(bonds.len() >= 2);
-        assert!(bonds.contains(&(0, 1)));
-        assert!(bonds.contains(&(0, 2)));
+        let radii = BondRadii::covalent();
+        let bonds = distance(&positions, &elements, 3, DEFAULT_BOND_SCALE, &radii);
+        assert_eq!(bonds, vec![(0, 1), (0, 2)]);
+        // At the defaults it is exactly what the parsers infer.
+        assert_eq!(
+            bonds,
+            infer_bonds(&positions, &elements, 3, &HashSet::new())
+        );
     }
 
     #[test]
-    fn test_infer_bonds_vdw_empty() {
-        let bonds = infer_bonds_vdw(&[], &[], 0);
+    fn test_infer_bonds_distance_empty() {
+        let bonds = distance(&[], &[], 0, DEFAULT_BOND_SCALE, &BondRadii::default());
         assert!(bonds.is_empty());
     }
 
     #[test]
-    fn test_infer_bonds_vdw_far_apart() {
+    fn test_infer_bonds_distance_far_apart() {
         let positions = vec![0.0, 0.0, 0.0, 10.0, 0.0, 0.0];
         let elements = vec![6, 6];
-        let bonds = infer_bonds_vdw(&positions, &elements, 2);
+        let bonds = distance(&positions, &elements, 2, 2.0, &BondRadii::covalent());
         assert!(bonds.is_empty());
+    }
+
+    #[test]
+    fn test_infer_bonds_distance_rejects_an_unusable_scale() {
+        let positions = vec![0.0, 0.0, 0.0, 1.5, 0.0, 0.0];
+        let radii = BondRadii::covalent();
+        for scale in [0.0, -1.3, f32::NAN, f32::INFINITY] {
+            assert!(
+                distance(&positions, &[6, 6], 2, scale, &radii).is_empty(),
+                "scale {scale}"
+            );
+        }
+    }
+
+    /// Trimethylaluminium: Al–C 1.96 Å is a bond at the default criterion
+    /// (cutoff (1.21 + 0.76) × 1.3 = 2.56 Å); the methyl H atoms (Al…H ≈ 2.5 Å,
+    /// cutoff 1.98 Å) are not bonded to Al.
+    #[test]
+    fn test_infer_bonds_distance_bonds_trimethylaluminium() {
+        let mut positions = vec![0.0f32, 0.0, 0.0];
+        let mut elements = vec![13u8];
+        for k in 0..3 {
+            let a = k as f32 * std::f32::consts::TAU / 3.0;
+            let (c, s) = (a.cos(), a.sin());
+            positions.extend([1.96 * c, 1.96 * s, 0.0]);
+            elements.push(6);
+            // One H per methyl, 1.09 Å further out and tilted off the plane.
+            positions.extend([2.30 * c, 2.30 * s, 1.03]);
+            elements.push(1);
+        }
+        let n = elements.len();
+        let bonds = distance(
+            &positions,
+            &elements,
+            n,
+            DEFAULT_BOND_SCALE,
+            &BondRadii::covalent(),
+        );
+        let expected: HashSet<(u32, u32)> = [(0, 1), (0, 3), (0, 5), (1, 2), (3, 4), (5, 6)].into();
+        assert_eq!(as_set(&bonds), expected);
+    }
+
+    #[test]
+    fn test_bond_radii_overrides() {
+        let covalent = BondRadii::covalent();
+        assert_eq!(covalent.get(13), 1.21);
+        assert_eq!(covalent.get(0), covalent_radius(0));
+        assert_eq!(covalent, BondRadii::default());
+        let radii = BondRadii::with_overrides(&[
+            (13, 0.9),
+            (6, f32::NAN),
+            (7, 0.0),
+            (8, -1.0),
+            (1, f32::INFINITY),
+        ]);
+        assert_eq!(radii.get(13), 0.9);
+        // Unusable radii keep the covalent value.
+        for z in [1, 6, 7, 8] {
+            assert_eq!(radii.get(z), covalent.get(z), "Z {z}");
+        }
+
+        // Shrinking Al's radius drops the Al–C bond at 1.96 Å:
+        // (0.9 + 0.76) × 1.0 = 1.66 Å.
+        let positions = vec![0.0, 0.0, 0.0, 1.96, 0.0, 0.0];
+        assert_eq!(
+            distance(&positions, &[13, 6], 2, 1.0, &covalent),
+            vec![(0, 1)]
+        );
+        assert!(distance(&positions, &[13, 6], 2, 1.0, &radii).is_empty());
     }
 
     #[test]
@@ -1301,9 +1483,7 @@ mod tests {
                 let dy = positions[j * 3 + 1] - positions[i * 3 + 1];
                 let dz = positions[j * 3 + 2] - positions[i * 3 + 2];
                 let d_sq = dx * dx + dy * dy + dz * dz;
-                let thr =
-                    (covalent_radius(elements[i]) + covalent_radius(elements[j])) * BOND_TOLERANCE;
-                if d_sq > MIN_BOND_DIST * MIN_BOND_DIST && d_sq <= thr * thr {
+                if BondCriterion::default().bonded(elements[i], elements[j], d_sq) {
                     set.insert((i as u32, j as u32));
                 }
             }
@@ -1358,11 +1538,12 @@ mod tests {
         box_matrix: &[f32; 9],
     ) -> Vec<(u32, u32)> {
         let minv = invert3x3(box_matrix).expect("test cells are invertible");
+        let criterion = BondCriterion::default();
         let mut inferred = Vec::new();
         for i in 0..n_atoms {
             for j in (i + 1)..n_atoms {
                 let pair = (i as u32, j as u32);
-                if periodic_pair_bonded(positions, elements, &minv, box_matrix, i, j)
+                if periodic_pair_bonded(positions, elements, &criterion, &minv, box_matrix, i, j)
                     && !existing_bonds.contains(&pair)
                 {
                     inferred.push(pair);
@@ -1522,8 +1703,15 @@ mod tests {
         );
     }
 
-    /// Brute-force O(n²) vdW reference, mirroring the scan predicate.
-    fn brute_force_vdw(positions: &[f32], elements: &[u8], n: usize) -> HashSet<(u32, u32)> {
+    /// Brute-force O(n²) reference for [`infer_bonds_distance`], mirroring
+    /// the scan predicate.
+    fn brute_force_distance(
+        positions: &[f32],
+        elements: &[u8],
+        n: usize,
+        scale: f32,
+        radii: &BondRadii,
+    ) -> HashSet<(u32, u32)> {
         let mut set = HashSet::new();
         for i in 0..n {
             for j in (i + 1)..n {
@@ -1531,8 +1719,12 @@ mod tests {
                     .map(|k| positions[j * 3 + k] - positions[i * 3 + k])
                     .map(|d| d * d)
                     .sum();
-                let thr = (vdw_radius(elements[i]) + vdw_radius(elements[j])) * VDW_BOND_FACTOR;
-                if d_sq > MIN_BOND_DIST * MIN_BOND_DIST && d_sq <= thr * thr {
+                let criterion = BondCriterion {
+                    radii: radii.clone(),
+                    scale,
+                    metal_metal: false,
+                };
+                if criterion.bonded(elements[i], elements[j], d_sq) {
                     set.insert((i as u32, j as u32));
                 }
             }
@@ -1564,47 +1756,101 @@ mod tests {
     }
 
     /// The covalent cutoff of heavy atoms exceeds the 2.5 Å base cell (Na–Na
-    /// 4.32 Å, K–K 5.28 Å). Whether such a pair bonds must not depend on where
-    /// unrelated atoms put the grid origin.
+    /// 4.32 Å, K–K 5.28 Å, Na–Cl 3.48 Å). Whether such a pair bonds must not
+    /// depend on where unrelated atoms put the grid origin.
     #[test]
     fn test_infer_bonds_long_cutoff_ignores_unrelated_atoms() {
+        let metals = BondCriterion {
+            metal_metal: true,
+            ..BondCriterion::default()
+        };
         let na = vec![0.0, 0.0, 0.0, 4.0, 0.0, 0.0];
         assert_eq!(
-            infer_bonds(&na, &[11, 11], 2, &HashSet::new()),
+            infer_bonds_distance(&na, &[11, 11], 2, &metals),
             vec![(0, 1)]
         );
         // Two far-off H atoms move the grid origin to x = -1.
         let mut with_h = na.clone();
         with_h.extend_from_slice(&[-1.0, 20.0, 0.0, 10.0, 20.0, 0.0]);
-        let bonds = infer_bonds(&with_h, &[11, 11, 1, 1], 4, &HashSet::new());
+        let bonds = infer_bonds_distance(&with_h, &[11, 11, 1, 1], 4, &metals);
         assert_eq!(bonds, vec![(0, 1)]);
         // K–K 5.0 Å (cutoff 5.28 Å) spans three base cells.
         let k = vec![0.3, 0.0, 0.0, 5.3, 0.0, 0.0];
-        assert_eq!(infer_bonds(&k, &[19, 19], 2, &HashSet::new()), vec![(0, 1)]);
+        assert_eq!(
+            infer_bonds_distance(&k, &[19, 19], 2, &metals),
+            vec![(0, 1)]
+        );
+        // Na–Cl 3.4 Å (cutoff 3.48 Å) bonds at the default criterion.
+        let mut nacl = vec![0.0, 0.0, 0.0, 3.4, 0.0, 0.0];
+        assert_eq!(
+            infer_bonds(&nacl, &[11, 17], 2, &HashSet::new()),
+            vec![(0, 1)]
+        );
+        nacl.extend_from_slice(&[-1.0, 20.0, 0.0, 10.0, 20.0, 0.0]);
+        assert_eq!(
+            infer_bonds(&nacl, &[11, 17, 1, 1], 4, &HashSet::new()),
+            vec![(0, 1)]
+        );
+    }
+
+    /// Covalent radii put the cation–cation contacts of an ionic solid within
+    /// bonding range (Na–Na 3.99 Å in rock salt, cutoff 4.32 Å) and every
+    /// neighbour of a bulk metal too; by default no two metals bond.
+    #[test]
+    fn test_default_criterion_never_bonds_two_metals() {
+        let na_na = vec![0.0, 0.0, 0.0, 3.99, 0.0, 0.0];
+        assert!(infer_bonds(&na_na, &[11, 11], 2, &HashSet::new()).is_empty());
+        let cu_cu = vec![0.0, 0.0, 0.0, 2.55, 0.0, 0.0];
+        assert!(infer_bonds(&cu_cu, &[29, 29], 2, &HashSet::new()).is_empty());
+        let metals = BondCriterion {
+            metal_metal: true,
+            ..BondCriterion::default()
+        };
+        assert_eq!(
+            infer_bonds_distance(&cu_cu, &[29, 29], 2, &metals),
+            vec![(0, 1)]
+        );
+        let criterion = BondCriterion::default();
+        assert_eq!(criterion.cutoff(29, 29), 0.0);
+        assert_eq!(metals.cutoff(29, 29), 1.32 * 2.0 * DEFAULT_BOND_SCALE);
+        // A metal still bonds to a non-metal, and the metalloids are no metals.
+        assert_eq!(criterion.cutoff(29, 8), (1.32 + 0.66) * DEFAULT_BOND_SCALE);
+        assert_eq!(criterion.cutoff(14, 14), 1.11 * 2.0 * DEFAULT_BOND_SCALE);
+
+        // Rock salt: each Na bonds its six Cl, never another Na.
+        let (positions, elements) = rock_salt(4, 0.0);
+        let bonds = infer_bonds(&positions, &elements, elements.len(), &HashSet::new());
+        assert!(!bonds.is_empty());
+        assert!(bonds
+            .iter()
+            .all(|&(a, b)| elements[a as usize] != elements[b as usize]));
     }
 
     #[test]
     fn test_infer_bonds_rock_salt_matches_brute_force() {
-        // 12³ NaCl: the cell list used to find 7920 of the 9108 bonds.
+        // 12³ NaCl: the cell list used to find 7920 of the then 9108 bonds
+        // (Na–Na included). Only the 4752 Na–Cl bonds are left now that two
+        // metals never bond by default.
         for shift in [0.0, 0.3, -1.7] {
             let (positions, elements) = rock_salt(12, shift);
             let n = elements.len();
             let bonds = infer_bonds(&positions, &elements, n, &HashSet::new());
             let reference = brute_force_covalent(&positions, &elements, n);
-            assert_eq!(reference.len(), 9108, "shift {shift}");
+            assert_eq!(reference.len(), 4752, "shift {shift}");
             assert_eq!(as_set(&bonds), reference, "shift {shift}");
         }
     }
 
-    /// The vdW cutoff of S–S (2.16 Å), Na–Na (2.72 Å) and K–K (3.3 Å) exceeds
-    /// the 2.0 Å base cell.
+    /// An overridden radius can push a cutoff past the 2.5 Å base cell (S–S
+    /// with S at 1.6 Å: 4.16 Å) as well as the heavy atoms do.
     #[test]
-    fn test_infer_bonds_vdw_long_cutoff_matches_brute_force() {
-        // A 2.05 Å S–S pair at two grid offsets, with a C fixing the origin.
-        for x0 in [1.99f32, 1.0] {
-            let p = vec![x0, 0.0, 0.0, x0 + 2.05, 0.0, 0.0, 0.0, 5.0, 0.0];
+    fn test_infer_bonds_distance_long_cutoff_matches_brute_force() {
+        let radii = BondRadii::with_overrides(&[(16, 1.6)]);
+        // A 4.1 Å S–S pair at two grid offsets, with a C fixing the origin.
+        for x0 in [2.49f32, 1.0] {
+            let p = vec![x0, 0.0, 0.0, x0 + 4.1, 0.0, 0.0, 0.0, 9.0, 0.0];
             assert_eq!(
-                infer_bonds_vdw(&p, &[16, 16, 6], 3),
+                distance(&p, &[16, 16, 6], 3, DEFAULT_BOND_SCALE, &radii),
                 vec![(0, 1)],
                 "x0 {x0}"
             );
@@ -1619,8 +1865,8 @@ mod tests {
             }
         }
         let n = elements.len();
-        let bonds = infer_bonds_vdw(&positions, &elements, n);
-        let reference = brute_force_vdw(&positions, &elements, n);
+        let bonds = distance(&positions, &elements, n, 1.1, &radii);
+        let reference = brute_force_distance(&positions, &elements, n, 1.1, &radii);
         assert!(!reference.is_empty());
         assert_eq!(as_set(&bonds), reference);
     }
@@ -1629,20 +1875,23 @@ mod tests {
     fn test_scan_plan_sizes_cells_for_all_but_a_wide_minority() {
         // Typical organics keep the base covalent cell, so their bond order is
         // unchanged.
-        let organic = ScanPlan::new(2.5, &[1, 6, 7, 8], covalent_radius, BOND_TOLERANCE);
+        let covalent = BondRadii::covalent();
+        let organic = ScanPlan::new(2.5, &[1, 6, 7, 8], &covalent, DEFAULT_BOND_SCALE);
         assert_eq!(organic.cell_size, 2.5);
         assert!(organic.wide.is_empty() && organic.far_offsets().is_empty());
-        let empty = ScanPlan::new(2.5, &[], covalent_radius, BOND_TOLERANCE);
+        let empty = ScanPlan::new(2.5, &[], &covalent, DEFAULT_BOND_SCALE);
         assert_eq!(empty.cell_size, 2.5);
         assert!(empty.wide.is_empty());
+        // Carbon's cutoff (1.98 A) fits the 2.0 A cell the JS port starts from.
         assert_eq!(
-            ScanPlan::new(2.0, &[1, 7, 8], vdw_radius, VDW_BOND_FACTOR).cell_size,
+            ScanPlan::new(2.0, &[1, 6, 7, 8], &covalent, DEFAULT_BOND_SCALE).cell_size,
             2.0
         );
-        // Carbon's own vdW cutoff (2.04 A) is wider than the 2.0 A base, and
-        // carbon is no minority, so the cell grows to fit it.
-        let c = ScanPlan::new(2.0, &[1, 6], vdw_radius, VDW_BOND_FACTOR);
-        assert!(c.cell_size >= 2.0 * vdw_radius(6) * VDW_BOND_FACTOR && c.cell_size < 2.05);
+        // An override can widen it: C at 0.8 A cuts off at 2.08 A, and carbon
+        // is no minority, so the cell grows to fit it.
+        let wide_c = BondRadii::with_overrides(&[(6, 0.8)]);
+        let c = ScanPlan::new(2.0, &[1, 6], &wide_c, DEFAULT_BOND_SCALE);
+        assert!(c.cell_size >= 2.0 * 0.8 * DEFAULT_BOND_SCALE && c.cell_size < 2.1);
         assert!(c.wide.is_empty());
 
         // A K+ among many waters keeps the 2.5 A cell and searches 3 cells out
@@ -1650,7 +1899,7 @@ mod tests {
         let mut water: Vec<u8> = (0..300).map(|i| if i % 3 == 0 { 8 } else { 1 }).collect();
         water[10] = 19;
         water[200] = 19;
-        let ions = ScanPlan::new(2.5, &water, covalent_radius, BOND_TOLERANCE);
+        let ions = ScanPlan::new(2.5, &water, &covalent, DEFAULT_BOND_SCALE);
         assert_eq!(ions.cell_size, 2.5);
         assert_eq!(ions.wide, vec![10, 200]);
         assert_eq!(ions.reach, 3);
@@ -1661,8 +1910,8 @@ mod tests {
 
         // When heavy atoms are no minority (rock salt), the cell grows instead.
         let (_, salt) = rock_salt(4, 0.0);
-        let salt_plan = ScanPlan::new(2.5, &salt, covalent_radius, BOND_TOLERANCE);
-        assert!(salt_plan.cell_size >= 2.0 * covalent_radius(11) * BOND_TOLERANCE);
+        let salt_plan = ScanPlan::new(2.5, &salt, &covalent, DEFAULT_BOND_SCALE);
+        assert!(salt_plan.cell_size >= 2.0 * covalent_radius(11) * DEFAULT_BOND_SCALE);
         assert!(salt_plan.wide.is_empty());
     }
 
@@ -1694,14 +1943,16 @@ mod tests {
         for seed in [1, 2, 3] {
             let (mut positions, mut elements) = mixed_box(1000, 21.0, seed);
             let n = elements.len();
-            let plan = ScanPlan::new(2.5, &elements, covalent_radius, BOND_TOLERANCE);
+            let plan = ScanPlan::new(2.5, &elements, &BondRadii::covalent(), DEFAULT_BOND_SCALE);
             assert_eq!(plan.cell_size, 2.5, "heavy atoms stay a minority");
             assert!(!plan.wide.is_empty());
 
             let cov = infer_bonds(&positions, &elements, n, &HashSet::new());
             assert_eq!(as_set(&cov), brute_force_covalent(&positions, &elements, n));
-            let vdw = infer_bonds_vdw(&positions, &elements, n);
-            assert_eq!(as_set(&vdw), brute_force_vdw(&positions, &elements, n));
+            let radii = BondRadii::with_overrides(&[(8, 1.1)]);
+            let scaled = distance(&positions, &elements, n, 0.9, &radii);
+            let reference = brute_force_distance(&positions, &elements, n, 0.9, &radii);
+            assert_eq!(as_set(&scaled), reference);
 
             // A far-off outlier switches both scans to the sparse grid.
             positions.extend_from_slice(&[9999.0, 9999.0, 9999.0]);
@@ -1709,8 +1960,9 @@ mod tests {
             let m = n + 1;
             let cov = infer_bonds(&positions, &elements, m, &HashSet::new());
             assert_eq!(as_set(&cov), brute_force_covalent(&positions, &elements, m));
-            let vdw = infer_bonds_vdw(&positions, &elements, m);
-            assert_eq!(as_set(&vdw), brute_force_vdw(&positions, &elements, m));
+            let scaled = distance(&positions, &elements, m, 0.9, &radii);
+            let reference = brute_force_distance(&positions, &elements, m, 0.9, &radii);
+            assert_eq!(as_set(&scaled), reference);
         }
     }
 }

@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { computeFrameDistanceBonds } from "@/pipeline/executors/addBond";
+import { computeFrameDistanceBonds, executeAddBond } from "@/pipeline/executors/addBond";
+import type { BondData, ParticleData } from "@/pipeline/types";
+import type { Snapshot } from "@/types";
 
 describe("computeFrameDistanceBonds", () => {
   it("infers bonds for a frame without a box", () => {
-    // O-H at 1.0 Å bonds under the default VDW scale; the far atom stays free.
+    // O-H at 1.0 Å bonds under the default scale; the far atom stays free.
     const positions = new Float32Array([0, 0, 0, 1, 0, 0, 10, 0, 0]);
     const elements = new Uint8Array([8, 1, 1]);
 
@@ -63,12 +65,79 @@ describe("computeFrameDistanceBonds", () => {
     expect(Array.from(result.elements!)).toEqual([8, 1, 1, 8]);
   });
 
-  it("respects an explicit VDW scale", () => {
-    // 1.8 Å O-O: bonded at a generous scale, not at a tiny one.
+  it("respects an explicit scale, per-element radii and the metal rule", () => {
+    // 1.8 Å O-O: (0.66 + 0.66) × scale — bonded at 1.4, not at 1.3.
     const positions = new Float32Array([0, 0, 0, 1.8, 0, 0]);
     const elements = new Uint8Array([8, 8]);
 
-    expect(computeFrameDistanceBonds(positions, elements, 2, null, 0.8).nBonds).toBe(1);
-    expect(computeFrameDistanceBonds(positions, elements, 2, null, 0.1).nBonds).toBe(0);
+    expect(computeFrameDistanceBonds(positions, elements, 2, null).nBonds).toBe(0);
+    expect(computeFrameDistanceBonds(positions, elements, 2, null, { bondScale: 1.4 }).nBonds).toBe(
+      1,
+    );
+    expect(
+      computeFrameDistanceBonds(positions, elements, 2, null, { bondRadii: { O: 0.7 } }).nBonds,
+    ).toBe(1);
+
+    // Cu–Cu 2.55 Å: only with metal–metal bonds on.
+    const cu = new Uint8Array([29, 29]);
+    const cuPositions = new Float32Array([0, 0, 0, 2.55, 0, 0]);
+    expect(computeFrameDistanceBonds(cuPositions, cu, 2, null).nBonds).toBe(0);
+    expect(
+      computeFrameDistanceBonds(cuPositions, cu, 2, null, { metalMetalBonds: true }).nBonds,
+    ).toBe(1);
+  });
+});
+
+describe("executeAddBond — distance source", () => {
+  function particle(snapshot: Snapshot): ParticleData {
+    return {
+      type: "particle",
+      source: snapshot,
+      sourceNodeId: "ls",
+      indices: null,
+      scaleOverrides: null,
+      opacityOverrides: null,
+    } as unknown as ParticleData;
+  }
+
+  /**
+   * Cu–O–Cu in an 8 Å cell: Cu 0.2, O 2.0, Cu 5.6. Cu–O 1.8 Å (cutoff 2.57 Å),
+   * O–Cu 3.6 Å, and the two Cu 2.6 Å apart across the x face.
+   */
+  const chain: Snapshot = {
+    nAtoms: 3,
+    nBonds: 0,
+    nFileBonds: 0,
+    positions: new Float32Array([0.2, 1, 1, 2.0, 1, 1, 5.6, 1, 1]),
+    elements: new Uint8Array([29, 8, 29]),
+    bonds: new Uint32Array(),
+    bondOrders: null,
+    box: new Float32Array([8, 0, 0, 0, 8, 0, 0, 0, 8]),
+    boxOrigin: null,
+  } as unknown as Snapshot;
+
+  /** The topology's bonded pairs as sorted "a-b" keys. */
+  const topology = (params: Record<string, unknown>): string[] => {
+    const result = executeAddBond(
+      { type: "add_bond", bondSource: "distance", ...params },
+      new Map([["particle", [particle(chain)]]]),
+    );
+    const bond = result.get("bond") as BondData | undefined;
+    const indices = bond ? Array.from(bond.periodicTopology!.bondIndices) : [];
+    const keys: string[] = [];
+    for (let b = 0; b < indices.length; b += 2) keys.push(`${indices[b]}-${indices[b + 1]}`);
+    return keys.sort();
+  };
+
+  it("bonds Cu–O but not the Cu–Cu pair across the face by default", () => {
+    expect(topology({})).toEqual(["0-1"]);
+  });
+
+  it("applies metalMetalBonds, per-element radii and the scale", () => {
+    expect(topology({ metalMetalBonds: true })).toEqual(["0-1", "0-2"]);
+    // Cu at 0.5 Å: (0.5 + 0.66) × 1.3 = 1.51 Å < 1.8 Å.
+    expect(topology({ bondRadii: { Cu: 0.5 } })).toEqual([]);
+    // (1.32 + 0.66) × 1.9 = 3.76 Å reaches the 3.6 Å O–Cu pair.
+    expect(topology({ bondScale: 1.9 })).toEqual(["0-1", "1-2"]);
   });
 });

@@ -42,7 +42,7 @@ import type {
 } from "./types";
 import { defaultParams } from "./types";
 import { QUICK_STYLE_NODE_PREFIX, isInspectorLayerId, isQuickStyleId } from "./inspectorSync";
-import { DEFAULT_VDW_BOND_FACTOR } from "../parsers/inferBondsJS";
+import { DEFAULT_BOND_SCALE } from "../parsers/inferBondsJS";
 
 export type QuickStyleLabels = "none" | LabelGeneratorParams["source"];
 
@@ -206,7 +206,7 @@ export function readQuickStyle(nodes: Node<PipelineNodeData>[], edges: Edge[]): 
       bondScale: bonds?.scale ?? 1,
       bondOpacity: bonds?.opacity ?? 1,
       bondTolerance:
-        addBond?.bondSource === "distance" ? (addBond.vdwScale ?? DEFAULT_VDW_BOND_FACTOR) : null,
+        addBond?.bondSource === "distance" ? (addBond.bondScale ?? DEFAULT_BOND_SCALE) : null,
       labels: labels?.source ?? "none",
       perspective: vp?.perspective ?? false,
       cellAxesVisible: vp?.cellAxesVisible ?? true,
@@ -487,8 +487,8 @@ export function applyQuickStyle(
     }
     if (bondSrc && n.id === bondSrc.id && n.type === "add_bond" && style.bondTolerance !== null) {
       const p = n.data.params as AddBondParams;
-      if (p.bondSource !== "distance" || p.vdwScale === style.bondTolerance) return n;
-      return { ...n, data: { ...n.data, params: { ...p, vdwScale: style.bondTolerance } } };
+      if (p.bondSource !== "distance" || p.bondScale === style.bondTolerance) return n;
+      return { ...n, data: { ...n.data, params: { ...p, bondScale: style.bondTolerance } } };
     }
     if (vectors && n.id === vectors.id && style.vectorScale !== null) {
       const p = n.data.params as VectorOverlayParams;

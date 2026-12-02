@@ -13,6 +13,8 @@ import {
   DEFAULT_COLOR,
   DEFAULT_RADIUS,
   DEFAULT_COVALENT_RADIUS,
+  atomicNumberFromSymbol,
+  isMetal,
 } from "@/constants";
 
 describe("getColor", () => {
@@ -168,5 +170,29 @@ describe("isDefaultLigand", () => {
     expect(isDefaultLigand(2)).toBe(false); // He
     expect(isDefaultLigand(18)).toBe(false); // Ar
     expect(isDefaultLigand(22)).toBe(false); // Ti
+  });
+});
+
+describe("atomicNumberFromSymbol", () => {
+  it("resolves a symbol in any case, trimmed", () => {
+    expect(atomicNumberFromSymbol("Al")).toBe(13);
+    expect(atomicNumberFromSymbol("al")).toBe(13);
+    expect(atomicNumberFromSymbol(" ZN ")).toBe(30);
+    expect(atomicNumberFromSymbol("Og")).toBe(118);
+  });
+
+  it("returns null for anything that is not an element", () => {
+    for (const s of ["", "  ", "Qq", "Alu", "1"]) expect(atomicNumberFromSymbol(s), s).toBeNull();
+  });
+});
+
+describe("isMetal", () => {
+  it("covers the metals but not the metalloids or non-metals", () => {
+    for (const z of [3, 11, 12, 13, 19, 22, 30, 31, 50, 55, 57, 78, 83, 92]) {
+      expect(isMetal(z), `Z ${z}`).toBe(true);
+    }
+    for (const z of [0, 1, 5, 6, 8, 14, 15, 32, 33, 51, 52, 53, 85, 86]) {
+      expect(isMetal(z), `Z ${z}`).toBe(false);
+    }
   });
 });

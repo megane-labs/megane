@@ -649,12 +649,27 @@ export interface AddBondParams {
   /** Ephemeral: parsed bond indices from topology file. Not serialized. */
   bondFileData?: Uint32Array | null;
   /**
-   * VDW threshold scale for distance-based bond inference. Two atoms bond when
-   * their distance is <= (vdw_i + vdw_j) * vdwScale. Higher loosens (more
-   * bonds), lower tightens (fewer bonds). Defaults to DEFAULT_VDW_BOND_FACTOR
-   * (0.6) when unset.
+   * Threshold scale for distance-based bond inference. Two atoms bond when
+   * their distance is <= (r_i + r_j) * bondScale, where r is the covalent
+   * radius (Cordero et al. 2008, the same table as ASE's
+   * `ase.data.covalent_radii`) or the `bondRadii` override. Higher loosens
+   * (more bonds), lower tightens (fewer bonds). Defaults to
+   * DEFAULT_BOND_SCALE (1.3) when unset. Replaces the vdW-radius `vdwScale`,
+   * which deserialization converts (see `migrateLegacyVdwScale`).
    */
-  vdwScale?: number;
+  bondScale?: number;
+  /**
+   * Per-element bonding radii in Å for distance-based bond inference, keyed
+   * by element symbol (`{ Al: 1.3 }`), replacing that element's covalent
+   * radius. Unknown symbols and non-positive radii are ignored.
+   */
+  bondRadii?: Record<string, number>;
+  /**
+   * Also bond two metal atoms by distance. Off by default: covalent radii put
+   * the cation–cation contacts of ionic solids (Na–Na in NaCl, Ti–Ti in TiO2)
+   * and every neighbour of a bulk metal within bonding range.
+   */
+  metalMetalBonds?: boolean;
 }
 
 /**

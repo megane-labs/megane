@@ -9,7 +9,7 @@ import type {
 } from "../types";
 import { invert3x3, isDrawableCell } from "./mathUtils";
 import { inverse3, wrapFrac } from "../../crystal/cell";
-import { inferBondsVdwJS } from "../../parsers/inferBondsJS";
+import { inferBondsDistanceJS } from "../../parsers/inferBondsJS";
 
 /** Maps one coordinate set into its periodic-image convention for a given cell. */
 type FrameMapper = (
@@ -56,7 +56,7 @@ const wrapCache = new WeakMap<Snapshot, WrapCacheEntry>();
  * cell wireframe.
  *
  * Connectivity for the unwrap comes from the file's own bonds when the
- * snapshot carries any; otherwise it is inferred with the same PBC-aware VDW
+ * snapshot carries any; otherwise it is inferred with the same PBC-aware distance
  * criterion the add_bond node uses, so exactly the bonds the user would see
  * are used to knit each molecule together.
  *
@@ -96,11 +96,11 @@ export function executeWrap(
       mapFrame = wrapPositions;
     } else {
       // Unwrap connectivity is fixed by the topology: file bonds when present,
-      // otherwise the same PBC-aware VDW inference add_bond's distance mode uses.
+      // otherwise the same PBC-aware distance inference add_bond's distance mode uses.
       const bondPairs =
         src.nBonds > 0
           ? src.bonds
-          : inferBondsVdwJS(src.positions, src.elements, src.nAtoms, undefined, box);
+          : inferBondsDistanceJS(src.positions, src.elements, src.nAtoms, undefined, box);
       const adjacency = buildAdjacency(bondPairs, src.nAtoms);
       mapFrame = (positions, frameBox, origin) =>
         unwrapPositions(positions, frameBox, origin, adjacency);

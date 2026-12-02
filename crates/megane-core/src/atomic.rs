@@ -119,57 +119,56 @@ pub fn capitalize(s: &str) -> String {
 
 // ── Radii ─────────────────────────────────────────────────────────────────
 
-/// Covalent radii in Angstroms, indexed by atomic number.
-pub(crate) fn covalent_radius(atomic_num: u8) -> f32 {
+/// Covalent radius in Å assumed for an element outside [`COVALENT_RADII`]
+/// (Z > 96, or no element at all): carbon-like, as `DEFAULT_COVALENT_RADIUS`
+/// in `src/constants.ts`.
+pub const DEFAULT_COVALENT_RADIUS: f32 = 0.77;
+
+/// Covalent radii in Å for Z = 1..=96, indexed by `Z - 1`: Cordero et al.
+/// 2008, "Covalent radii revisited", Dalton Trans., 2832–2838 — the same
+/// values as ASE's `ase.data.covalent_radii`.
+///
+/// Every distance-based bond inference uses these (bond when
+/// `d ≤ (r_i + r_j) * scale`, see [`crate::bonds`]). `COVALENT_RADII` in
+/// `src/constants.ts` is the same table for the browser's synchronous path;
+/// `tests/ts/parsers/covalentRadiiParity.test.ts` pins the two together.
+pub const COVALENT_RADII: [f32; 96] = [
+    0.31, 0.28, 1.28, 0.96, 0.84, 0.76, 0.71, 0.66, // H..O
+    0.57, 0.58, 1.66, 1.41, 1.21, 1.11, 1.07, 1.05, // F..S
+    1.02, 1.06, 2.03, 1.76, 1.70, 1.60, 1.53, 1.39, // Cl..Cr
+    1.39, 1.32, 1.26, 1.24, 1.32, 1.22, 1.22, 1.20, // Mn..Ge
+    1.19, 1.20, 1.20, 1.16, 2.20, 1.95, 1.90, 1.75, // As..Zr
+    1.64, 1.54, 1.47, 1.46, 1.42, 1.39, 1.45, 1.44, // Nb..Cd
+    1.42, 1.39, 1.39, 1.38, 1.39, 1.40, 2.44, 2.15, // In..Ba
+    2.07, 2.04, 2.03, 2.01, 1.99, 1.98, 1.98, 1.96, // La..Gd
+    1.94, 1.92, 1.92, 1.89, 1.90, 1.87, 1.87, 1.75, // Tb..Hf
+    1.70, 1.62, 1.51, 1.44, 1.41, 1.36, 1.36, 1.32, // Ta..Hg
+    1.45, 1.46, 1.48, 1.40, 1.50, 1.50, 2.60, 2.21, // Tl..Ra
+    2.15, 2.06, 2.00, 1.96, 1.90, 1.87, 1.80, 1.69, // Ac..Cm
+];
+
+/// Covalent radius in Å of `atomic_num` (see [`COVALENT_RADII`]), or
+/// [`DEFAULT_COVALENT_RADIUS`] when the table has none.
+pub fn covalent_radius(atomic_num: u8) -> f32 {
     match atomic_num {
-        1 => 0.31,  // H
-        5 => 0.84,  // B
-        6 => 0.76,  // C
-        7 => 0.71,  // N
-        8 => 0.66,  // O
-        9 => 0.57,  // F
-        11 => 1.66, // Na
-        12 => 1.41, // Mg
-        14 => 1.11, // Si
-        15 => 1.07, // P
-        16 => 1.05, // S
-        17 => 1.02, // Cl
-        19 => 2.03, // K
-        20 => 1.76, // Ca
-        25 => 1.39, // Mn
-        26 => 1.32, // Fe
-        27 => 1.26, // Co
-        28 => 1.24, // Ni
-        29 => 1.32, // Cu
-        30 => 1.22, // Zn
-        34 => 1.20, // Se
-        35 => 1.20, // Br
-        53 => 1.39, // I
-        _ => 0.77,
+        1..=96 => COVALENT_RADII[atomic_num as usize - 1],
+        _ => DEFAULT_COVALENT_RADIUS,
     }
 }
 
-/// Van der Waals radii in Angstroms, indexed by atomic number.
-/// Matches the constants in src/core/constants.ts.
-pub fn vdw_radius(atomic_num: u8) -> f32 {
-    match atomic_num {
-        1 => 1.20,  // H
-        6 => 1.70,  // C
-        7 => 1.55,  // N
-        8 => 1.52,  // O
-        9 => 1.47,  // F
-        11 => 2.27, // Na
-        12 => 1.73, // Mg
-        15 => 1.80, // P
-        16 => 1.80, // S
-        17 => 1.75, // Cl
-        19 => 2.75, // K
-        20 => 2.31, // Ca
-        26 => 2.04, // Fe
-        29 => 1.40, // Cu
-        30 => 1.39, // Zn
-        _ => 1.50,
-    }
+/// Whether `atomic_num` is a metal for distance-based bond inference: the
+/// alkali and alkaline-earth metals, every transition, lanthanide and actinide
+/// element, and Al, Ga, In, Sn, Tl, Pb, Bi and Po. The metalloids (B, Si, Ge,
+/// As, Sb, Te) are not. By default two metal atoms are never bonded by
+/// distance: covalent radii put the cation–cation contacts of ionic solids
+/// (Na–Na in NaCl, Ti–Ti in TiO2, Al–Al in Al2O3) and every neighbour of a
+/// bulk metal within bonding range. `isMetal` in `src/constants.ts` is the
+/// same set.
+pub fn is_metal(atomic_num: u8) -> bool {
+    matches!(
+        atomic_num,
+        3..=4 | 11..=13 | 19..=31 | 37..=50 | 55..=84 | 87..=118
+    )
 }
 
 // ── Mass → atomic number ──────────────────────────────────────────────────
@@ -554,6 +553,33 @@ pub(crate) fn element_from_atom_name_in_residue(name: &str, res_name: &str) -> u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn covalent_radius_is_cordero_2008_with_a_carbon_like_fallback() {
+        assert_eq!(covalent_radius(1), 0.31);
+        assert_eq!(covalent_radius(6), 0.76);
+        assert_eq!(covalent_radius(13), 1.21);
+        assert_eq!(covalent_radius(30), 1.22);
+        assert_eq!(covalent_radius(96), 1.69);
+        for z in [0, 97, 118, 255] {
+            assert_eq!(covalent_radius(z), DEFAULT_COVALENT_RADIUS, "Z {z}");
+        }
+    }
+
+    #[test]
+    fn is_metal_covers_the_metals_but_not_the_metalloids() {
+        for sym in [
+            "Li", "Na", "Mg", "Al", "K", "Ti", "Zn", "Ga", "Sn", "Cs", "La", "Pt", "Bi", "U",
+        ] {
+            assert!(is_metal(symbol_to_atomic_num(sym)), "{sym}");
+        }
+        for sym in [
+            "H", "B", "C", "N", "O", "Si", "P", "S", "Ge", "As", "Sb", "Te", "I", "At", "Xe",
+        ] {
+            assert!(!is_metal(symbol_to_atomic_num(sym)), "{sym}");
+        }
+        assert!(!is_metal(0));
+    }
 
     #[test]
     fn test_atomic_num_to_symbol_round_trip() {

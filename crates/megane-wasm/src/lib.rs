@@ -1937,12 +1937,38 @@ pub fn parse_jcampdx(text: &str) -> Result<SpectrumResult, JsError> {
     })
 }
 
-/// Infer bonds using VDW radii (threshold = vdw_sum * 0.6).
-/// Returns flat Uint32Array [a0, b0, a1, b1, ...].
+/// Infer bonds from interatomic distances: bond when
+/// `d <= (r_i + r_j) * scale`, `r` the covalent radius (Cordero 2008, as ASE)
+/// unless `override_elements[k]` is given `override_radii[k]`, and never
+/// between two metals unless `metal_metal`. Returns flat Uint32Array
+/// [a0, b0, a1, b1, ...].
 #[wasm_bindgen]
-pub fn infer_bonds_vdw(positions: &[f32], elements: &[u8], n_atoms: u32) -> Uint32Array {
-    let result = bonds::infer_bonds_vdw(positions, elements, n_atoms as usize);
+pub fn infer_bonds_distance(
+    positions: &[f32],
+    elements: &[u8],
+    n_atoms: u32,
+    scale: f32,
+    override_elements: &[u8],
+    override_radii: &[f32],
+    metal_metal: bool,
+) -> Uint32Array {
+    let criterion = bonds::BondCriterion {
+        radii: bonds::BondRadii::with_overrides(&override_pairs(override_elements, override_radii)),
+        scale,
+        metal_metal,
+    };
+    let result = bonds::infer_bonds_distance(positions, elements, n_atoms as usize, &criterion);
     Uint32Array::from(&bonds::flatten_pairs(&result)[..])
+}
+
+/// Zip per-element radius overrides; a radius without an element (or the
+/// reverse) is ignored.
+fn override_pairs(elements: &[u8], radii: &[f32]) -> Vec<(u8, f32)> {
+    elements
+        .iter()
+        .copied()
+        .zip(radii.iter().copied())
+        .collect()
 }
 
 /// Serialize a structure as `xyz` (extended XYZ when a cell is given), `pdb`,
