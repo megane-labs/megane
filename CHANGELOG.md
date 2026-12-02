@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Menus and dialogs stay usable when `MeganeViewer` sits inside another app's modal.** The pipeline rail's menus (Add Node, Templates, File) and the Share, Render and remote-file dialogs were placed on the page at z-index 1000, so a viewer embedded in a modal above that (an MUI Dialog is at 1300) opened them behind the modal, and inside a native `<dialog>` they could not be clicked at all. Menus now open as popovers and dialogs as modal `<dialog>`s in the browser's top layer, above whatever the host page stacks, and closing one no longer closes the host's own dialog. The viewer also keeps its panels' z-indices to itself (`isolation: isolate`), so a host dropdown that opens over the viewer is no longer hidden under the pipeline panel.
+
 ## [0.21.0] - 2026-11-27
 
 ### Added
