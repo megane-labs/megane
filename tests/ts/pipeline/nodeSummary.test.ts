@@ -92,12 +92,22 @@ describe("summarizeNodeParams", () => {
     expect(
       summarizeNodeParams(params("add_bond", { bondSource: "file", bondFileName: "t.prmtop" })),
     ).toBe("From file: t.prmtop");
-    expect(summarizeNodeParams(params("add_bond", { bondSource: "distance", vdwScale: 0.6 }))).toBe(
-      "By distance ×0.60",
-    );
     expect(
-      summarizeNodeParams(params("add_bond", { bondSource: "distance", vdwScale: undefined })),
+      summarizeNodeParams(params("add_bond", { bondSource: "distance", bondScale: 1.3 })),
+    ).toBe("By distance ×1.30");
+    expect(
+      summarizeNodeParams(params("add_bond", { bondSource: "distance", bondScale: undefined })),
     ).toBe("By distance");
+    expect(
+      summarizeNodeParams(
+        params("add_bond", {
+          bondSource: "distance",
+          bondScale: 1.5,
+          bondRadii: { Al: 1.3, Zn: 1.1 },
+          metalMetalBonds: true,
+        }),
+      ),
+    ).toBe("By distance ×1.50 · Al 1.30 Å, Zn 1.10 Å · metal–metal");
     expect(summarizeNodeParams(params("add_bond", { bondSource: "none" }))).toBe("None");
   });
 

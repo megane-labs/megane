@@ -108,7 +108,24 @@ const { calls, wasmMock } = vi.hoisted(() => {
     parse_dcd_file: xtcFn("parse_dcd_file"),
     parse_netcdf_file: xtcFn("parse_netcdf_file"),
     parse_lammpstrj_file: xtcFn("parse_lammpstrj_file"),
-    infer_bonds_vdw: () => new Uint32Array([0, 1]),
+    // Echoes what the wrapper forwarded: n, scale × 100, first override Z,
+    // its radius × 100 and the metal flag.
+    infer_bonds_distance: (
+      _p: Float32Array,
+      _e: Uint8Array,
+      n: number,
+      scale: number,
+      zs: Uint8Array,
+      rs: Float32Array,
+      metalMetal: boolean,
+    ) =>
+      new Uint32Array([
+        n,
+        Math.round(scale * 100),
+        zs[0] ?? 0,
+        Math.round((rs[0] ?? 0) * 100),
+        metalMetal ? 1 : 0,
+      ]),
     parse_top_bonds: () => new Uint32Array([0, 1]),
     parse_top_bonds_with_includes: () => new Uint32Array([0, 1]),
     parse_psf_bonds: () => new Uint32Array([0, 1]),
@@ -349,9 +366,13 @@ describe("parseClientSync (main-thread path with mocked wasm)", () => {
 
   it("exposes bond and label helpers", async () => {
     const core = await import("@/parsers/parseCore");
-    expect(await core.inferBondsVdw(new Float32Array(6), new Uint8Array(2), 2)).toBeInstanceOf(
-      Uint32Array,
-    );
+    expect(
+      Array.from(await core.inferBondsDistance(new Float32Array(6), new Uint8Array(2), 2)),
+    ).toEqual([2, 130, 0, 0, 0]);
+    const options = { scale: 1.1, radii: { al: 1.25, Xx: 2 }, metalMetal: true };
+    expect(
+      Array.from(await core.inferBondsDistance(new Float32Array(6), new Uint8Array(2), 2, options)),
+    ).toEqual([2, 110, 13, 125, 1]);
     expect(await core.parseTopBonds("x", 2)).toBeInstanceOf(Uint32Array);
     expect(await core.parseTopBondsWithIncludes("x", {}, 2)).toBeInstanceOf(Uint32Array);
     expect(await core.parsePsfBonds("x", 2)).toBeInstanceOf(Uint32Array);

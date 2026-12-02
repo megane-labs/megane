@@ -851,15 +851,23 @@ fn parse_psf_bonds(py: Python<'_>, text: &str) -> PyResult<Py<PyArray2<u32>>> {
     pairs_to_array(py, &bonds)
 }
 
-/// Infer bonds from interatomic distances using VDW radii.
+/// Infer bonds from interatomic distances.
 ///
-/// Returns an (n_bonds, 2) uint32 array of atom index pairs.  Mirrors the
-/// per-frame inference the frontend performs when `bondSource == "distance"`.
+/// Two atoms bond when their distance is at most `(r_i + r_j) * scale`, where
+/// `r` is the covalent radius (Cordero et al. 2008, the same table as
+/// `ase.data.covalent_radii`) or `radii[Z]` when given, and two metals never
+/// bond unless `metal_metal`. Returns an (n_bonds, 2) uint32 array of atom
+/// index pairs. Mirrors the per-frame inference the frontend performs when
+/// `bondSource == "distance"`.
 #[pyfunction]
-fn infer_bonds_vdw(
+#[pyo3(signature = (elements, positions, scale = megane_core::bonds::DEFAULT_BOND_SCALE, radii = None, metal_metal = false))]
+fn infer_bonds_distance(
     py: Python<'_>,
     elements: PyReadonlyArray1<u8>,
     positions: PyReadonlyArray2<f32>,
+    scale: f32,
+    radii: Option<std::collections::HashMap<u8, f32>>,
+    metal_metal: bool,
 ) -> PyResult<Py<PyArray2<u32>>> {
     let elements_view = elements.as_array();
     let positions_view = positions.as_array();
@@ -875,8 +883,19 @@ fn infer_bonds_vdw(
 
     let elements_vec: Vec<u8> = elements_view.iter().copied().collect();
     let positions_vec: Vec<f32> = positions_view.iter().copied().collect();
+    let overrides: Vec<(u8, f32)> = radii.unwrap_or_default().into_iter().collect();
+    let criterion = megane_core::bonds::BondCriterion {
+        radii: megane_core::bonds::BondRadii::with_overrides(&overrides),
+        scale,
+        metal_metal,
+    };
 
-    let bonds = megane_core::bonds::infer_bonds_vdw(&positions_vec, &elements_vec, n_atoms);
+    let bonds = megane_core::bonds::infer_bonds_distance(
+        &positions_vec,
+        &elements_vec,
+        n_atoms,
+        &criterion,
+    );
     pairs_to_array(py, &bonds)
 }
 
@@ -963,7 +982,7 @@ fn megane_parser(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(parse_psf_bonds, m)?)?;
     m.add_function(wrap_pyfunction!(parse_top_bonds_from_path, m)?)?;
     m.add_function(wrap_pyfunction!(default_bond_source, m)?)?;
-    m.add_function(wrap_pyfunction!(infer_bonds_vdw, m)?)?;
+    m.add_function(wrap_pyfunction!(infer_bonds_distance, m)?)?;
     m.add_function(wrap_pyfunction!(write_structure, m)?)?;
     m.add_class::<TrajectoryFile>()?;
     Ok(())

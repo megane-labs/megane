@@ -51,8 +51,13 @@ export function summarizeNodeParams(params: PipelineNodeParams): string {
     case "add_bond": {
       const label = BOND_SOURCE_LABELS[params.bondSource];
       if (params.bondSource === "file") return `${label}: ${file(params.bondFileName)}`;
-      if (params.bondSource === "distance" && params.vdwScale !== undefined) {
-        return `${label} ×${fmt(params.vdwScale)}`;
+      if (params.bondSource === "distance") {
+        const parts: string[] = [label];
+        if (params.bondScale !== undefined) parts[0] = `${label} ×${fmt(params.bondScale)}`;
+        const radii = Object.entries(params.bondRadii ?? {});
+        if (radii.length > 0) parts.push(radii.map(([el, r]) => `${el} ${fmt(r)} Å`).join(", "));
+        if (params.metalMetalBonds) parts.push("metal–metal");
+        return parts.join(" · ");
       }
       return label;
     }

@@ -1,5 +1,5 @@
 /**
- * Pure JavaScript VDW bond inference.
+ * Pure JavaScript distance-based bond inference.
  * A deliberate port of the Rust implementation in
  * crates/megane-core/src/bonds.rs that runs entirely in JS — executors are
  * synchronous, so they cannot depend on the async-initialised WASM module.
@@ -7,22 +7,51 @@
  * algorithm change lands in both files in the same commit (bonds.rs carries
  * the matching note).
  *
+ * Two atoms bond when `MIN_BOND_DIST < d <= (r_i + r_j) * scale`, where `r` is
+ * the covalent radius of Cordero et al. 2008 (`COVALENT_RADII`, the same table
+ * as ASE's `ase.data.covalent_radii`) unless the caller overrides it for an
+ * element — and, unless the caller allows metal–metal bonds, the two atoms are
+ * not both metals (`isMetal`). Covalent radii track bond lengths across the
+ * periodic table (bond length / radius sum stays within ~0.85–1.1 from C–H to
+ * Zn–N, Al–C and Au–S), which van der Waals radii do not, so a single scale
+ * fits every element; but they also put the cation–cation contacts of ionic
+ * solids and the neighbours of a bulk metal in range, hence the metal rule.
+ *
  * Uses a cell-list spatial data structure for O(N) performance.
  * Supports periodic boundary conditions (PBC) via minimum-image convention.
  *
  * Hot-path notes:
  * - CSR cell list (two Uint32Arrays) instead of `number[][]` — no per-cell heap allocation.
- * - Per-atom VDW radius precomputed into a Float32Array — no Record lookups in the inner loop.
+ * - Per-atom radius precomputed into a Float32Array — no Record lookups in the inner loop.
  * - Pair-check body inlined; PBC / non-PBC paths specialized into separate loops.
  * - Bond pairs written to a growable Uint32Array — no intermediate `number[]` + `push`.
  */
 
-import { VDW_RADII, DEFAULT_RADIUS } from "../constants";
+import {
+  COVALENT_RADII,
+  DEFAULT_COVALENT_RADIUS,
+  atomicNumberFromSymbol,
+  isMetal,
+} from "../constants";
 import { invert3x3 } from "../pipeline/executors/mathUtils";
 
-export const DEFAULT_VDW_BOND_FACTOR = 0.6;
+/**
+ * Default scale on the covalent-radius sum (bonds.rs `BOND_TOLERANCE`, the
+ * criterion every parser's own bond inference uses too).
+ */
+export const DEFAULT_BOND_SCALE = 1.3;
+/**
+ * Range the editors offer for the scale: 0.8 drops all but compressed bonds,
+ * 2.0 is looser than ASE's GUI (1.5).
+ */
+export const BOND_SCALE_MIN = 0.8;
+export const BOND_SCALE_MAX = 2.0;
 const MIN_BOND_DIST = 0.4;
-/** Smallest cell edge; `planVdwScan` widens it when the cutoffs need it. */
+/**
+ * Smallest cell edge; `planDistanceScan` widens it when the cutoffs need it.
+ * It only affects speed, never which bonds are found (C–C at the default
+ * scale, 1.98 Å, fits in one cell).
+ */
 const BASE_CELL_SIZE = 2.0;
 /** Relative slack on a cutoff-sized cell (bonds.rs `CELL_SLACK`). */
 const CELL_SLACK = 1.001;
@@ -30,17 +59,80 @@ const CELL_SLACK = 1.001;
 const WIDE_ATOM_SHARE = 8;
 
 /**
+ * Per-element bonding-radius overrides in Å, keyed by element symbol
+ * (`{ Al: 1.3 }`). An overridden radius replaces the element's covalent radius
+ * and is still multiplied by the scale like every other radius.
+ */
+export type BondRadii = Readonly<Record<string, number>>;
+
+/** What else, beside the scale, decides which pairs bond. */
+export interface DistanceBondOptions {
+  /** Per-element radius overrides (see {@link BondRadii}). */
+  radii?: BondRadii | null;
+  /** Also bond two metal atoms (off by default, see `isMetal`). */
+  metalMetal?: boolean;
+}
+
+/** True when `r` is usable as a bonding radius (finite and positive). */
+export function isValidBondRadius(r: unknown): r is number {
+  return typeof r === "number" && Number.isFinite(r) && r > 0;
+}
+
+/**
+ * The entries of `overrides` that name a known element with a usable radius,
+ * as `[atomicNumber, radius]` pairs. Unknown symbols and invalid radii are
+ * dropped (see {@link invalidBondRadii}).
+ */
+export function resolveBondRadii(overrides: BondRadii | null | undefined): [number, number][] {
+  const out: [number, number][] = [];
+  if (!overrides) return out;
+  for (const [symbol, r] of Object.entries(overrides)) {
+    const z = atomicNumberFromSymbol(symbol);
+    if (z !== null && isValidBondRadius(r)) out.push([z, r]);
+  }
+  return out;
+}
+
+/** The keys of `overrides` that {@link resolveBondRadii} ignores. */
+export function invalidBondRadii(overrides: BondRadii | null | undefined): string[] {
+  if (!overrides) return [];
+  return Object.entries(overrides)
+    .filter(([symbol, r]) => atomicNumberFromSymbol(symbol) === null || !isValidBondRadius(r))
+    .map(([symbol]) => symbol);
+}
+
+function covalentTable(): Float32Array {
+  const table = new Float32Array(256).fill(DEFAULT_COVALENT_RADIUS);
+  for (const [z, r] of Object.entries(COVALENT_RADII)) table[Number(z)] = r;
+  return table;
+}
+
+const DEFAULT_RADIUS_TABLE = covalentTable();
+
+/**
+ * Bonding radius for every atomic number 0..255: the covalent radius, or the
+ * caller's override for that element. The table without overrides is shared;
+ * treat the result as read-only.
+ */
+export function bondRadiusTable(overrides?: BondRadii | null): Float32Array {
+  const resolved = resolveBondRadii(overrides);
+  if (resolved.length === 0) return DEFAULT_RADIUS_TABLE;
+  const table = DEFAULT_RADIUS_TABLE.slice();
+  for (const [z, r] of resolved) table[z] = r;
+  return table;
+}
+
+/**
  * How the cell-list scan finds every pair within
- * `(vdw_i + vdw_j) * vdwScale` (bonds.rs `ScanPlan`).
+ * `(r_i + r_j) * scale` (bonds.rs `ScanPlan`).
  *
  * The half-shell scan only pairs atoms in the same or adjacent cells, so it is
- * exact only when every cutoff fits in one cell. A fixed 2 Å cell was narrower
- * than the cutoff of carbon (2.04 Å), of every metal, and of everything once
- * the tolerance slider passes ~0.6, so such bonds came and went with the grid
- * origin. The cell is now sized for all but a small minority of *wide* atoms,
- * which instead search `reach` cells along each axis.
+ * exact only when every cutoff fits in one cell. Heavy atoms (K–K 5.3 Å, Cs–Cs
+ * 6.3 Å) and a loosened scale need wider cells than organic matter, so the
+ * cell is sized for all but a small minority of *wide* atoms, which instead
+ * search `reach` cells along each axis.
  */
-export interface VdwScanPlan {
+export interface DistanceScanPlan {
   cellSize: number;
   /** Indices of the wide atoms, ascending. */
   wide: Uint32Array;
@@ -50,19 +142,22 @@ export interface VdwScanPlan {
   reach: number;
 }
 
-function vdwRadiusOf(z: number): number {
-  const r = VDW_RADII[z];
-  return r !== undefined ? r : DEFAULT_RADIUS;
-}
-
-/** Plan the scan of `elements[0..nAtoms)` (see {@link VdwScanPlan}). */
-export function planVdwScan(elements: Uint8Array, nAtoms: number, vdwScale: number): VdwScanPlan {
-  const cutoff = (r: number): number => 2 * r * vdwScale * CELL_SLACK;
+/**
+ * Plan the scan of `elements[0..nAtoms)` (see {@link DistanceScanPlan}) for
+ * radii looked up in `radii` (a {@link bondRadiusTable}).
+ */
+export function planDistanceScan(
+  elements: Uint8Array,
+  nAtoms: number,
+  scale: number,
+  radii: Float32Array = DEFAULT_RADIUS_TABLE,
+): DistanceScanPlan {
+  const cutoff = (r: number): number => 2 * r * scale * CELL_SLACK;
   const counts = new Uint32Array(256);
   for (let i = 0; i < nAtoms; i++) counts[elements[i]]++;
   // Elements present, widest radius first.
   const present: [number, number][] = [];
-  for (let z = 0; z < 256; z++) if (counts[z] > 0) present.push([vdwRadiusOf(z), counts[z]]);
+  for (let z = 0; z < 256; z++) if (counts[z] > 0) present.push([radii[z], counts[z]]);
   present.sort((a, b) => b[0] - a[0]);
 
   // Grow the cell until the atoms it does not fit are a small minority.
@@ -79,7 +174,7 @@ export function planVdwScan(elements: Uint8Array, nAtoms: number, vdwScale: numb
   }
 
   const wideElement = new Uint8Array(256);
-  for (let z = 0; z < 256; z++) wideElement[z] = cutoff(vdwRadiusOf(z)) > cellSize ? 1 : 0;
+  for (let z = 0; z < 256; z++) wideElement[z] = cutoff(radii[z]) > cellSize ? 1 : 0;
   let nWide = 0;
   for (let i = 0; i < nAtoms; i++) nWide += wideElement[elements[i]];
   const wide = new Uint32Array(nWide);
@@ -139,32 +234,41 @@ export function maxDenseCells(nAtoms: number): number {
 }
 
 /**
- * Infer bonds based on van der Waals radii.
- * Two atoms are bonded if:
- *   MIN_BOND_DIST < distance <= (vdw_i + vdw_j) * VDW_BOND_FACTOR
+ * Infer bonds from interatomic distances. Two atoms are bonded if:
+ *   MIN_BOND_DIST < distance <= (r_i + r_j) * scale
+ * with `r` the covalent radius, or the override in `options.radii` for that
+ * element, and they are not both metals unless `options.metalMetal`. A scale
+ * that is not finite and positive finds no bonds.
  *
  * When a periodic box is provided, uses minimum-image convention
  * so bonds across cell boundaries are correctly detected.
  */
-export function inferBondsVdwJS(
+export function inferBondsDistanceJS(
   positions: Float32Array,
   elements: Uint8Array,
   nAtoms: number,
-  vdwScale: number = DEFAULT_VDW_BOND_FACTOR,
+  scale: number = DEFAULT_BOND_SCALE,
   box: Float32Array | null = null,
+  options: DistanceBondOptions = {},
 ): Uint32Array {
-  if (nAtoms < 2) return new Uint32Array(0);
+  if (nAtoms < 2 || !(scale > 0) || !Number.isFinite(scale)) return new Uint32Array(0);
 
   const hasBox = box !== null && box.some((v) => v !== 0);
   const boxInv = hasBox ? invert3x3(box!) : null;
   const usePbc = hasBox && boxInv !== null;
 
-  // Precompute per-atom VDW radius — replaces the per-pair Record lookup.
-  const radii = new Float32Array(nAtoms);
+  // Precompute per-atom radius — replaces the per-pair Record lookup — and
+  // whether the atom is a metal the metal rule applies to (a pair bonds only
+  // when `atomMetal[i] & atomMetal[j]` is 0).
+  const table = bondRadiusTable(options.radii);
+  const atomRadii = new Float32Array(nAtoms);
+  const atomMetal = new Uint8Array(nAtoms);
+  const metalRule = options.metalMetal !== true;
   for (let i = 0; i < nAtoms; i++) {
-    radii[i] = vdwRadiusOf(elements[i]);
+    atomRadii[i] = table[elements[i]];
+    if (metalRule && isMetal(elements[i])) atomMetal[i] = 1;
   }
-  const plan = planVdwScan(elements, nAtoms, vdwScale);
+  const plan = planDistanceScan(elements, nAtoms, scale, table);
   const cellSize = plan.cellSize;
 
   let nx: number, ny: number, nz: number;
@@ -216,11 +320,12 @@ export function inferBondsVdwJS(
     ny = Math.max(1, Math.floor((maxY - minY) / cellSize) + 1);
     nz = Math.max(1, Math.floor((maxZ - minZ) / cellSize) + 1);
     if (nx * ny * nz > maxDenseCells(nAtoms)) {
-      return sparseBondsVdw(
+      return sparseBondsDistance(
         positions,
-        radii,
+        atomRadii,
+        atomMetal,
         nAtoms,
-        vdwScale,
+        scale,
         plan,
         [minX, minY, minZ],
         [nx, ny, nz],
@@ -388,7 +493,8 @@ export function inferBondsVdwJS(
         const pix = pbcPositions[ix3];
         const piy = pbcPositions[ix3 + 1];
         const piz = pbcPositions[ix3 + 2];
-        const ri = radii[i];
+        const ri = atomRadii[i];
+        const mi = atomMetal[i];
         for (let j = i + 1; j < nAtoms; j++) {
           const jx3 = j * 3;
           let dx = pbcPositions[jx3] - pix;
@@ -404,8 +510,8 @@ export function inferBondsVdwJS(
           dy = b1 * sx + b4 * sy + b7 * sz;
           dz = b2 * sx + b5 * sy + b8 * sz;
           const distSq = dx * dx + dy * dy + dz * dz;
-          const th = (ri + radii[j]) * vdwScale;
-          if (distSq > minDistSq && distSq <= th * th) {
+          const th = (ri + atomRadii[j]) * scale;
+          if (distSq > minDistSq && distSq <= th * th && (mi & atomMetal[j]) === 0) {
             pushBond(i, j);
           }
         }
@@ -428,7 +534,8 @@ export function inferBondsVdwJS(
             const pix = pbcPositions[ix3];
             const piy = pbcPositions[ix3 + 1];
             const piz = pbcPositions[ix3 + 2];
-            const ri = radii[i];
+            const ri = atomRadii[i];
+            const mi = atomMetal[i];
             for (let b2i = a + 1; b2i < aEnd; b2i++) {
               const j = cellAtoms[b2i];
               const jx3 = j * 3;
@@ -436,8 +543,8 @@ export function inferBondsVdwJS(
               const dy = pbcPositions[jx3 + 1] - piy;
               const dz = pbcPositions[jx3 + 2] - piz;
               const distSq = dx * dx + dy * dy + dz * dz;
-              const th = (ri + radii[j]) * vdwScale;
-              if (distSq > minDistSq && distSq <= th * th) {
+              const th = (ri + atomRadii[j]) * scale;
+              if (distSq > minDistSq && distSq <= th * th && (mi & atomMetal[j]) === 0) {
                 if (i < j) pushBond(i, j);
                 else pushBond(j, i);
               }
@@ -498,7 +605,8 @@ export function inferBondsVdwJS(
               const pix = pbcPositions[ix3];
               const piy = pbcPositions[ix3 + 1];
               const piz = pbcPositions[ix3 + 2];
-              const ri = radii[i];
+              const ri = atomRadii[i];
+              const mi = atomMetal[i];
               for (let bb = bStart; bb < bEnd; bb++) {
                 const j = cellAtoms[bb];
                 const jx3 = j * 3;
@@ -506,8 +614,8 @@ export function inferBondsVdwJS(
                 const dy = pbcPositions[jx3 + 1] + shiftY - piy;
                 const dz = pbcPositions[jx3 + 2] + shiftZ - piz;
                 const distSq = dx * dx + dy * dy + dz * dz;
-                const th = (ri + radii[j]) * vdwScale;
-                if (distSq > minDistSq && distSq <= th * th) {
+                const th = (ri + atomRadii[j]) * scale;
+                if (distSq > minDistSq && distSq <= th * th && (mi & atomMetal[j]) === 0) {
                   if (i < j) pushBond(i, j);
                   else pushBond(j, i);
                 }
@@ -532,7 +640,8 @@ export function inferBondsVdwJS(
             const pix = positions[ix3];
             const piy = positions[ix3 + 1];
             const piz = positions[ix3 + 2];
-            const ri = radii[i];
+            const ri = atomRadii[i];
+            const mi = atomMetal[i];
             for (let b2i = a + 1; b2i < aEnd; b2i++) {
               const j = cellAtoms[b2i];
               const jx3 = j * 3;
@@ -540,8 +649,8 @@ export function inferBondsVdwJS(
               const dy = positions[jx3 + 1] - piy;
               const dz = positions[jx3 + 2] - piz;
               const distSq = dx * dx + dy * dy + dz * dz;
-              const th = (ri + radii[j]) * vdwScale;
-              if (distSq > minDistSq && distSq <= th * th) {
+              const th = (ri + atomRadii[j]) * scale;
+              if (distSq > minDistSq && distSq <= th * th && (mi & atomMetal[j]) === 0) {
                 if (i < j) pushBond(i, j);
                 else pushBond(j, i);
               }
@@ -562,7 +671,8 @@ export function inferBondsVdwJS(
               const pix = positions[ix3];
               const piy = positions[ix3 + 1];
               const piz = positions[ix3 + 2];
-              const ri = radii[i];
+              const ri = atomRadii[i];
+              const mi = atomMetal[i];
               for (let bb = bStart; bb < bEnd; bb++) {
                 const j = cellAtoms[bb];
                 const jx3 = j * 3;
@@ -570,8 +680,8 @@ export function inferBondsVdwJS(
                 const dy = positions[jx3 + 1] - piy;
                 const dz = positions[jx3 + 2] - piz;
                 const distSq = dx * dx + dy * dy + dz * dz;
-                const th = (ri + radii[j]) * vdwScale;
-                if (distSq > minDistSq && distSq <= th * th) {
+                const th = (ri + atomRadii[j]) * scale;
+                if (distSq > minDistSq && distSq <= th * th && (mi & atomMetal[j]) === 0) {
                   if (i < j) pushBond(i, j);
                   else pushBond(j, i);
                 }
@@ -600,7 +710,8 @@ export function inferBondsVdwJS(
       const pix = pbcPositions[i * 3];
       const piy = pbcPositions[i * 3 + 1];
       const piz = pbcPositions[i * 3 + 2];
-      const ri = radii[i];
+      const ri = atomRadii[i];
+      const mi = atomMetal[i];
       for (let o = 0; o < nFar; o++) {
         let jx = ix + far[o * 3];
         let jy = iy + far[o * 3 + 1];
@@ -629,8 +740,8 @@ export function inferBondsVdwJS(
           const dy = pbcPositions[j * 3 + 1] + shiftY - piy;
           const dz = pbcPositions[j * 3 + 2] + shiftZ - piz;
           const distSq = dx * dx + dy * dy + dz * dz;
-          const th = (ri + radii[j]) * vdwScale;
-          if (distSq > minDistSq && distSq <= th * th) {
+          const th = (ri + atomRadii[j]) * scale;
+          if (distSq > minDistSq && distSq <= th * th && (mi & atomMetal[j]) === 0) {
             if (i < j) pushBond(i, j);
             else pushBond(j, i);
           }
@@ -664,12 +775,13 @@ function planeSpacings(box: Float32Array): [number, number, number] {
  * each half-shell neighbor), so it finds the same bonds in the same order;
  * neighbor cells are found by binary search.
  */
-function sparseBondsVdw(
+function sparseBondsDistance(
   positions: Float32Array,
   radii: Float32Array,
+  metal: Uint8Array,
   nAtoms: number,
-  vdwScale: number,
-  plan: VdwScanPlan,
+  scale: number,
+  plan: DistanceScanPlan,
   origin: [number, number, number],
   gridDims: [number, number, number],
 ): Uint32Array {
@@ -727,8 +839,8 @@ function sparseBondsVdw(
     const dy = positions[j * 3 + 1] - positions[i * 3 + 1];
     const dz = positions[j * 3 + 2] - positions[i * 3 + 2];
     const distSq = dx * dx + dy * dy + dz * dz;
-    const th = (radii[i] + radii[j]) * vdwScale;
-    if (distSq <= minDistSq || distSq > th * th) return;
+    const th = (radii[i] + radii[j]) * scale;
+    if (distSq <= minDistSq || distSq > th * th || (metal[i] & metal[j]) !== 0) return;
     if (len + 2 > out.length) {
       const grown = new Uint32Array(out.length * 2);
       grown.set(out);

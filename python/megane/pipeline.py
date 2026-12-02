@@ -31,6 +31,9 @@ Example::
 
 from __future__ import annotations
 
+import math
+import warnings
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -547,19 +550,64 @@ class Representation(PipelineNode):
         self.mode = mode
 
 
+#: Default distance-bond threshold scale (``DEFAULT_BOND_SCALE`` in
+#: ``src/parsers/inferBondsJS.ts``).
+DEFAULT_BOND_SCALE = 1.3
+#: The van der Waals factor distance bonds used before covalent radii.
+_LEGACY_VDW_BOND_FACTOR = 0.6
+
+
+def _bond_scale_from_vdw_scale(vdw_scale: float) -> float:
+    """Convert a legacy vdW ``vdw_scale`` to a covalent ``bond_scale``.
+
+    Keeps how far it loosened or tightened the old default (0.6), exactly as
+    the viewer migrates a saved ``vdwScale``.
+    """
+    # Half-up to two decimals, as JavaScript's Math.round (Python's round()
+    # would give 1.62 for 0.75, the viewer 1.63).
+    return math.floor(vdw_scale / _LEGACY_VDW_BOND_FACTOR * DEFAULT_BOND_SCALE * 100 + 0.5) / 100
+
+
+def _normalize_bond_radii(bond_radii: Mapping[str, float]) -> dict[str, float]:
+    """Canonical-case element symbols mapped to positive finite radii."""
+    out: dict[str, float] = {}
+    for symbol, radius in bond_radii.items():
+        sym = str(symbol).strip()
+        if not sym or not sym.isalpha() or len(sym) > 3:
+            raise ValueError(f"bond_radii: {symbol!r} is not an element symbol")
+        r = float(radius)
+        if not math.isfinite(r) or r <= 0:
+            raise ValueError(f"bond_radii: radius of {sym} must be positive, got {radius!r}")
+        out[sym[0].upper() + sym[1:].lower()] = r
+    return out
+
+
 class AddBonds(PipelineNode):
     """Compute and display bonds.
 
+    Distance inference bonds two atoms when their distance is at most
+    ``(r_i + r_j) * bond_scale``, where ``r`` is the covalent radius of Cordero
+    et al. 2008 (the same table as ``ase.data.covalent_radii``) unless
+    *bond_radii* overrides it, and never bonds two metal atoms unless
+    *metal_metal_bonds* is set.
+
     Args:
-        source: ``"distance"`` for VDW-based inference,
+        source: ``"distance"`` for distance-based inference,
                 ``"structure"`` (alias ``"file"``) to use bonds from the
                 loaded structure file.
         top: Path to a topology file (GROMACS ``.top`` or CHARMM/NAMD ``.psf``).
              When provided, *source* is ignored and bonds are read from the
              topology.
-        vdw_scale: Threshold scale for distance inference: two atoms bond
-             when their distance is at most ``(vdw_i + vdw_j) * vdw_scale``.
-             ``None`` (the default) uses the viewer's default (0.6).
+        bond_scale: Threshold scale for distance inference. ``None`` (the
+             default) uses the viewer's default, 1.3.
+        bond_radii: Per-element bonding radii in Å keyed by element symbol,
+             e.g. ``{"Al": 1.3}``, replacing that element's covalent radius.
+        metal_metal_bonds: Also bond two metal atoms by distance. Off by
+             default: covalent radii put the cation–cation contacts of ionic
+             solids (Na–Na in NaCl, Ti–Ti in TiO2) and the neighbours of a bulk
+             metal within bonding range.
+        vdw_scale: Deprecated. The old van der Waals threshold (default 0.6);
+             converted to ``bond_scale = vdw_scale / 0.6 * 1.3``.
 
     Ports:
         inp.particle — atom data
@@ -575,12 +623,28 @@ class AddBonds(PipelineNode):
         *,
         source: Literal["distance", "structure", "file"] = "distance",
         top: str | None = None,
+        bond_scale: float | None = None,
+        bond_radii: Mapping[str, float] | None = None,
+        metal_metal_bonds: bool = False,
         vdw_scale: float | None = None,
     ) -> None:
         super().__init__()
+        if vdw_scale is not None:
+            warnings.warn(
+                "AddBonds(vdw_scale=...) is deprecated: distance bonds now use covalent "
+                "radii; pass bond_scale (default 1.3) instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            if bond_scale is None:
+                bond_scale = _bond_scale_from_vdw_scale(vdw_scale)
+        if bond_scale is not None and not (math.isfinite(bond_scale) and bond_scale > 0):
+            raise ValueError(f"bond_scale must be positive, got {bond_scale!r}")
         self.source = "structure" if source == "file" else source
         self.top = top
-        self.vdw_scale = vdw_scale
+        self.bond_scale = bond_scale
+        self.bond_radii = _normalize_bond_radii(bond_radii or {})
+        self.metal_metal_bonds = metal_metal_bonds
 
 
 class AddLabels(PipelineNode):
@@ -1051,10 +1115,25 @@ class Pipeline:
             return BoundaryCompletion(mode=nd.get("mode", "neighbors"))
         elif ntype == "add_bond":
             bond_source = nd.get("bondSource", "distance")
-            vdw_scale = nd.get("vdwScale")
+            bond_scale = nd.get("bondScale")
+            legacy_vdw_scale = nd.get("vdwScale")
+            if bond_scale is None and isinstance(legacy_vdw_scale, (int, float)) and legacy_vdw_scale > 0:
+                bond_scale = _bond_scale_from_vdw_scale(legacy_vdw_scale)
+            bond_radii = nd.get("bondRadii") or None
+            metal_metal_bonds = bool(nd.get("metalMetalBonds", False))
             if bond_source == "file":
-                return AddBonds(top=nd.get("bondFileName", ""), vdw_scale=vdw_scale)
-            return AddBonds(source=bond_source, vdw_scale=vdw_scale)
+                return AddBonds(
+                    top=nd.get("bondFileName", ""),
+                    bond_scale=bond_scale,
+                    bond_radii=bond_radii,
+                    metal_metal_bonds=metal_metal_bonds,
+                )
+            return AddBonds(
+                source=bond_source,
+                bond_scale=bond_scale,
+                bond_radii=bond_radii,
+                metal_metal_bonds=metal_metal_bonds,
+            )
         elif ntype == "label_generator":
             return AddLabels(source=nd.get("source", "element"))
         elif ntype == "coordination_generator":
@@ -1279,8 +1358,12 @@ class Pipeline:
                 base["bondFileData"] = self._parse_top_bonds(node)
             else:
                 base["bondSource"] = node.source
-            if node.vdw_scale is not None:
-                base["vdwScale"] = node.vdw_scale
+            if node.bond_scale is not None:
+                base["bondScale"] = node.bond_scale
+            if node.bond_radii:
+                base["bondRadii"] = dict(node.bond_radii)
+            if node.metal_metal_bonds:
+                base["metalMetalBonds"] = True
         elif isinstance(node, AddLabels):
             base["source"] = node.source
         elif isinstance(node, AddCoordination):
@@ -1453,7 +1536,7 @@ def view(
         bonds: Bond detection method. ``"auto"`` (default) picks per format —
             ``"structure"`` for formats that embed bonds (PDB, MOL/SDF, LAMMPS
             data, CML, ...), ``"distance"`` otherwise — matching the webapp's
-            load path. ``"distance"`` forces VDW-radius inference,
+            load path. ``"distance"`` forces covalent-radius distance inference,
             ``"structure"`` (alias ``"file"``) reads bonds from the loaded
             structure file, ``None`` disables bonds.
         perspective: Use perspective projection instead of orthographic.
@@ -1522,7 +1605,7 @@ def view_traj(
         bonds: Bond detection method. ``"auto"`` (default) picks per format —
             ``"structure"`` for formats that embed bonds (PDB, MOL/SDF, LAMMPS
             data, CML, ...), ``"distance"`` otherwise — matching the webapp's
-            load path. ``"distance"`` forces VDW-radius inference and is
+            load path. ``"distance"`` forces covalent-radius distance inference and is
             recomputed per frame during trajectory playback, ``"structure"``
             (alias ``"file"``) reads bonds once from the loaded structure
             file, ``None`` disables bonds.
@@ -1638,7 +1721,7 @@ def build_pipeline(
         bonds: Bond detection method. ``"auto"`` (default) picks per format —
             ``"structure"`` for formats that embed bonds (PDB, MOL/SDF, LAMMPS
             data, CML, ...), ``"distance"`` otherwise — matching the webapp's
-            load path. ``"distance"`` forces VDW-radius inference,
+            load path. ``"distance"`` forces covalent-radius distance inference,
             ``"structure"`` (alias ``"file"``) reads bonds from the loaded
             structure file, ``None`` disables bonds. Ignored when *top* is
             provided.

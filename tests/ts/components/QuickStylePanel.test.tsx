@@ -133,9 +133,9 @@ describe("QuickStylePanel", () => {
       } as AddBondParams);
     });
     fireEvent.change(screen.getByTestId("quick-style-bond-tolerance"), {
-      target: { value: "0.8" },
+      target: { value: "1.5" },
     });
-    expect(node<AddBondParams>(store, "addbond-1")?.vdwScale).toBe(0.8);
+    expect(node<AddBondParams>(store, "addbond-1")?.bondScale).toBe(1.5);
   });
 
   it("adds polyhedra, edits them, and says why none are drawn", () => {

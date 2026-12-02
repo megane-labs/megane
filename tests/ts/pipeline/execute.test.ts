@@ -580,9 +580,9 @@ describe("executePipeline", () => {
         expect(Array.from(viewportState.bonds[0].bondIndices)).toEqual([0, 1]);
       });
 
-      it("infers with the node's vdwScale, like the 'distance' source", () => {
-        // (1.7 + 1.7) × 0.3 = 1.02 Å < 1.5 Å: too tight for the C–C pair.
-        const { nodes, edges } = graph({ vdwScale: 0.3 });
+      it("infers with the node's bondScale, like the 'distance' source", () => {
+        // (0.76 + 0.76) × 0.9 = 1.37 Å < 1.5 Å: too tight for the C–C pair.
+        const { nodes, edges } = graph({ bondScale: 0.9 });
         const { viewportState, nodeErrors } = executePipeline(nodes, edges, {
           snapshot: noConect,
         });

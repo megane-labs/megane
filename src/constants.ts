@@ -250,10 +250,13 @@ export const DEFAULT_RADIUS = 1.5;
 
 /**
  * Covalent radii in Angstroms (Cordero et al. 2008, "Covalent radii revisited",
- * Dalton Trans., 2832-2838). Used for VESTA-style automatic polyhedra cutoff
- * detection: per-pair cutoff = (r_cov[center] + r_cov[ligand]) × tolerance.
+ * Dalton Trans., 2832-2838) — the same values as ASE's `ase.data.covalent_radii`
+ * for Z 1-96. Used for distance-based bond inference (the Add Bond node's
+ * "distance" source: bond when d ≤ (r_cov[i] + r_cov[j]) × scale) and for
+ * VESTA-style automatic polyhedra cutoff detection.
  *
- * Stays consistent with the smaller table in `crates/megane-core/src/atomic.rs`.
+ * `covalent_radius` in `crates/megane-core/src/atomic.rs` holds the same table
+ * (pinned by a unit test on each side) — change both together.
  */
 export const COVALENT_RADII: Record<number, number> = {
   1: 0.31,
@@ -359,6 +362,29 @@ export const DEFAULT_COVALENT_RADIUS = 0.77;
 
 export function getCovalentRadius(atomicNum: number): number {
   return COVALENT_RADII[atomicNum] ?? DEFAULT_COVALENT_RADIUS;
+}
+
+/**
+ * Whether `atomicNum` is a metal for distance-based bond inference: the alkali
+ * and alkaline-earth metals, every transition, lanthanide and actinide
+ * element, and Al, Ga, In, Sn, Tl, Pb, Bi and Po — not the metalloids (B, Si,
+ * Ge, As, Sb, Te). By default two metal atoms are never bonded by distance:
+ * covalent radii put the cation–cation contacts of ionic solids (Na–Na in
+ * NaCl, Ti–Ti in TiO2, Al–Al in Al2O3) and every neighbour of a bulk metal
+ * within bonding range. Not the same set as {@link METAL_LIKE_Z} (polyhedron
+ * centers, which include B and Si). `is_metal` in
+ * `crates/megane-core/src/atomic.rs` is the same set.
+ */
+export function isMetal(atomicNum: number): boolean {
+  const z = atomicNum;
+  return (
+    (z >= 3 && z <= 4) ||
+    (z >= 11 && z <= 13) ||
+    (z >= 19 && z <= 31) ||
+    (z >= 37 && z <= 50) ||
+    (z >= 55 && z <= 84) ||
+    (z >= 87 && z <= 118)
+  );
 }
 
 /**
@@ -817,6 +843,17 @@ export const ATOMIC_MASSES: Record<number, number> = {
 
 export function getElementSymbol(atomicNum: number): string {
   return ELEMENT_SYMBOLS[atomicNum] ?? `#${atomicNum}`;
+}
+
+const SYMBOL_TO_ATOMIC_NUMBER: ReadonlyMap<string, number> = new Map(
+  Object.entries(ELEMENT_SYMBOLS).map(([z, symbol]) => [symbol, Number(z)]),
+);
+
+/** Atomic number for an element symbol (case-insensitive, trimmed), or null. */
+export function atomicNumberFromSymbol(symbol: string): number | null {
+  const s = symbol.trim();
+  if (!s) return null;
+  return SYMBOL_TO_ATOMIC_NUMBER.get(s[0].toUpperCase() + s.slice(1).toLowerCase()) ?? null;
 }
 
 export function getAtomicMass(atomicNum: number): number {

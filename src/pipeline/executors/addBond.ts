@@ -6,8 +6,11 @@ import type {
   PeriodicBondTopologyData,
   PeriodicImageMap,
 } from "../types";
-import { inferBondsVdwJS, DEFAULT_VDW_BOND_FACTOR } from "../../parsers/inferBondsJS";
-import { DEFAULT_RADIUS, VDW_RADII } from "../../constants";
+import {
+  inferBondsDistanceJS,
+  bondRadiusTable,
+  DEFAULT_BOND_SCALE,
+} from "../../parsers/inferBondsJS";
 import { invert3x3 } from "./mathUtils";
 import { positionsWithPeriodicImages } from "../../logic/periodicImages";
 import { collectDisplaySites, displaySiteKey, type DisplaySite } from "./displaySites";
@@ -60,22 +63,45 @@ function topologyFromPairs(
   return { bondIndices, targetLatticeShifts, bondOrders };
 }
 
+/** The Add Bond params that decide which atoms bond by distance. */
+export type DistanceBondParams = Pick<AddBondParams, "bondScale" | "bondRadii" | "metalMetalBonds">;
+
+/** Pairs of `[0, nAtoms)` bonded by distance under `params` (see `inferBondsDistanceJS`). */
+function inferDistancePairs(
+  positions: Float32Array,
+  elements: Uint8Array,
+  nAtoms: number,
+  box: Float32Array | null,
+  params: DistanceBondParams,
+): Uint32Array {
+  return inferBondsDistanceJS(
+    positions,
+    elements,
+    nAtoms,
+    params.bondScale ?? DEFAULT_BOND_SCALE,
+    box,
+    { radii: params.bondRadii, metalMetal: params.metalMetalBonds },
+  );
+}
+
 /**
  * Infer a periodic bond topology without moving structural coordinates.
  * Multiple valid images of the same atom pair remain distinct topology edges.
  */
 function inferDistancePeriodicTopology(
   particle: ParticleData,
-  vdwScale: number,
+  params: DistanceBondParams,
 ): PeriodicBondTopologyData {
   const snapshot = particle.source;
-  const pairs = inferBondsVdwJS(
+  const pairs = inferDistancePairs(
     snapshot.positions,
     snapshot.elements,
     snapshot.nAtoms,
-    vdwScale,
     snapshot.box,
+    params,
   );
+  const scale = params.bondScale ?? DEFAULT_BOND_SCALE;
+  const radii = bondRadiusTable(params.bondRadii);
   const box = snapshot.box;
   const inverse = box && box.some((value) => value !== 0) ? invert3x3(box) : null;
   if (!box || !inverse) return topologyFromPairs(pairs, null, particle);
@@ -89,9 +115,7 @@ function inferDistancePeriodicTopology(
     const dx = snapshot.positions[target * 3] - snapshot.positions[source * 3];
     const dy = snapshot.positions[target * 3 + 1] - snapshot.positions[source * 3 + 1];
     const dz = snapshot.positions[target * 3 + 2] - snapshot.positions[source * 3 + 2];
-    const sourceRadius = VDW_RADII[snapshot.elements[source]] ?? DEFAULT_RADIUS;
-    const targetRadius = VDW_RADII[snapshot.elements[target]] ?? DEFAULT_RADIUS;
-    const cutoff = (sourceRadius + targetRadius) * vdwScale;
+    const cutoff = (radii[snapshot.elements[source]] + radii[snapshot.elements[target]]) * scale;
     for (const [, , , a, b, c] of periodicDisplacementsWithinCutoff(
       dx,
       dy,
@@ -454,15 +478,9 @@ export function computeFrameDistanceBonds(
   elements: Uint8Array,
   nAtoms: number,
   box: Float32Array | null,
-  vdwScale?: number,
+  params: DistanceBondParams = {},
 ): PbcBondResult {
-  const pairs = inferBondsVdwJS(
-    framePositions,
-    elements,
-    nAtoms,
-    vdwScale ?? DEFAULT_VDW_BOND_FACTOR,
-    box,
-  );
+  const pairs = inferDistancePairs(framePositions, elements, nAtoms, box, params);
   return processPbcBonds(pairs, null, framePositions, elements, nAtoms, box);
 }
 
@@ -514,13 +532,11 @@ export function executeAddBond(
   } else if (params.bondSource === "structure" && snapshot.nBonds > 0) {
     // The file declares no bonds (a PDB without CONECT records): every bond
     // the snapshot carries was inferred by the parser, so infer them here the
-    // way the "distance" source does — with this node's vdwScale and across
-    // periodic boundaries. A structure carrying no bonds at all stays bondless:
-    // edit ops assert their bond set, so deleting every bond must stick.
-    topology = inferDistancePeriodicTopology(
-      particleData,
-      params.vdwScale ?? DEFAULT_VDW_BOND_FACTOR,
-    );
+    // way the "distance" source does — with this node's scale, radii and
+    // metal rule, and across periodic boundaries. A structure carrying no
+    // bonds at all stays bondless: edit ops assert their bond set, so deleting
+    // every bond must stick.
+    topology = inferDistancePeriodicTopology(particleData, params);
   } else if (params.bondSource === "file") {
     const raw = params.bondFileData;
     if (raw && raw.length >= 2) {
@@ -533,10 +549,7 @@ export function executeAddBond(
       topology = topologyFromPairs(new Uint32Array(validPairs), null, particleData);
     }
   } else if (params.bondSource === "distance") {
-    topology = inferDistancePeriodicTopology(
-      particleData,
-      params.vdwScale ?? DEFAULT_VDW_BOND_FACTOR,
-    );
+    topology = inferDistancePeriodicTopology(particleData, params);
   }
 
   if (!topology || topology.bondIndices.length === 0) return outputs;

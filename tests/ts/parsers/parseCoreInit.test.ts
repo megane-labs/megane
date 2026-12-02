@@ -18,7 +18,7 @@ const { init, wasmMock } = vi.hoisted(() => {
     "parse_lammpstrj_structure parse_xtc_file parse_dcd_file parse_netcdf_file " +
     "parse_lammpstrj_file parse_structure_prefix parse_structure_bytes parse_traj_frame0 decode_trajectory_frame0 " +
     "XtcDecoder XtcIndexer TextFrameIndexer decode_text_frame BinaryFrameLayout netcdf_timestep TrajFileIndexer " +
-    "LammpstrjDecoder StructureFrameDecoder infer_bonds_vdw parse_top_bonds " +
+    "LammpstrjDecoder StructureFrameDecoder infer_bonds_distance parse_top_bonds " +
     "parse_top_bonds_with_includes parse_psf_bonds parse_pdb_bonds extract_labels " +
     "write_structure"
   ).split(" ");

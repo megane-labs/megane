@@ -391,16 +391,16 @@ describe("applyQuickStyle — bonds, labels and existing node params", () => {
           : n,
       ),
     };
-    expect(readQuickStyle(distance.nodes, distance.edges).style.bondTolerance).toBe(0.6);
-    const g1 = apply(distance, { bondTolerance: 0.8 });
-    expect(params<AddBondParams>(g1, "addbond-1").vdwScale).toBe(0.8);
+    expect(readQuickStyle(distance.nodes, distance.edges).style.bondTolerance).toBe(1.3);
+    const g1 = apply(distance, { bondTolerance: 1.5 });
+    expect(params<AddBondParams>(g1, "addbond-1").bondScale).toBe(1.5);
     // With bond width also styled the tolerance still reaches add_bond.
-    const g2 = apply(g1, { bondScale: 2, bondTolerance: 0.7 });
-    expect(params<AddBondParams>(g2, "addbond-1").vdwScale).toBe(0.7);
-    expect(readQuickStyle(g2.nodes, g2.edges).style.bondTolerance).toBe(0.7);
+    const g2 = apply(g1, { bondScale: 2, bondTolerance: 1.2 });
+    expect(params<AddBondParams>(g2, "addbond-1").bondScale).toBe(1.2);
+    expect(readQuickStyle(g2.nodes, g2.edges).style.bondTolerance).toBe(1.2);
 
     const structure = apply(base(), { bondTolerance: 0.9 });
-    expect(params<AddBondParams>(structure, "addbond-1").vdwScale).toBeUndefined();
+    expect(params<AddBondParams>(structure, "addbond-1").bondScale).toBeUndefined();
   });
 
   it("adds a label generator reading the styled stream", () => {

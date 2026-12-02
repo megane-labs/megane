@@ -7,6 +7,26 @@ import type { Node, Edge } from "@xyflow/react";
 import type { PipelineNodeData } from "./execute";
 import type { SerializedPipeline, PipelineNodeType } from "./types";
 import { defaultParams, NODE_PORTS } from "./types";
+import { DEFAULT_BOND_SCALE } from "../parsers/inferBondsJS";
+
+/** The vdW-radius factor distance bonds used before covalent radii. */
+const LEGACY_VDW_BOND_FACTOR = 0.6;
+
+/**
+ * Add Bond's distance threshold used to scale van der Waals radii
+ * (`vdwScale`, default 0.6) and now scales covalent radii (`bondScale`,
+ * default 1.3). A saved `vdwScale` keeps how far it loosened or tightened the
+ * old default: it becomes `bondScale = vdwScale / 0.6 × 1.3`, rounded to two
+ * decimals, unless the node also carries a `bondScale`. Mutates `fields`.
+ */
+export function migrateLegacyVdwScale(fields: Record<string, unknown>): void {
+  if (!("vdwScale" in fields)) return;
+  const legacy = fields.vdwScale;
+  delete fields.vdwScale;
+  if (fields.bondScale !== undefined) return;
+  if (typeof legacy !== "number" || !Number.isFinite(legacy) || legacy <= 0) return;
+  fields.bondScale = Math.round((legacy / LEGACY_VDW_BOND_FACTOR) * DEFAULT_BOND_SCALE * 100) / 100;
+}
 
 // Derive the valid node types from the authoritative NODE_PORTS record so this
 // set can never drift out of sync with the node types the app supports. (A
@@ -125,6 +145,7 @@ export function deserializePipeline(json: SerializedPipeline): {
       delete legacy.cutoffTolerance;
       delete legacy.boundaryMode;
     }
+    if (nodeType === "add_bond") migrateLegacyVdwScale(paramFields as Record<string, unknown>);
     const params = { ...defaults, ...paramFields, type: nodeType } as typeof defaults;
 
     return {

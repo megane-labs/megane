@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import type { RefObject } from "react";
 import type { Node } from "@xyflow/react";
-import { computeFrameDistanceBonds } from "../pipeline/executors/addBond";
+import { computeFrameDistanceBonds, type DistanceBondParams } from "../pipeline/executors/addBond";
 import type { PipelineNodeData } from "../pipeline/execute";
 import type { AddBondParams } from "../pipeline/types";
 import type { Frame, Snapshot } from "../types";
@@ -26,14 +26,19 @@ export function hasDistanceBondNode(nodes: ReadonlyArray<Node<PipelineNodeData>>
   );
 }
 
-/** VDW scale of the active distance-bond node (undefined → executor default). */
-export function distanceBondVdwScale(
+/**
+ * Params of the active distance-bond node — its scale, per-element radii and
+ * metal rule (undefined → executor defaults). This is the node's own params
+ * object, so the reference only changes when the node does and the function
+ * is safe to use as a store selector.
+ */
+export function distanceBondParams(
   nodes: ReadonlyArray<Node<PipelineNodeData>>,
-): number | undefined {
+): DistanceBondParams | undefined {
   const node = nodes.find(
     (n) => n.type === "add_bond" && (n.data.params as AddBondParams).bondSource === "distance",
   );
-  return node ? (node.data.params as AddBondParams).vdwScale : undefined;
+  return node ? (node.data.params as AddBondParams) : undefined;
 }
 
 /**
@@ -47,10 +52,10 @@ export function useFrameDistanceBonds(options: {
   snapshot: Snapshot | null;
   frame: Frame | null;
   enabled: boolean;
-  vdwScale: number | undefined;
+  bondParams: DistanceBondParams | undefined;
   onBondCount?: (nBonds: number) => void;
 }): void {
-  const { rendererRef, snapshot, frame, enabled, vdwScale, onBondCount } = options;
+  const { rendererRef, snapshot, frame, enabled, bondParams, onBondCount } = options;
   useEffect(() => {
     if (!enabled || !snapshot || !frame) return;
     const renderer = rendererRef.current;
@@ -67,7 +72,7 @@ export function useFrameDistanceBonds(options: {
       elements,
       nAtoms,
       frame.box ?? snapshot.box,
-      vdwScale,
+      bondParams,
     );
     // With no cell-crossing bond the result carries no atom arrays and the
     // renderer falls back to the snapshot's, which a heterogeneous frame does
@@ -84,5 +89,5 @@ export function useFrameDistanceBonds(options: {
       result.ghostSourceIndices ?? null,
     );
     onBondCount?.(result.nBonds);
-  }, [enabled, snapshot, frame, vdwScale, rendererRef, onBondCount]);
+  }, [enabled, snapshot, frame, bondParams, rendererRef, onBondCount]);
 }

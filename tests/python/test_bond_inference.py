@@ -8,6 +8,7 @@ the first frame and absent at the last frame of ``bond_change.traj``.
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from megane import megane_parser
 from megane.parsers.traj import load_traj
@@ -15,8 +16,8 @@ from megane.parsers.traj import load_traj
 FIXTURES = Path(__file__).parent.parent / "fixtures"
 
 
-def _bond_set(elements: np.ndarray, positions: np.ndarray) -> set[tuple[int, int]]:
-    bonds = megane_parser.infer_bonds_vdw(elements, positions)
+def _bond_set(elements: np.ndarray, positions: np.ndarray, **kwargs) -> set[tuple[int, int]]:
+    bonds = megane_parser.infer_bonds_distance(elements, positions, **kwargs)
     return {(int(a), int(b)) for a, b in bonds}
 
 
@@ -50,3 +51,26 @@ def test_bonds_monotonic_break():
     # Once the bond breaks, it stays broken for subsequent frames.
     broken_at = had_bond.index(False)
     assert all(b is False for b in had_bond[broken_at:])
+
+
+def test_covalent_radius_criterion_options():
+    """Al–C at 1.96 Å bonds at the default criterion (cutoff (1.21 + 0.76) × 1.3);
+    shrinking Al's radius or the scale drops it, and two metals bond only on request."""
+    al_c = np.array([[0.0, 0.0, 0.0], [1.96, 0.0, 0.0]], dtype=np.float32)
+    elements = np.array([13, 6], dtype=np.uint8)
+    assert _bond_set(elements, al_c) == {(0, 1)}
+    # (0.6 + 0.76) × 1.3 = 1.77 Å.
+    assert _bond_set(elements, al_c, radii={13: 0.6}) == set()
+    assert _bond_set(elements, al_c, scale=0.9) == set()
+
+    cu_cu = np.array([[0.0, 0.0, 0.0], [2.55, 0.0, 0.0]], dtype=np.float32)
+    cu = np.array([29, 29], dtype=np.uint8)
+    assert _bond_set(cu, cu_cu) == set()
+    assert _bond_set(cu, cu_cu, metal_metal=True) == {(0, 1)}
+
+
+def test_infer_bonds_distance_rejects_mismatched_shapes():
+    with pytest.raises(ValueError, match="does not match"):
+        megane_parser.infer_bonds_distance(
+            np.array([6], dtype=np.uint8), np.zeros((2, 3), dtype=np.float32)
+        )
