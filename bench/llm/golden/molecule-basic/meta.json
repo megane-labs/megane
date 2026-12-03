@@ -6,8 +6,5 @@
     "boots": 3,
     "worstDiffPercent": 0.0,
     "asserted": true
-  },
-  "answeringNodes": [
-    "add_bond"
-  ]
+  }
 }

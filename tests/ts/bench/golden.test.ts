@@ -13,8 +13,9 @@ import { GOLDEN_CASES, GOLDEN_DIR, goldenCase } from "../../../bench/llm/golden"
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { DATASET } from "../../../bench/llm/dataset";
-import { scoreResponse, type Rubric } from "../../../bench/llm/scorer";
+import { scoreParams, scoreResponse, scoreTask, type Rubric } from "../../../bench/llm/scorer";
 import { collectPipelineErrors } from "@/ai/validatePipeline";
+import { deserializePipeline } from "@/pipeline/serialize";
 import { validateBondQuery } from "@/pipeline/selection";
 import type { SerializedPipeline } from "@/pipeline/types";
 
@@ -277,6 +278,88 @@ describe("bench ground truth", () => {
         score(v.pipeline, rubricFor(v.caseId)),
         `${v.caseId}: the rubric rejects the reference pipeline the editor produced`,
       ).toBeGreaterThanOrEqual(0.8);
+    }
+  });
+
+  // Deleting add_bond does not hide the bonds: loading a pipeline without one
+  // adds a default Add Bond wired to the viewport. Since distance bonds use
+  // covalent radii, that draws caffeine_water.pdb exactly as the molecule
+  // template does, so "no add_bond" is a counterexample only for the case that
+  // asks for no bonds, and the bond-free answer is a switched-off node.
+  const addBondsAfterLoading = (p: SerializedPipeline) =>
+    deserializePipeline(p).nodes.filter((n) => n.type === "add_bond");
+
+  it("answers molecule-no-bonds with an Add Bond that stays switched off when loaded", () => {
+    const noBonds = goldenCase("molecule-no-bonds")!;
+    const kept = addBondsAfterLoading(noBonds.pipeline);
+    expect(kept).toHaveLength(1);
+    expect(kept[0].data.enabled).toBe(false);
+    expect(edgesInto(noBonds.pipeline, "viewport", "bond").map((e) => e.source)).toEqual([
+      kept[0].id,
+    ]);
+
+    const deleted = noBonds.counterexamples.find((c) => c.label.startsWith("no add_bond node"));
+    expect(deleted, "the deleted-node counterexample is gone").toBeDefined();
+    expect(deleted!.pipeline.nodes.some((n) => n.type === "add_bond")).toBe(false);
+    const injected = addBondsAfterLoading(deleted!.pipeline);
+    expect(injected).toHaveLength(1);
+    expect(injected[0].data.enabled).toBe(true);
+
+    const backOn = noBonds.counterexamples.find((c) => c.label === "Add Bond switched back on");
+    expect(backOn!.pipeline.nodes.filter((n) => n.type === "add_bond")).toMatchObject([
+      { enabled: true },
+    ]);
+  });
+
+  it("switches Add Bond off in the molecule-basic counterexamples", () => {
+    for (const id of ["molecule-basic", "molecule-basic-ja"]) {
+      const c = goldenCase(id)!;
+      expect(c.answeringNodes ?? [], `${id}: deleting add_bond redraws the same bonds`).toEqual([]);
+      expect(c.pipeline.nodes.filter((n) => n.type === "add_bond")).toMatchObject([
+        { enabled: true },
+      ]);
+      const off = c.counterexamples.find((x) => x.label.startsWith("Add Bond switched off"));
+      expect(off, `${id} has no switched-off counterexample`).toBeDefined();
+      expect(off!.pipeline.nodes.filter((n) => n.type === "add_bond")).toMatchObject([
+        { enabled: false },
+      ]);
+    }
+  });
+
+  it("grades a no-bonds answer by whether its Add Bond draws anything", () => {
+    const r = rubricFor("molecule-no-bonds");
+    const node = (id: string, type: string, extra: Mutable = {}) =>
+      ({ id, type, position: { x: 0, y: 0 }, ...extra }) as SerializedPipeline["nodes"][number];
+    const minimal = (addBond: Mutable): SerializedPipeline =>
+      ({
+        version: 3,
+        nodes: [
+          node("l", "load_structure", { fileName: null, hasTrajectory: false, hasCell: false }),
+          node("b", "add_bond", addBond),
+          node("v", "viewport", { perspective: false, cellAxesVisible: true }),
+        ],
+        edges: [
+          { source: "l", sourceHandle: "particle", target: "v", targetHandle: "particle" },
+          { source: "l", sourceHandle: "particle", target: "b", targetHandle: "particle" },
+          { source: "b", sourceHandle: "bond", target: "v", targetHandle: "bond" },
+        ],
+      }) as SerializedPipeline;
+
+    // Both ways of making the bond stream draw nothing render the reference
+    // picture (measured 0.000% apart), so both score full marks.
+    for (const answer of [
+      minimal({ bondSource: "structure", enabled: false }),
+      minimal({ bondSource: "none" }),
+    ]) {
+      expect(scoreTask(answer, r).score).toBe(1);
+      expect(scoreParams(answer, r).score).toBe(1);
+    }
+    expect(scoreParams(minimal({ bondSource: "structure" }), r).score).toBe(0);
+
+    const noBonds = goldenCase("molecule-no-bonds")!;
+    const reference = score(noBonds.pipeline, r);
+    for (const wrong of noBonds.counterexamples) {
+      expect(score(wrong.pipeline, r), wrong.label).toBeLessThan(reference);
     }
   });
 

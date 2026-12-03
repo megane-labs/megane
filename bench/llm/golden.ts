@@ -68,7 +68,6 @@ import { DATASET } from "./dataset";
 export const GOLDEN_DIR = join(dirname(fileURLToPath(import.meta.url)), "golden");
 
 type Mutable = Record<string, unknown>;
-type SerializedNode = SerializedPipeline["nodes"][number];
 
 /** What repeated renders of the same pipeline actually produced. */
 export interface ImageStability {
@@ -271,6 +270,13 @@ function withParam(
  * because deleting the answering node happens to reproduce the reference
  * exactly (colour-by-element: `byElement` is already megane's default palette,
  * measured at 0.000% against a pipeline with no colour node at all).
+ *
+ * Deleting `add_bond` is never a counterexample: `deserializePipeline` gives a
+ * graph without one a default Add Bond (distance source) wired to the viewport,
+ * so the bonds come back. Since distance bonds use covalent radii, the same rule
+ * the `structure` source infers by for a file without connectivity, that draws
+ * caffeine_water.pdb exactly as the molecule template does (measured 0.000%).
+ * The bond-free picture comes from an Add Bond that is *switched off*.
  */
 const COUNTEREXAMPLES: Record<string, (ref: SerializedPipeline) => LabelledPipeline[]> = {
   "hide-water": (ref) => [
@@ -317,29 +323,31 @@ const COUNTEREXAMPLES: Record<string, (ref: SerializedPipeline) => LabelledPipel
       pipeline: withParam(ref, "color", { mode: "uniform", uniformColor: "#ff8800" }),
     },
   ],
-  "molecule-no-bonds": (ref) => {
-    // The right answer is an absence, so the wrong one has to *add* something.
-    const p = clone(ref);
-    const viewport = p.nodes.find((n) => n.type === "viewport");
-    const feed = p.edges.find((e) => e.target === viewport?.id && e.targetHandle === "particle");
-    if (!viewport || !feed) throw new Error("reference is missing viewport/particle feed");
-    p.nodes.push({
-      id: "ce-addbond",
-      type: "add_bond",
-      bondSource: "structure",
-      position: { x: 0, y: 0 },
-    } as unknown as SerializedNode);
-    p.edges.push(
-      {
-        source: feed.source,
-        sourceHandle: feed.sourceHandle,
-        target: "ce-addbond",
-        targetHandle: "particle",
-      },
-      { source: "ce-addbond", sourceHandle: "bond", target: viewport.id, targetHandle: "bond" },
-    );
-    return [{ label: "bonds drawn after all", pipeline: p }];
-  },
+  "molecule-basic": (ref) => [
+    {
+      label: "Add Bond switched off: atoms only, no sticks",
+      pipeline: withParam(ref, "add_bond", { enabled: false }),
+    },
+  ],
+  "molecule-basic-ja": (ref) => [
+    {
+      label: "Add Bond switched off: atoms only, no sticks",
+      pipeline: withParam(ref, "add_bond", { enabled: false }),
+    },
+  ],
+  "molecule-no-bonds": (ref) => [
+    {
+      // The answer this case's rubric asked for until v0.22.0, and its
+      // reference. It never drew what the prompt asks: loading it injects a
+      // default Add Bond.
+      label: "no add_bond node: loading the pipeline adds a default Add Bond",
+      pipeline: without(ref, "add_bond"),
+    },
+    {
+      label: "Add Bond switched back on",
+      pipeline: withParam(ref, "add_bond", { enabled: true }),
+    },
+  ],
 };
 
 function counterexamplesFor(caseId: string, meta: GoldenMeta, ref: SerializedPipeline) {
