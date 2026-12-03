@@ -14,15 +14,19 @@
 /// the same commit).
 use std::collections::HashSet;
 
-use crate::atomic::{covalent_radius, is_metal};
+use crate::atomic::{covalent_radius, is_metal, vdw_radius};
 
 /// Default scale on the covalent-radius sum (`DEFAULT_BOND_SCALE` in
 /// `src/parsers/inferBondsJS.ts`).
 pub const DEFAULT_BOND_SCALE: f32 = 1.3;
+/// Default scale on the van der Waals radius sum of the "vdw" radius set
+/// (`DEFAULT_VDW_BOND_SCALE` in `src/parsers/inferBondsJS.ts`).
+pub const DEFAULT_VDW_BOND_SCALE: f32 = 0.6;
 const MIN_BOND_DIST: f32 = 0.4;
 
 /// Bonding radius in Å for every atomic number 0..=255: the covalent radius
-/// ([`covalent_radius`]) unless overridden for that element.
+/// ([`covalent_radius`]) or, for the legacy "vdw" set, the van der Waals
+/// radius ([`vdw_radius`]), unless overridden for that element.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BondRadii([f32; 256]);
 
@@ -32,16 +36,25 @@ impl BondRadii {
         BondRadii(std::array::from_fn(|z| covalent_radius(z as u8)))
     }
 
+    /// The van der Waals radii (the "vdw" set), with no overrides.
+    pub fn vdw() -> Self {
+        BondRadii(std::array::from_fn(|z| vdw_radius(z as u8)))
+    }
+
     /// The covalent radii with `overrides` — `(atomic number, radius in Å)` —
     /// applied. A radius that is not finite and positive is ignored.
     pub fn with_overrides(overrides: &[(u8, f32)]) -> Self {
-        let mut radii = Self::covalent();
+        Self::covalent().overridden(overrides)
+    }
+
+    /// These radii with `overrides` applied (see [`BondRadii::with_overrides`]).
+    pub fn overridden(mut self, overrides: &[(u8, f32)]) -> Self {
         for &(z, r) in overrides {
             if r.is_finite() && r > 0.0 {
-                radii.0[z as usize] = r;
+                self.0[z as usize] = r;
             }
         }
-        radii
+        self
     }
 
     /// The bonding radius of atomic number `z`.
@@ -77,6 +90,17 @@ impl Default for BondCriterion {
 }
 
 impl BondCriterion {
+    /// The legacy criterion of the "vdw" radius set: van der Waals radii (with
+    /// `overrides`) at `scale`, metal pairs included — what distance bonds
+    /// were before covalent radii.
+    pub fn vdw(scale: f32, overrides: &[(u8, f32)]) -> Self {
+        BondCriterion {
+            radii: BondRadii::vdw().overridden(overrides),
+            scale,
+            metal_metal: true,
+        }
+    }
+
     /// The bonding cutoff in Å for elements `zi` and `zj` (0 for a pair the
     /// criterion never bonds).
     pub fn cutoff(&self, zi: u8, zj: u8) -> f32 {
@@ -1421,6 +1445,27 @@ mod tests {
         );
         let expected: HashSet<(u32, u32)> = [(0, 1), (0, 3), (0, 5), (1, 2), (3, 4), (5, 6)].into();
         assert_eq!(as_set(&bonds), expected);
+    }
+
+    /// The "vdw" set reproduces the old criterion: Al–C at 1.96 Å is out of
+    /// range ((1.54 + 1.70) × 0.6 = 1.944 Å), metal pairs bond, and an
+    /// override still replaces one element's radius.
+    #[test]
+    fn test_vdw_criterion_is_the_legacy_one() {
+        let al_c = vec![0.0, 0.0, 0.0, 1.96, 0.0, 0.0];
+        let vdw = BondCriterion::vdw(DEFAULT_VDW_BOND_SCALE, &[]);
+        assert!(vdw.metal_metal);
+        assert_eq!(vdw.radii, BondRadii::vdw());
+        assert!(infer_bonds_distance(&al_c, &[13, 6], 2, &vdw).is_empty());
+        let wider_al = BondCriterion::vdw(DEFAULT_VDW_BOND_SCALE, &[(13, 1.8)]);
+        assert_eq!(
+            infer_bonds_distance(&al_c, &[13, 6], 2, &wider_al),
+            vec![(0, 1)]
+        );
+        // Cu–Cu 2.2 Å: (1.88 + 1.88) × 0.6 = 2.256 Å, bonded with no metal rule.
+        let cu = vec![0.0, 0.0, 0.0, 2.2, 0.0, 0.0];
+        assert_eq!(infer_bonds_distance(&cu, &[29, 29], 2, &vdw), vec![(0, 1)]);
+        assert!(infer_bonds(&cu, &[29, 29], 2, &HashSet::new()).is_empty());
     }
 
     #[test]

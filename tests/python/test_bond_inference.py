@@ -69,6 +69,23 @@ def test_covalent_radius_criterion_options():
     assert _bond_set(cu, cu_cu, metal_metal=True) == {(0, 1)}
 
 
+def test_legacy_vdw_radius_set():
+    """The vdW set reproduces the pre-covalent criterion: Al–C at 1.96 Å is out
+    of range ((1.54 + 1.70) × 0.6 = 1.944 Å) and metal pairs bond."""
+    al_c = np.array([[0.0, 0.0, 0.0], [1.96, 0.0, 0.0]], dtype=np.float32)
+    elements = np.array([13, 6], dtype=np.uint8)
+    assert _bond_set(elements, al_c, radius_set="vdw") == set()
+    assert _bond_set(elements, al_c, radius_set="vdw", scale=0.7) == {(0, 1)}
+    assert _bond_set(elements, al_c, radius_set="vdw", radii={13: 1.8}) == {(0, 1)}
+
+    cu_cu = np.array([[0.0, 0.0, 0.0], [2.2, 0.0, 0.0]], dtype=np.float32)
+    cu = np.array([29, 29], dtype=np.uint8)
+    assert _bond_set(cu, cu_cu, radius_set="vdw") == {(0, 1)}
+
+    with pytest.raises(ValueError, match="radius_set"):
+        megane_parser.infer_bonds_distance(elements, al_c, radius_set="ionic")
+
+
 def test_infer_bonds_distance_rejects_mismatched_shapes():
     with pytest.raises(ValueError, match="does not match"):
         megane_parser.infer_bonds_distance(

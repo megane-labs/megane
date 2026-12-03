@@ -108,6 +108,21 @@ describe("summarizeNodeParams", () => {
         }),
       ),
     ).toBe("By distance ×1.50 · Al 1.30 Å, Zn 1.10 Å · metal–metal");
+    expect(
+      summarizeNodeParams(params("add_bond", { bondSource: "distance", bondRadiusSet: "vdw" })),
+    ).toBe("By distance (vdW)");
+    expect(
+      summarizeNodeParams(
+        params("add_bond", {
+          bondSource: "distance",
+          bondRadiusSet: "vdw",
+          vdwScale: 0.7,
+          bondScale: 1.5,
+          metalMetalBonds: true,
+          bondRadii: { Cu: 1.6 },
+        }),
+      ),
+    ).toBe("By distance (vdW) ×0.70 · Cu 1.60 Å");
     expect(summarizeNodeParams(params("add_bond", { bondSource: "none" }))).toBe("None");
   });
 

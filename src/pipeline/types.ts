@@ -5,6 +5,7 @@
  */
 
 import type { Snapshot, Frame, TrajectoryMeta, BondSource, VectorFrame } from "../types";
+import type { BondRadiusSet } from "../parsers/inferBondsJS";
 
 // ─── Pipeline Data Types ──────────────────────────────────────────────
 
@@ -655,25 +656,38 @@ export interface AddBondParams {
   /** Ephemeral: parsed bond indices from topology file. Not serialized. */
   bondFileData?: Uint32Array | null;
   /**
-   * Threshold scale for distance-based bond inference. Two atoms bond when
-   * their distance is <= (r_i + r_j) * bondScale, where r is the covalent
-   * radius (Cordero et al. 2008, the same table as ASE's
-   * `ase.data.covalent_radii`) or the `bondRadii` override. Higher loosens
-   * (more bonds), lower tightens (fewer bonds). Defaults to
-   * DEFAULT_BOND_SCALE (1.3) when unset. Replaces the vdW-radius `vdwScale`,
-   * which deserialization converts (see `migrateLegacyVdwScale`).
+   * Which radii distance-based bond inference compares against: `"covalent"`
+   * (the default; Cordero et al. 2008, the same table as ASE's
+   * `ase.data.covalent_radii`, with the metal rule) or `"vdw"` (the van der
+   * Waals radii distance bonds used before, no metal rule — the legacy
+   * criterion, kept for compatibility). A node saved with a `vdwScale` and no
+   * `bondRadiusSet` loads as `"vdw"` (see `migrateLegacyVdwScale`).
+   */
+  bondRadiusSet?: BondRadiusSet;
+  /**
+   * Threshold scale for covalent distance bonds: two atoms bond when their
+   * distance is <= (r_i + r_j) * bondScale, r the covalent radius or the
+   * `bondRadii` override. Higher loosens (more bonds), lower tightens (fewer
+   * bonds). Defaults to DEFAULT_BOND_SCALE (1.3) when unset.
    */
   bondScale?: number;
   /**
+   * Threshold scale for vdW distance bonds (`bondRadiusSet: "vdw"`): bond
+   * when the distance is <= (vdw_i + vdw_j) * vdwScale. Defaults to
+   * DEFAULT_VDW_BOND_SCALE (0.6) when unset.
+   */
+  vdwScale?: number;
+  /**
    * Per-element bonding radii in Å for distance-based bond inference, keyed
-   * by element symbol (`{ Al: 1.3 }`), replacing that element's covalent
-   * radius. Unknown symbols and non-positive radii are ignored.
+   * by element symbol (`{ Al: 1.3 }`), replacing that element's radius in the
+   * active radius set. Unknown symbols and non-positive radii are ignored.
    */
   bondRadii?: Record<string, number>;
   /**
-   * Also bond two metal atoms by distance. Off by default: covalent radii put
-   * the cation–cation contacts of ionic solids (Na–Na in NaCl, Ti–Ti in TiO2)
-   * and every neighbour of a bulk metal within bonding range.
+   * Also bond two metal atoms by covalent distance. Off by default: covalent
+   * radii put the cation–cation contacts of ionic solids (Na–Na in NaCl,
+   * Ti–Ti in TiO2) and every neighbour of a bulk metal within bonding range.
+   * The vdW set has no metal rule, so this does not apply to it.
    */
   metalMetalBonds?: boolean;
 }

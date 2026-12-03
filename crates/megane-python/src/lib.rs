@@ -855,19 +855,21 @@ fn parse_psf_bonds(py: Python<'_>, text: &str) -> PyResult<Py<PyArray2<u32>>> {
 ///
 /// Two atoms bond when their distance is at most `(r_i + r_j) * scale`, where
 /// `r` is the covalent radius (Cordero et al. 2008, the same table as
-/// `ase.data.covalent_radii`) or `radii[Z]` when given, and two metals never
-/// bond unless `metal_metal`. Returns an (n_bonds, 2) uint32 array of atom
+/// `ase.data.covalent_radii`) — or, with `radius_set="vdw"`, the legacy van der
+/// Waals radius — or `radii[Z]` when given. With covalent radii two metals
+/// never bond unless `metal_metal`; the vdW set has no metal rule. Returns an (n_bonds, 2) uint32 array of atom
 /// index pairs. Mirrors the per-frame inference the frontend performs when
 /// `bondSource == "distance"`.
 #[pyfunction]
-#[pyo3(signature = (elements, positions, scale = megane_core::bonds::DEFAULT_BOND_SCALE, radii = None, metal_metal = false))]
+#[pyo3(signature = (elements, positions, scale = None, radii = None, metal_metal = false, radius_set = "covalent"))]
 fn infer_bonds_distance(
     py: Python<'_>,
     elements: PyReadonlyArray1<u8>,
     positions: PyReadonlyArray2<f32>,
-    scale: f32,
+    scale: Option<f32>,
     radii: Option<std::collections::HashMap<u8, f32>>,
     metal_metal: bool,
+    radius_set: &str,
 ) -> PyResult<Py<PyArray2<u32>>> {
     let elements_view = elements.as_array();
     let positions_view = positions.as_array();
@@ -884,10 +886,21 @@ fn infer_bonds_distance(
     let elements_vec: Vec<u8> = elements_view.iter().copied().collect();
     let positions_vec: Vec<f32> = positions_view.iter().copied().collect();
     let overrides: Vec<(u8, f32)> = radii.unwrap_or_default().into_iter().collect();
-    let criterion = megane_core::bonds::BondCriterion {
-        radii: megane_core::bonds::BondRadii::with_overrides(&overrides),
-        scale,
-        metal_metal,
+    let criterion = match radius_set {
+        "covalent" => megane_core::bonds::BondCriterion {
+            radii: megane_core::bonds::BondRadii::with_overrides(&overrides),
+            scale: scale.unwrap_or(megane_core::bonds::DEFAULT_BOND_SCALE),
+            metal_metal,
+        },
+        "vdw" => megane_core::bonds::BondCriterion::vdw(
+            scale.unwrap_or(megane_core::bonds::DEFAULT_VDW_BOND_SCALE),
+            &overrides,
+        ),
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "radius_set must be \"covalent\" or \"vdw\", got {other:?}"
+            )))
+        }
     };
 
     let bonds = megane_core::bonds::infer_bonds_distance(

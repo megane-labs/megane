@@ -118,6 +118,7 @@ const { calls, wasmMock } = vi.hoisted(() => {
       zs: Uint8Array,
       rs: Float32Array,
       metalMetal: boolean,
+      vdw: boolean,
     ) =>
       new Uint32Array([
         n,
@@ -125,6 +126,7 @@ const { calls, wasmMock } = vi.hoisted(() => {
         zs[0] ?? 0,
         Math.round((rs[0] ?? 0) * 100),
         metalMetal ? 1 : 0,
+        vdw ? 1 : 0,
       ]),
     parse_top_bonds: () => new Uint32Array([0, 1]),
     parse_top_bonds_with_includes: () => new Uint32Array([0, 1]),
@@ -368,11 +370,16 @@ describe("parseClientSync (main-thread path with mocked wasm)", () => {
     const core = await import("@/parsers/parseCore");
     expect(
       Array.from(await core.inferBondsDistance(new Float32Array(6), new Uint8Array(2), 2)),
-    ).toEqual([2, 130, 0, 0, 0]);
+    ).toEqual([2, 130, 0, 0, 0, 0]);
     const options = { scale: 1.1, radii: { al: 1.25, Xx: 2 }, metalMetal: true };
     expect(
       Array.from(await core.inferBondsDistance(new Float32Array(6), new Uint8Array(2), 2, options)),
-    ).toEqual([2, 110, 13, 125, 1]);
+    ).toEqual([2, 110, 13, 125, 1, 0]);
+    // The vdW set defaults to its own scale (0.6).
+    const vdw = { radiusSet: "vdw" as const };
+    expect(
+      Array.from(await core.inferBondsDistance(new Float32Array(6), new Uint8Array(2), 2, vdw)),
+    ).toEqual([2, 60, 0, 0, 0, 1]);
     expect(await core.parseTopBonds("x", 2)).toBeInstanceOf(Uint32Array);
     expect(await core.parseTopBondsWithIncludes("x", {}, 2)).toBeInstanceOf(Uint32Array);
     expect(await core.parsePsfBonds("x", 2)).toBeInstanceOf(Uint32Array);

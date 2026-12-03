@@ -136,6 +136,18 @@ describe("QuickStylePanel", () => {
       target: { value: "1.5" },
     });
     expect(node<AddBondParams>(store, "addbond-1")?.bondScale).toBe(1.5);
+    const slider = screen.getByTestId("quick-style-bond-tolerance") as HTMLInputElement;
+    expect([slider.min, slider.max]).toEqual(["0.8", "2"]);
+
+    // The vdW radius set: its own range, and the edit lands on vdwScale.
+    act(() => {
+      store.getState().updateNodeParams("addbond-1", { bondRadiusSet: "vdw" } as AddBondParams);
+    });
+    const vdwSlider = screen.getByTestId("quick-style-bond-tolerance") as HTMLInputElement;
+    expect([vdwSlider.min, vdwSlider.max]).toEqual(["0.3", "1.2"]);
+    fireEvent.change(vdwSlider, { target: { value: "0.7" } });
+    expect(node<AddBondParams>(store, "addbond-1")?.vdwScale).toBe(0.7);
+    expect(node<AddBondParams>(store, "addbond-1")?.bondScale).toBe(1.5);
   });
 
   it("adds polyhedra, edits them, and says why none are drawn", () => {

@@ -13,7 +13,8 @@ export function infer_bonds_distance(
   scale: number,
   override_elements: Uint8Array,
   override_radii: Float32Array,
-  metal_metal: boolean
+  metal_metal: boolean,
+  vdw_radii: boolean
 ): any;
 export function parse_xtc_file(data: Uint8Array): any;
 export function parse_top_bonds(text: string, n_atoms: number): any;

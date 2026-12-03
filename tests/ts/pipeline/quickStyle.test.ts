@@ -83,6 +83,7 @@ describe("readQuickStyle", () => {
       bonds: true,
       foreignLabels: false,
       foreignStyleNodes: 0,
+      bondRadiusSet: null,
     });
   });
 
@@ -401,6 +402,39 @@ describe("applyQuickStyle — bonds, labels and existing node params", () => {
 
     const structure = apply(base(), { bondTolerance: 0.9 });
     expect(params<AddBondParams>(structure, "addbond-1").bondScale).toBeUndefined();
+  });
+
+  it("edits vdwScale when add_bond uses the vdW radius set", () => {
+    const g0 = base();
+    const vdw = {
+      ...g0,
+      nodes: g0.nodes.map((n) =>
+        n.id === "addbond-1"
+          ? {
+              ...n,
+              data: {
+                ...n.data,
+                params: {
+                  type: "add_bond",
+                  bondSource: "distance",
+                  bondRadiusSet: "vdw",
+                } as AddBondParams,
+              },
+            }
+          : n,
+      ),
+    };
+    const state = readQuickStyle(vdw.nodes, vdw.edges);
+    expect(state.style.bondTolerance).toBe(0.6);
+    expect(state.available.bondRadiusSet).toBe("vdw");
+    const g1 = apply(vdw, { bondTolerance: 0.7 });
+    expect(params<AddBondParams>(g1, "addbond-1").vdwScale).toBe(0.7);
+    expect(params<AddBondParams>(g1, "addbond-1").bondScale).toBeUndefined();
+    expect(readQuickStyle(g1.nodes, g1.edges).style.bondTolerance).toBe(0.7);
+    // An unchanged tolerance leaves the node as it was.
+    expect(apply(g1, { bondTolerance: 0.7 }).nodes.find((n) => n.id === "addbond-1")).toBe(
+      g1.nodes.find((n) => n.id === "addbond-1"),
+    );
   });
 
   it("adds a label generator reading the styled stream", () => {

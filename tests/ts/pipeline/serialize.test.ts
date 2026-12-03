@@ -70,27 +70,33 @@ describe("serializePipeline", () => {
 });
 
 describe("deserializePipeline", () => {
-  it("converts a legacy add_bond vdwScale to the covalent bondScale", () => {
+  it("loads a legacy add_bond vdwScale in the vdW radius set", () => {
     const json = {
       version: 3,
       nodes: [
         { id: "a", type: "add_bond", bondSource: "distance", vdwScale: 0.75 },
-        { id: "b", type: "add_bond", bondSource: "distance", vdwScale: 0.6, bondScale: 1.1 },
+        {
+          id: "b",
+          type: "add_bond",
+          bondSource: "distance",
+          bondRadiusSet: "covalent",
+          vdwScale: 0.7,
+        },
         { id: "c", type: "add_bond", bondSource: "distance", bondRadii: { Al: 1.3 } },
       ],
       edges: [],
     } as unknown as SerializedPipeline;
     const byId = new Map(deserializePipeline(json).nodes.map((n) => [n.id, n.data.params]));
-    // 0.75 loosened the old 0.6 default by 25 %, and still does (1.625 → 1.63).
-    expect(byId.get("a")).toMatchObject({ bondScale: 1.63 });
-    expect(byId.get("a")).not.toHaveProperty("vdwScale");
-    // An explicit bondScale wins over the legacy value.
-    expect(byId.get("b")).toMatchObject({ bondScale: 1.1 });
-    expect(byId.get("b")).not.toHaveProperty("vdwScale");
+    // Saved before covalent radii: it keeps drawing the vdW bonds it drew.
+    expect(byId.get("a")).toMatchObject({ bondRadiusSet: "vdw", vdwScale: 0.75 });
+    // An explicit radius set wins; the vdW scale is kept for a switch back.
+    expect(byId.get("b")).toMatchObject({ bondRadiusSet: "covalent", vdwScale: 0.7 });
+    // No vdwScale: the covalent default.
+    expect(byId.get("c")).not.toHaveProperty("bondRadiusSet");
     expect(byId.get("c")).toMatchObject({ bondRadii: { Al: 1.3 } });
   });
 
-  it("drops a legacy vdwScale it cannot convert", () => {
+  it("drops a legacy vdwScale it cannot use", () => {
     for (const vdwScale of [0, -1, "0.7", null]) {
       const fields: Record<string, unknown> = { vdwScale };
       migrateLegacyVdwScale(fields);
