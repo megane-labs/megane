@@ -178,9 +178,13 @@ that answers the prompt and the graph still validates, still runs, and draws the
 untreated view — which is exactly the failure the static rubric could not see.
 A handful are hand-written where deletion is not the wrong answer: `color-by-element`
 swaps the palette for a uniform colour, `crystal-polyhedra-exclude` empties the
-exclusion list, and `molecule-no-bonds` — whose right answer is an _absence_ —
-adds bonds back. The oldest is the bond query `water-line.spec.ts` itself shipped
-until PR #690, `both resname == "HOH"`: `resname` is an atom field, so the query
+exclusion list, and `molecule-basic` switches Add Bond off. Deleting `add_bond`
+is never the wrong answer it looks like: loading a pipeline that has none adds a
+default Add Bond wired to the viewport, which draws the molecule template's bonds
+exactly. So `molecule-no-bonds` answers with an Add Bond that is switched off,
+and counts the deleted node — the answer its rubric asked for until v0.22.0 —
+among its counterexamples, beside switching the node back on. The oldest is the
+bond query `water-line.spec.ts` itself shipped until PR #690, `both resname == "HOH"`: `resname` is an atom field, so the query
 threw, the branch produced nothing, and with the default bond edge already
 dropped the viewport rendered no bonds at all. The caffeine lost its sticks and
 the baseline recorded that as "only the caffeine shows".

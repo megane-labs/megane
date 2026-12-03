@@ -57,10 +57,24 @@ async function loadCatalog() {
 }
 
 /** Escape characters that would break a Markdown table cell. */
-function cell(text) {
+export function cell(text) {
   // Escape the backslash and the pipe together in a single pass so the escape
   // character itself is handled (avoids incomplete-escaping).
   return text.replace(/[\\|]/g, "\\$&");
+}
+
+/**
+ * Escape catalog prose for MDX. Docusaurus compiles this page as MDX, where `<`
+ * opens a JSX tag and `{` a JS expression, so a description such as
+ * `d <= (r_i + r_j) * bondScale` or `e.g. {"Al": 1.3}` fails the whole docs
+ * build. Backslash-escape both (and `}`) outside backtick code spans; inside a
+ * code span MDX takes them literally and an escape would show up as text.
+ */
+export function mdxProse(text) {
+  return text
+    .split(/(`[^`]*`)/)
+    .map((part, i) => (i % 2 === 1 ? part : part.replace(/[<{}]/g, "\\$&")))
+    .join("");
 }
 
 function renderPorts(ports) {
@@ -75,11 +89,11 @@ function renderAvailability(entry) {
   return parts.join(" · ");
 }
 
-function renderNode(type, entry, ports, label, category) {
+export function renderNode(type, entry, ports, label, category) {
   const lines = [];
   lines.push(`### ${label} {#${type}}`);
   lines.push("");
-  lines.push(entry.description.replace(/\n/g, " "));
+  lines.push(mdxProse(entry.description.replace(/\n/g, " ")));
   lines.push("");
   lines.push(`**Type:** \`${type}\` · **Category:** ${category} · ${renderAvailability(entry)}`);
   lines.push("");
@@ -94,7 +108,8 @@ function renderNode(type, entry, ports, label, category) {
       const key = `\`${p.jsonKey}${p.optional ? "?" : ""}\``;
       const tsType = `\`${cell(p.tsType)}\``;
       const def = p.default !== undefined ? `\`${cell(p.default)}\`` : "—";
-      const doc = cell(p.doc ?? "");
+      // cell() doubles backslashes, so the MDX escapes go on after it.
+      const doc = mdxProse(cell(p.doc ?? ""));
       lines.push(`| ${key} | ${tsType} | ${def} | ${doc} |`);
     }
     lines.push("");
@@ -136,7 +151,9 @@ async function main() {
   console.log(`Generated ${OUT_FILE}`);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

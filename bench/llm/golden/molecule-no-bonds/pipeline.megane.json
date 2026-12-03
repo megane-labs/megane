@@ -8,7 +8,7 @@
       "hasCell": true,
       "id": "loader-1",
       "position": {
-        "x": -190,
+        "x": 53,
         "y": 0
       },
       "enabled": true
@@ -19,8 +19,8 @@
       "source": "file",
       "id": "traj-1",
       "position": {
-        "x": -190,
-        "y": 360
+        "x": 53,
+        "y": 90
       },
       "enabled": true
     },
@@ -29,8 +29,8 @@
       "mode": "expand",
       "id": "symmetry-1",
       "position": {
-        "x": -190,
-        "y": 720
+        "x": 116,
+        "y": 180
       },
       "enabled": true
     },
@@ -39,10 +39,20 @@
       "mode": "none",
       "id": "wrap-1",
       "position": {
-        "x": -190,
-        "y": 1080
+        "x": 116,
+        "y": 270
       },
       "enabled": true
+    },
+    {
+      "type": "add_bond",
+      "bondSource": "structure",
+      "id": "addbond-1",
+      "position": {
+        "x": 179,
+        "y": 360
+      },
+      "enabled": false
     },
     {
       "type": "viewport",
@@ -51,8 +61,8 @@
       "pivotMarkerVisible": true,
       "id": "viewport-1",
       "position": {
-        "x": -190,
-        "y": 1800
+        "x": 0,
+        "y": 450
       },
       "enabled": true
     }
@@ -90,6 +100,12 @@
     },
     {
       "source": "wrap-1",
+      "target": "addbond-1",
+      "sourceHandle": "particle",
+      "targetHandle": "particle"
+    },
+    {
+      "source": "wrap-1",
       "target": "viewport-1",
       "sourceHandle": "particle",
       "targetHandle": "particle"
@@ -99,6 +115,12 @@
       "target": "viewport-1",
       "sourceHandle": "cell",
       "targetHandle": "cell"
+    },
+    {
+      "source": "addbond-1",
+      "target": "viewport-1",
+      "sourceHandle": "bond",
+      "targetHandle": "bond"
     },
     {
       "source": "wrap-1",

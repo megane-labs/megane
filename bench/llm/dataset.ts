@@ -53,12 +53,29 @@ export const DATASET: BenchCase[] = [
     prompt: "Just display the atoms of my structure, no bonds at all.",
     tags: ["molecule", "basic"],
     rubric: {
-      requiredNodeTypes: ["load_structure", "viewport"],
-      forbiddenNodeTypes: ["add_bond"],
+      // Leaving add_bond out does not hide the bonds: loading a pipeline that
+      // has none adds a default Add Bond wired to the viewport. The bond stream
+      // has to be there and draw nothing — the node switched off, or its source
+      // set to "none" (both draw the reference picture, measured 0.000%).
+      requiredNodeTypes: ["load_structure", "add_bond", "viewport"],
       requiredConnections: [
         { sourceType: "load_structure", targetType: "viewport", sourceHandle: "particle" },
+        {
+          sourceType: "add_bond",
+          targetType: "viewport",
+          sourceHandle: "bond",
+          targetHandle: "bond",
+        },
       ],
-      maxNodes: 3,
+      maxNodes: 4,
+      paramChecks: [
+        {
+          label: 'add_bond draws nothing (enabled: false or bondSource "none")',
+          nodeType: "add_bond",
+          test: (n) =>
+            (n as { enabled?: unknown }).enabled === false || str(n, "bondSource") === "none",
+        },
+      ],
     },
   },
   {
