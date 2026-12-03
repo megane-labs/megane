@@ -33,4 +33,31 @@ describe("DrawingBoundaryNode", () => {
     fireEvent.change(screen.getByLabelText("a minimum"), { target: { value: "-0.2" } });
     expect(updateNodeParams).toHaveBeenCalledWith("boundary", { xMin: -0.2 });
   });
+
+  it("shows the default boundary tolerance in ångström", () => {
+    render(<DrawingBoundaryNode {...props()} />);
+    expect(screen.getByTestId("drawing-boundary-tolerance")).toHaveValue(0.01);
+  });
+
+  it("updates the tolerance and ignores negative or blank values", () => {
+    const updateNodeParams = vi.fn();
+    usePipelineStore.setState({ updateNodeParams });
+    render(<DrawingBoundaryNode {...props()} />);
+    const input = screen.getByTestId("drawing-boundary-tolerance");
+    fireEvent.change(input, { target: { value: "0.25" } });
+    expect(updateNodeParams).toHaveBeenCalledWith("boundary", { tolerance: 0.25 });
+    fireEvent.change(input, { target: { value: "0" } });
+    expect(updateNodeParams).toHaveBeenCalledWith("boundary", { tolerance: 0 });
+    updateNodeParams.mockClear();
+    fireEvent.change(input, { target: { value: "-1" } });
+    expect(updateNodeParams).not.toHaveBeenCalled();
+  });
+
+  it("updates an upper bound", () => {
+    const updateNodeParams = vi.fn();
+    usePipelineStore.setState({ updateNodeParams });
+    render(<DrawingBoundaryNode {...props()} />);
+    fireEvent.change(screen.getByLabelText("c maximum"), { target: { value: "2" } });
+    expect(updateNodeParams).toHaveBeenCalledWith("boundary", { zMax: 2 });
+  });
 });

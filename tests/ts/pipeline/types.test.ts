@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   canConnect,
   defaultParams,
+  DEFAULT_DRAWING_BOUNDARY_TOLERANCE,
   NODE_PORTS,
   NODE_TYPE_LABELS,
   NODE_CATEGORY,
@@ -195,7 +196,9 @@ describe("defaultParams", () => {
       yMax: 1,
       zMin: 0,
       zMax: 1,
+      tolerance: DEFAULT_DRAWING_BOUNDARY_TOLERANCE,
     });
+    expect(DEFAULT_DRAWING_BOUNDARY_TOLERANCE).toBe(0.01);
     expect(defaultParams("coordination_generator")).toEqual({
       type: "coordination_generator",
       excludedCenters: [],

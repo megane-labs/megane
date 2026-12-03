@@ -69,7 +69,8 @@
       "yMin": 0,
       "yMax": 1,
       "zMin": 0,
-      "zMax": 1
+      "zMax": 1,
+      "tolerance": 0.01
     },
     "inputs": [
       "particle"

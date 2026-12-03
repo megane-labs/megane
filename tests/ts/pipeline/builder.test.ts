@@ -527,7 +527,13 @@ describe("DrawingBoundary", () => {
       yMax: 1,
       zMin: 0,
       zMax: 2,
+      tolerance: 0.01,
     });
+  });
+
+  it("serializes an explicit boundary tolerance", () => {
+    const node = new DrawingBoundary({ tolerance: 0 });
+    expect(node._toSerializedParams()).toMatchObject({ tolerance: 0 });
   });
 });
 

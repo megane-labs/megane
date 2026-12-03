@@ -422,6 +422,13 @@ class DrawingBoundary(PipelineNode):
     Unlike :class:`Replicate`, this does not change structural atom indices or
     enlarge the cell. Bounds are inclusive, so a site on 0 is repeated on 1.
 
+    ``tolerance`` is a distance in Å, perpendicular to a face, within which a
+    site counts as on the boundary — so atoms a geometry optimization shifted
+    slightly off a face (fractional 0.9998 or -0.0003) are still drawn on both
+    sides. The default (0.01 Å) absorbs coordinate noise and small drift; raise
+    it for larger shifts, knowing it also copies atoms that genuinely lie that
+    close to a face. ``0`` keeps exact boundary sites only.
+
     Ports:
         inp.particle — atom data in
         out.particle — atom data carrying periodic display copies
@@ -440,14 +447,18 @@ class DrawingBoundary(PipelineNode):
         y_max: float = 1.0,
         z_min: float = 0.0,
         z_max: float = 1.0,
+        tolerance: float = 0.01,
     ) -> None:
         super().__init__()
+        if tolerance < 0:
+            raise ValueError(f"tolerance must be >= 0, got {tolerance}")
         self.x_min = x_min
         self.x_max = x_max
         self.y_min = y_min
         self.y_max = y_max
         self.z_min = z_min
         self.z_max = z_max
+        self.tolerance = tolerance
 
 
 class BoundaryCompletion(PipelineNode):
@@ -1110,6 +1121,7 @@ class Pipeline:
                 y_max=nd.get("yMax", 1.0),
                 z_min=nd.get("zMin", 0.0),
                 z_max=nd.get("zMax", 1.0),
+                tolerance=nd.get("tolerance", 0.01),
             )
         elif ntype == "boundary_completion":
             return BoundaryCompletion(mode=nd.get("mode", "neighbors"))
@@ -1349,6 +1361,7 @@ class Pipeline:
             base["yMax"] = node.y_max
             base["zMin"] = node.z_min
             base["zMax"] = node.z_max
+            base["tolerance"] = node.tolerance
         elif isinstance(node, BoundaryCompletion):
             base["mode"] = node.mode
         elif isinstance(node, AddBonds):

@@ -430,6 +430,15 @@ export const NODE_CATALOG: Record<PipelineNodeType, NodeCatalogEntry> = {
       { jsonKey: "yMax", tsType: "number", default: "1", doc: "Upper b-coordinate." },
       { jsonKey: "zMin", tsType: "number", default: "0", doc: "Lower c-coordinate." },
       { jsonKey: "zMax", tsType: "number", default: "1", doc: "Upper c-coordinate." },
+      {
+        jsonKey: "tolerance",
+        tsType: "number",
+        default: "0.01",
+        doc: "Distance in Å from a face within which a site counts as on the boundary, so atoms a geometry optimization shifted slightly off a face are still drawn on both sides (0 = exact sites only). Raise it (e.g. 0.05) for larger shifts; it also copies atoms that genuinely lie that close to a face.",
+      },
+    ],
+    promptNotes: [
+      "xMin..zMax are fractional coordinates (default 0..1, one unit cell); tolerance is\n    a distance in Å (default 0.01) within which a site counts as on a face.",
     ],
     promptInputs: "`particle`",
     promptOutputs: "`particle` with Drawing Boundary copies",

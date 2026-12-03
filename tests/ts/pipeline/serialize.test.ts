@@ -147,6 +147,29 @@ describe("deserializePipeline", () => {
     expect((nodes[0].data.params as any).query).toBe(""); // default
   });
 
+  it("gives a Drawing Boundary saved before the tolerance existed the default tolerance", () => {
+    const json: SerializedPipeline = {
+      version: 3,
+      nodes: [
+        {
+          id: "boundary",
+          type: "drawing_boundary",
+          position: { x: 0, y: 0 },
+          xMin: -0.5,
+          xMax: 1.5,
+          yMin: 0,
+          yMax: 1,
+          zMin: 0,
+          zMax: 1,
+        } as any,
+      ],
+      edges: [],
+    };
+    const params = deserializePipeline(json).nodes[0].data.params as any;
+    expect(params.xMin).toBe(-0.5);
+    expect(params.tolerance).toBe(0.01);
+  });
+
   it("defaults position to {x:0, y:0} when missing", () => {
     const json: SerializedPipeline = {
       version: 3,

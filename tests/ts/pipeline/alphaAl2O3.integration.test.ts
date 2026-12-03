@@ -67,6 +67,7 @@ describe("alpha-Al2O3 drawing-boundary pipeline integration", () => {
         yMax: 1,
         zMin: 0,
         zMax: 1,
+        tolerance: 0.1,
       },
       new Map<string, PipelineData[]>([["particle", [particle]]]),
     ).get("particle") as ParticleData;

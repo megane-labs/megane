@@ -215,11 +215,12 @@ input on the `in` handle and emits the tagged particle stream on `out`.
 Creates periodic display copies in an inclusive fractional-coordinate range.
 It does not change structural atom indices or enlarge the unit cell.
 
-| Field          | Type     | Description                                                |
-| -------------- | -------- | ---------------------------------------------------------- |
-| `xMin`, `xMax` | `number` | Inclusive bounds along lattice vector a (default `0`, `1`) |
-| `yMin`, `yMax` | `number` | Inclusive bounds along lattice vector b (default `0`, `1`) |
-| `zMin`, `zMax` | `number` | Inclusive bounds along lattice vector c (default `0`, `1`) |
+| Field          | Type     | Description                                                                                                                                                                                                     |
+| -------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `xMin`, `xMax` | `number` | Inclusive bounds along lattice vector a (default `0`, `1`)                                                                                                                                                      |
+| `yMin`, `yMax` | `number` | Inclusive bounds along lattice vector b (default `0`, `1`)                                                                                                                                                      |
+| `zMin`, `zMax` | `number` | Inclusive bounds along lattice vector c (default `0`, `1`)                                                                                                                                                      |
+| `tolerance`    | `number` | Distance in Å, perpendicular to a face, within which a site counts as on the boundary, so atoms a geometry optimization shifted slightly are still drawn on both sides (default `0.01`; `0` = exact sites only) |
 
 #### `boundary_completion`
 

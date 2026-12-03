@@ -3,7 +3,7 @@ import type { PipelineNodeData } from "../../pipeline/execute";
 import type { DrawingBoundaryParams } from "../../pipeline/types";
 import { useScopedPipelineStore } from "../../stores/MeganeProvider";
 import { NodeShell } from "./NodeShell";
-import { FormStack } from "./form";
+import { Field, FormStack } from "./form";
 import { fieldLabelStyle, hintStyle, inputStyle, LABEL_WIDTH } from "./formStyles";
 
 const AXES = [
@@ -64,6 +64,29 @@ export function DrawingBoundaryNode({ id, data }: NodeProps<Node<PipelineNodeDat
               />
             </div>
           ))}
+        </div>
+        <Field label="Tolerance (Å)">
+          <input
+            className="nodrag"
+            type="number"
+            min={0}
+            step={0.01}
+            value={params.tolerance}
+            aria-label="Boundary tolerance in ångström"
+            data-testid="drawing-boundary-tolerance"
+            style={inputStyle}
+            onChange={(event) => {
+              const value = Number(event.target.value);
+              if (Number.isFinite(value) && value >= 0) {
+                updateNodeParams(id, { tolerance: value });
+              }
+            }}
+          />
+        </Field>
+        <div style={hintStyle}>
+          Atoms within this distance of a face count as on it, so sites a geometry optimization
+          shifted slightly are still drawn on both sides. Raise it for larger shifts; 0 keeps exact
+          sites only.
         </div>
       </FormStack>
     </NodeShell>

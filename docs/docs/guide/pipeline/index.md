@@ -228,6 +228,31 @@ Bond filters compose like atom filters: a second bond-query Filter downstream of
 
 ## Editor Examples
 
+### Atoms on Cell Faces, Edges and Corners (like VESTA's Boundary)
+
+A crystal file lists each site once, so an atom on a cell face appears on only
+one side of the cell. To draw every equivalent copy inside the cell, as VESTA's
+**Objects → Boundary** does:
+
+1. Add a `Drawing Boundary` node between the structure and the Viewport (for
+   the default graph: `Replicate.particle → DrawingBoundary.particle → Viewport.particle`)
+2. Keep the fractional ranges at `0`–`1` for one unit cell, or widen them (for
+   example `-0.5`–`1.5`) to show more of the surroundings
+
+A site on a face gains one copy, on an edge three, on a corner seven. The
+node's **Tolerance** treats a site within that distance of a face as on it, so
+a structure from a geometry optimization — whose corner atom may sit at
+fractional `0.9998` or `-0.0003` in the CONTCAR — still shows all eight
+corners. The default, 0.01 Å, covers coordinate noise and small drift; if
+sites moved further, raise it (for example to 0.05 Å). A larger value also
+copies atoms that genuinely lie that close to a face — a hydrogen in a
+molecular crystal, say — since no tolerance can tell the two apart; this is
+the same trade-off as widening VESTA's range to `-0.01`–`1.01`. Set it to `0`
+to copy exact boundary sites only. The copies are
+display-only: atom indices and the unit cell stay as they are (use `Replicate`
+for a real supercell), and `Boundary Completion` can add the bond-connected
+atoms outside the range.
+
 ### TiO₆ Octahedra in SrTiO₃
 
 1. Load a perovskite structure (`LoadStructure`)

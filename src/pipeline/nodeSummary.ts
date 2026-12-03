@@ -89,7 +89,8 @@ export function summarizeNodeParams(params: PipelineNodeParams): string {
       return (
         `a ${fmt(params.xMin)}–${fmt(params.xMax)}, ` +
         `b ${fmt(params.yMin)}–${fmt(params.yMax)}, ` +
-        `c ${fmt(params.zMin)}–${fmt(params.zMax)}`
+        `c ${fmt(params.zMin)}–${fmt(params.zMax)}` +
+        (params.tolerance > 0 ? ` · ±${fmt(params.tolerance)} Å` : "")
       );
     case "color":
       return params.mode === "uniform" ? `uniform ${params.uniformColor}` : params.mode;

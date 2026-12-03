@@ -10,10 +10,12 @@
  * emitted asset and splits it into four selection branches; "Surface Mesh"
  * wraps a nanoparticle in an alpha-shape envelope; "Solid" reaches its
  * Coordination node through Symmetry, Wrap and Drawing Boundary, which once
- * left the node's element lists empty. All of them would fail
- * silently — an empty or uncolored isosurface, a missing bead layer, a filter
- * that selects nothing — rather than throw, so the checks here assert the
- * scene actually arrived rather than just that the graph mounted.
+ * left the node's element lists empty, and its Drawing Boundary must still
+ * complete a relaxed cell whose boundary sites drifted off the faces. All of
+ * them would fail silently — an empty or uncolored isosurface, a missing bead
+ * layer, a filter that selects nothing, a corner atom drawn once — rather than
+ * throw, so the checks here assert the scene actually arrived rather than just
+ * that the graph mounted.
  */
 
 import { test, expect, type Page } from "playwright/test";
@@ -44,6 +46,15 @@ const ATOM_COUNT_UBIQUITIN = 660;
 const BEAD_COUNT_UBIQUITIN = 76;
 /** perovskite_srtio3_3x3x3.xyz: 27 Sr, 27 Ti, 81 O. */
 const ATOM_COUNT_SRTIO3 = 135;
+/**
+ * CONTCAR_srtio3_relaxed: one SrTiO3 cell whose corner Sr and face O sites a
+ * relaxation left up to 0.007 Å off the faces (one O written at fractional
+ * -0.0018). Exact sites would give the corner 7 copies and each face O one:
+ * 10 Drawing Boundary images in all.
+ */
+const RELAXED_SRTIO3_FIXTURE = "tests/fixtures/CONTCAR_srtio3_relaxed";
+const ATOM_COUNT_RELAXED_SRTIO3 = 5;
+const RELAXED_SRTIO3_IMAGES = 10;
 
 /** Open the Templates dropdown and apply the template with this id. */
 async function applyTemplate(page: Page, templateId: string): Promise<void> {
@@ -104,6 +115,38 @@ async function viewportSummary(page: Page) {
       }),
       erroredNodes: Object.keys(state.nodeErrors).filter((id) => state.nodeErrors[id].length > 0),
       representationMode: state.viewportState.representationMode,
+    };
+  });
+}
+
+/** Drawing Boundary output reaching the viewport: image count and visible atoms. */
+async function drawingBoundarySummary(page: Page) {
+  return page.evaluate(() => {
+    const w = window as Window & {
+      __megane_test_pipeline_store?: {
+        getState: () => {
+          viewportState: {
+            particles: Array<{
+              drawingBoundary?: {
+                tolerance: number;
+                sourceVisibleMask: Uint8Array;
+                images: { sourceIndices: Uint32Array };
+              } | null;
+            }>;
+          };
+        };
+      };
+    };
+    const store = w.__megane_test_pipeline_store;
+    if (!store) throw new Error("__megane_test_pipeline_store not exposed; testMode off?");
+    const boundary = store
+      .getState()
+      .viewportState.particles.find((p) => p.drawingBoundary)?.drawingBoundary;
+    if (!boundary) return null;
+    return {
+      tolerance: boundary.tolerance,
+      images: boundary.images.sourceIndices.length,
+      visible: Array.from(boundary.sourceVisibleMask).filter(Boolean).length,
     };
   });
 }
@@ -274,5 +317,50 @@ test.describe("pipeline templates: data-heavy scenes", () => {
     await expect.poll(meshVertices).toBe(tiOnly.meshVertexCounts[0]);
     expect((await viewportSummary(page)).bondCounts).toEqual(tiOnly.bondCounts);
     await expect(sr).toHaveCount(0);
+  });
+
+  test("Solid's Drawing Boundary still copies sites a relaxation shifted off the faces", async ({
+    page,
+  }) => {
+    await applyTemplate(page, "solid");
+    await expect
+      .poll(async () => (await viewportSummary(page)).snapshotAtomCounts["loader-1"], {
+        timeout: 30_000,
+      })
+      .toBe(ATOM_COUNT_SRTIO3);
+
+    // Open a relaxed CONTCAR into the template's loader; the graph stays.
+    await page.locator('input[type="file"]').first().setInputFiles(RELAXED_SRTIO3_FIXTURE);
+    await expect
+      .poll(async () => (await viewportSummary(page)).snapshotAtomCounts["loader-1"], {
+        timeout: 30_000,
+      })
+      .toBe(ATOM_COUNT_RELAXED_SRTIO3);
+
+    // The default tolerance treats the drifted sites as on the faces: every
+    // atom stays visible and the boundary is as complete as an ideal cell's.
+    await expect
+      .poll(() => drawingBoundarySummary(page), { timeout: 30_000 })
+      .toEqual({
+        tolerance: 0.01,
+        images: RELAXED_SRTIO3_IMAGES,
+        visible: ATOM_COUNT_RELAXED_SRTIO3,
+      });
+    expect((await viewportSummary(page)).erroredNodes).toEqual([]);
+
+    // Tolerance 0 in the node's properties goes back to exact sites only: the
+    // O written at -0.0018 is hidden behind its single copy, the rest gain none.
+    await page.locator('[data-testid="pipeline-node-drawing_boundary"]').first().click();
+    const tolerance = page.getByTestId("drawing-boundary-tolerance");
+    await expect(tolerance).toHaveValue("0.01");
+    await tolerance.fill("0");
+    await expect
+      .poll(() => drawingBoundarySummary(page))
+      .toEqual({ tolerance: 0, images: 1, visible: ATOM_COUNT_RELAXED_SRTIO3 - 1 });
+
+    await tolerance.fill("0.01");
+    await expect
+      .poll(async () => (await drawingBoundarySummary(page))?.images)
+      .toBe(RELAXED_SRTIO3_IMAGES);
   });
 });

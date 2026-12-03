@@ -97,6 +97,7 @@ describe("pickAtomOnRay", () => {
     const boundary: DrawingBoundaryData = {
       min: [0, 0, 0],
       max: [1, 1, 1],
+      tolerance: 0,
       sourceVisibleMask: new Uint8Array([1, 0]),
       images: images([0, 0, 2], [1]),
     };
