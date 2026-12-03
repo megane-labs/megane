@@ -146,8 +146,17 @@ describe("summarizeNodeParams", () => {
     expect(summarizeNodeParams(params("spectrum_plot", { reverseX: false }))).toBe("Normal x axis");
     expect(
       summarizeNodeParams(
-        params("drawing_boundary", { xMin: 0, xMax: 1, yMin: -0.5, yMax: 1.5, zMin: 0, zMax: 2 }),
+        params("drawing_boundary", {
+          xMin: 0,
+          xMax: 1,
+          yMin: -0.5,
+          yMax: 1.5,
+          zMin: 0,
+          zMax: 2,
+          tolerance: 0,
+        }),
       ),
     ).toBe("a 0–1, b -0.50–1.50, c 0–2");
+    expect(summarizeNodeParams(params("drawing_boundary"))).toBe("a 0–1, b 0–1, c 0–1 · ±0.01 Å");
   });
 });

@@ -131,7 +131,9 @@ to match. Requires a unit cell on the input.
 ### drawing_boundary
 Generates periodic display atoms inside an inclusive fractional range.
 Unlike Replicate it does not alter the structural atom count or unit cell.
-- Parameters: `{ type: "drawing_boundary", xMin: number, xMax: number, yMin: number, yMax: number, zMin: number, zMax: number }`
+- Parameters: `{ type: "drawing_boundary", xMin: number, xMax: number, yMin: number, yMax: number, zMin: number, zMax: number, tolerance: number }`
+  - xMin..zMax are fractional coordinates (default 0..1, one unit cell); tolerance is
+    a distance in Å (default 0.01) within which a site counts as on a face.
 - Inputs: `particle`
 - Outputs: `particle` with Drawing Boundary copies
 

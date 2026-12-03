@@ -356,7 +356,8 @@ export class Modify extends PipelineNode {
 /**
  * Generate periodic display copies inside an inclusive fractional range.
  * This changes drawing data only; structural atom indices and the cell remain
- * unchanged.
+ * unchanged. `tolerance` (Å) lets sites a relaxation shifted slightly off a
+ * face still count as on it.
  */
 export class DrawingBoundary extends PipelineNode {
   readonly nodeType = "drawing_boundary";
@@ -371,6 +372,7 @@ export class DrawingBoundary extends PipelineNode {
       yMax?: number;
       zMin?: number;
       zMax?: number;
+      tolerance?: number;
     } = {},
   ) {
     super();
@@ -385,6 +387,7 @@ export class DrawingBoundary extends PipelineNode {
       yMax: this.bounds.yMax ?? 1,
       zMin: this.bounds.zMin ?? 0,
       zMax: this.bounds.zMax ?? 1,
+      tolerance: this.bounds.tolerance ?? defaultsOf("drawing_boundary").tolerance,
     };
   }
 }

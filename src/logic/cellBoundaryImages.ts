@@ -15,8 +15,16 @@ export interface CellBoundaryImages {
   latticeShifts: Int32Array;
 }
 
+/** Float32 rounding slack added to every fractional bound. */
 const FRACTIONAL_TOLERANCE = 1e-5;
 const POSITION_KEY_TOLERANCE = 1e-4;
+
+/** A finite, non-negative tolerance in Å; anything else counts as 0. */
+export function normalizeBoundaryTolerance(tolerance: number | undefined): number {
+  return typeof tolerance === "number" && Number.isFinite(tolerance) && tolerance > 0
+    ? tolerance
+    : 0;
+}
 
 function positionKey(element: number, x: number, y: number, z: number): string {
   const q = (value: number) => Math.round(value / POSITION_KEY_TOLERANCE);
@@ -31,12 +39,20 @@ function positionKey(element: number, x: number, y: number, z: number): string {
  * and a site on a corner gains seven copies.  Existing atoms at the target
  * position are respected so files that already contain both sides of a cell
  * are not double-rendered.
+ *
+ * `tolerance` (Å) widens every bound by that perpendicular distance, so a
+ * site a geometry optimization nudged just off a face (fractional 0.9998 or
+ * -0.0003) still counts as on it: it stays visible and gains its copy on the
+ * opposite face, as an exact site would. It is measured perpendicular to each
+ * face (via the reciprocal lattice), so it means the same in a triclinic cell.
  */
 export function generateDrawingBoundaryImages(
   snapshot: Snapshot,
   min: [number, number, number] = [0, 0, 0],
   max: [number, number, number] = [1, 1, 1],
+  tolerance = 0,
 ): DrawingBoundaryData {
+  const toleranceAngstrom = normalizeBoundaryTolerance(tolerance);
   const lower: [number, number, number] = [
     Math.min(min[0], max[0]),
     Math.min(min[1], max[1]),
@@ -53,6 +69,7 @@ export function generateDrawingBoundaryImages(
     return {
       min: lower,
       max: upper,
+      tolerance: toleranceAngstrom,
       sourceVisibleMask,
       images: {
         positions: new Float32Array(),
@@ -68,6 +85,7 @@ export function generateDrawingBoundaryImages(
     return {
       min: lower,
       max: upper,
+      tolerance: toleranceAngstrom,
       sourceVisibleMask,
       images: {
         positions: new Float32Array(),
@@ -77,6 +95,16 @@ export function generateDrawingBoundaryImages(
       },
     };
   }
+
+  // Per-axis slack in fractional units. Row i of the inverse cell is the
+  // reciprocal vector a_i*, and |a_i*| = 1 / d_i where d_i is the spacing of
+  // the lattice planes bounding axis i, so `tolerance * |a_i*|` is the
+  // fractional offset that lies `tolerance` Å from such a plane.
+  const slack = [0, 1, 2].map(
+    (axis) =>
+      FRACTIONAL_TOLERANCE +
+      toleranceAngstrom * Math.hypot(inverse[axis], inverse[axis + 3], inverse[axis + 6]),
+  );
 
   const origin = snapshot.boxOrigin ?? new Float32Array(3);
   const fractional = new Float64Array(snapshot.nAtoms * 3);
@@ -90,12 +118,12 @@ export function generateDrawingBoundaryImages(
     fractional[i3 + 1] = inverse[1] * dx + inverse[4] * dy + inverse[7] * dz;
     fractional[i3 + 2] = inverse[2] * dx + inverse[5] * dy + inverse[8] * dz;
     const sourceVisible =
-      fractional[i3] >= lower[0] - FRACTIONAL_TOLERANCE &&
-      fractional[i3] <= upper[0] + FRACTIONAL_TOLERANCE &&
-      fractional[i3 + 1] >= lower[1] - FRACTIONAL_TOLERANCE &&
-      fractional[i3 + 1] <= upper[1] + FRACTIONAL_TOLERANCE &&
-      fractional[i3 + 2] >= lower[2] - FRACTIONAL_TOLERANCE &&
-      fractional[i3 + 2] <= upper[2] + FRACTIONAL_TOLERANCE;
+      fractional[i3] >= lower[0] - slack[0] &&
+      fractional[i3] <= upper[0] + slack[0] &&
+      fractional[i3 + 1] >= lower[1] - slack[1] &&
+      fractional[i3 + 1] <= upper[1] + slack[1] &&
+      fractional[i3 + 2] >= lower[2] - slack[2] &&
+      fractional[i3 + 2] <= upper[2] + slack[2];
     if (sourceVisible) {
       sourceVisibleMask[atom] = 1;
       occupied.add(
@@ -121,8 +149,8 @@ export function generateDrawingBoundaryImages(
     const z = snapshot.positions[i3 + 2];
     const axisShifts: number[][] = [0, 1, 2].map((axis) => {
       const value = fractional[i3 + axis];
-      const first = Math.ceil(lower[axis] - value - FRACTIONAL_TOLERANCE);
-      const last = Math.floor(upper[axis] - value + FRACTIONAL_TOLERANCE);
+      const first = Math.ceil(lower[axis] - value - slack[axis]);
+      const last = Math.floor(upper[axis] - value + slack[axis]);
       const shifts: number[] = [];
       for (let shift = first; shift <= last; shift++) shifts.push(shift);
       return shifts;
@@ -156,6 +184,7 @@ export function generateDrawingBoundaryImages(
   return {
     min: lower,
     max: upper,
+    tolerance: toleranceAngstrom,
     sourceVisibleMask,
     images,
   };

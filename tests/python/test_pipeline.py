@@ -193,7 +193,14 @@ class TestNodeClasses:
         assert n.x_min == -0.1
         assert n.x_max == 1.1
         assert n.z_max == 2.0
+        assert n.tolerance == 0.01
         assert n._node_type == "drawing_boundary"
+
+    def test_drawing_boundary_tolerance(self):
+        assert DrawingBoundary(tolerance=0.0).tolerance == 0.0
+        assert DrawingBoundary(tolerance=0.25).tolerance == 0.25
+        with pytest.raises(ValueError, match="tolerance"):
+            DrawingBoundary(tolerance=-0.1)
 
     def test_boundary_completion(self):
         n = BoundaryCompletion(mode="components")
@@ -867,6 +874,32 @@ class TestPipelineSerialization:
         poly_node = next(n for n in result["nodes"] if n["type"] == "polyhedron_generator")
         assert poly_node["opacity"] == 0.7
         assert "excludedCenters" not in poly_node
+
+    def test_drawing_boundary_tolerance_round_trip(self):
+        """The Drawing Boundary tolerance serializes and survives from_dict()."""
+        pipe = Pipeline()
+        s = pipe.add_node(LoadStructure(str(FIXTURES / "1crn.pdb")))
+        boundary = pipe.add_node(DrawingBoundary(x_min=-0.5, tolerance=0.25))
+        pipe.add_edge(s.out.particle, boundary.inp.particle)
+        result = pipe.to_dict()
+
+        node = next(n for n in result["nodes"] if n["type"] == "drawing_boundary")
+        assert node["xMin"] == -0.5
+        assert node["tolerance"] == 0.25
+
+        rebuilt = Pipeline.from_dict(result)
+        rebuilt_node = next(
+            n for n in rebuilt.to_dict()["nodes"] if n["type"] == "drawing_boundary"
+        )
+        assert rebuilt_node["tolerance"] == 0.25
+
+        # A pipeline saved before the tolerance existed loads the default.
+        del node["tolerance"]
+        legacy = Pipeline.from_dict(result)
+        legacy_node = next(
+            n for n in legacy.to_dict()["nodes"] if n["type"] == "drawing_boundary"
+        )
+        assert legacy_node["tolerance"] == 0.01
 
     def test_coordination_queries_round_trip(self):
         """Center/neighbor queries serialize and survive from_dict()."""

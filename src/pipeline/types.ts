@@ -88,6 +88,12 @@ export interface DrawingBoundaryData {
   min: [number, number, number];
   /** Inclusive fractional upper bounds along a, b, c. */
   max: [number, number, number];
+  /**
+   * Perpendicular distance in Å by which every bound is widened, so sites a
+   * relaxation nudged just off a face still count as on it. Kept so a
+   * per-frame recomputation applies the same boundary.
+   */
+  tolerance: number;
   /** One flag per structural atom: 1 when its untranslated position is visible. */
   sourceVisibleMask: Uint8Array;
   /** Non-zero lattice translations that fall inside the drawing range. */
@@ -857,6 +863,17 @@ export type EditOp =
       vacuum?: number | null;
     };
 
+/**
+ * Default Drawing Boundary tolerance, Å. Large enough to absorb the noise of
+ * fractional coordinates written to a CONTCAR / CIF and the sub-0.01 Å drift a
+ * geometry optimization leaves on special positions; small enough that atoms
+ * in general positions that merely lie close to a face are not mistaken for
+ * boundary sites (glycine's nearest H is 0.02 Å from one). A tolerance cannot
+ * tell those two apart, so larger relaxation shifts need a larger value set
+ * on the node.
+ */
+export const DEFAULT_DRAWING_BOUNDARY_TOLERANCE = 0.01;
+
 /** Inclusive fractional display range along the crystallographic axes. */
 export interface DrawingBoundaryParams {
   type: "drawing_boundary";
@@ -866,6 +883,12 @@ export interface DrawingBoundaryParams {
   yMax: number;
   zMin: number;
   zMax: number;
+  /**
+   * Distance in Å, perpendicular to a face, within which a site counts as on
+   * the boundary — so atoms a geometry optimization shifted slightly off a
+   * face are still drawn on both sides. 0 keeps only exact boundary sites.
+   */
+  tolerance: number;
 }
 
 /** Add periodic display atoms connected to sites selected by Drawing Boundary. */
@@ -1093,6 +1116,7 @@ export function defaultParams(type: PipelineNodeType): PipelineNodeParams {
         yMax: 1,
         zMin: 0,
         zMax: 1,
+        tolerance: DEFAULT_DRAWING_BOUNDARY_TOLERANCE,
       };
     case "boundary_completion":
       return { type, mode: "neighbors" };

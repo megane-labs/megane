@@ -422,12 +422,20 @@ DrawingBoundary(
     *, x_min: float = 0.0, x_max: float = 1.0,
     y_min: float = 0.0, y_max: float = 1.0,
     z_min: float = 0.0, z_max: float = 1.0,
+    tolerance: float = 0.01,
 )
 ```
 
 Drawing Boundary creates periodic display copies inside inclusive fractional
 bounds without changing structural atom indices or enlarging the cell (use
-`Replicate` for a real supercell).
+`Replicate` for a real supercell). `tolerance` is a distance in Å from a cell
+face within which a site counts as on the boundary, so atoms that a geometry
+optimization shifted slightly off a face (fractional `0.9998` or `-0.0003` in a
+CONTCAR) are still drawn on both sides, as in the ideal structure. The default
+`0.01` covers coordinate noise and small drift; raise it (for example `0.05`)
+when sites moved further, bearing in mind it then also copies atoms that
+genuinely lie that close to a face. Set it to `0` to copy exact boundary sites
+only.
 
 **Ports:** `inp.particle`, `out.particle`
 

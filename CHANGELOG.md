@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- **Drawing Boundary has a Tolerance, so a relaxed crystal shows every boundary copy.** The node (Megane's counterpart to VESTA's *Objects → Boundary*) repeats a site on a face onto the opposite face, on an edge onto three, on a corner onto seven — but only within 1e-5 in fractional coordinates, so after a geometry optimization a corner atom written at `0.9998` or `-0.0003` in the CONTCAR was drawn once, and a face atom just outside the cell was hidden behind its single copy. Sites within the new **Tolerance** of a face (`tolerance`, in Å and measured perpendicular to the face, so it means the same in a triclinic cell; Python `DrawingBoundary(tolerance=…)`) now count as on it. The default, 0.01 Å, absorbs coordinate noise and small drift without touching general positions that merely lie near a face (glycine's nearest H is 0.02 Å from one, and the Molecular Crystal template renders as before); raise it for larger relaxation shifts, or set 0 for exact sites only. Pipelines saved without the field load with the default. See [Atoms on cell faces, edges and corners](docs/docs/guide/pipeline/index.md#atoms-on-cell-faces-edges-and-corners-like-vestas-boundary).
+
 ### Fixed
 
 - **Menus and dialogs stay usable when `MeganeViewer` sits inside another app's modal.** The pipeline rail's menus (Add Node, Templates, File) and the Share, Render and remote-file dialogs were placed on the page at z-index 1000, so a viewer embedded in a modal above that (an MUI Dialog is at 1300) opened them behind the modal, and inside a native `<dialog>` they could not be clicked at all. Menus now open as popovers and dialogs as modal `<dialog>`s in the browser's top layer, above whatever the host page stacks, and closing one no longer closes the host's own dialog. The viewer also keeps its panels' z-indices to itself (`isolation: isolate`), so a host dropdown that opens over the viewer is no longer hidden under the pipeline panel.

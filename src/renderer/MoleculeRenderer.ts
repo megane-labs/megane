@@ -567,6 +567,7 @@ export class MoleculeRenderer {
         frameSnapshot,
         this.currentDrawingBoundary.min,
         this.currentDrawingBoundary.max,
+        this.currentDrawingBoundary.tolerance,
       );
       this.atomLayers.loadDrawingBoundary(frameSnapshot, this.currentDrawingBoundary);
       this.syncLabelOverlay();

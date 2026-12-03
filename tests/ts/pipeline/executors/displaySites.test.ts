@@ -26,6 +26,7 @@ describe("collectDisplaySites", () => {
     const boundary: DrawingBoundaryData = {
       min: [0, 0, 0],
       max: [1, 1, 1],
+      tolerance: 0,
       sourceVisibleMask: new Uint8Array([1, 0]),
       images: {
         positions: new Float32Array([4, 0, 0]),

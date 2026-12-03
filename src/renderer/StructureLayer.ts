@@ -160,6 +160,7 @@ export class StructureLayer {
         frameSnapshot,
         this.drawingBoundary.min,
         this.drawingBoundary.max,
+        this.drawingBoundary.tolerance,
       );
       this.drawingBoundaryAtomRenderer?.loadSnapshot(frameSnapshot, this.drawingBoundary);
     }
