@@ -223,11 +223,25 @@ export const NODE_CATALOG: Record<PipelineNodeType, NodeCatalogEntry> = {
         doc: "How bonds are obtained.",
       },
       {
+        jsonKey: "bondRadiusSet",
+        optional: true,
+        tsType: '"covalent" | "vdw"',
+        default: '"covalent"',
+        doc: 'Radii for the "distance" source: "covalent" (as ASE, the default) or "vdw" (the legacy van der Waals criterion, no metal rule).',
+      },
+      {
         jsonKey: "bondScale",
         optional: true,
         tsType: "number",
         default: "1.3",
-        doc: 'Distance threshold scale ("distance" source): atoms bond when d <= (r_i + r_j) * bondScale, r = covalent radius (as ASE). Higher gives more bonds.',
+        doc: "Distance threshold scale for covalent radii: atoms bond when d <= (r_i + r_j) * bondScale. Higher gives more bonds.",
+      },
+      {
+        jsonKey: "vdwScale",
+        optional: true,
+        tsType: "number",
+        default: "0.6",
+        doc: 'Distance threshold scale for bondRadiusSet "vdw": atoms bond when d <= (vdw_i + vdw_j) * vdwScale.',
       },
       {
         jsonKey: "bondRadii",
@@ -247,7 +261,7 @@ export const NODE_CATALOG: Record<PipelineNodeType, NodeCatalogEntry> = {
     promptNotes: [
       '"structure": read bonds from structure file',
       '"distance": compute bonds from interatomic distances with covalent radii',
-      'bondScale (default 1.3), bondRadii (e.g. {"Al": 1.3}) and metalMetalBonds tune "distance": bond when d <= (r_i + r_j) * bondScale, r = covalent radius',
+      'bondScale (default 1.3), bondRadii (e.g. {"Al": 1.3}) and metalMetalBonds tune "distance": bond when d <= (r_i + r_j) * bondScale, r = covalent radius; bondRadiusSet "vdw" switches to the legacy van der Waals criterion with vdwScale (default 0.6)',
       '"file": read bonds from separate file',
       '"none": no bonds',
     ],

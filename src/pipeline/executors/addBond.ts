@@ -10,6 +10,8 @@ import {
   inferBondsDistanceJS,
   bondRadiusTable,
   DEFAULT_BOND_SCALE,
+  DEFAULT_VDW_BOND_SCALE,
+  type DistanceBondOptions,
 } from "../../parsers/inferBondsJS";
 import { invert3x3 } from "./mathUtils";
 import { positionsWithPeriodicImages } from "../../logic/periodicImages";
@@ -64,7 +66,32 @@ function topologyFromPairs(
 }
 
 /** The Add Bond params that decide which atoms bond by distance. */
-export type DistanceBondParams = Pick<AddBondParams, "bondScale" | "bondRadii" | "metalMetalBonds">;
+export type DistanceBondParams = Pick<
+  AddBondParams,
+  "bondRadiusSet" | "bondScale" | "vdwScale" | "bondRadii" | "metalMetalBonds"
+>;
+
+/**
+ * The scale and options `params` asks `inferBondsDistanceJS` for: covalent
+ * radii at `bondScale` (default 1.3) with the metal rule, or — for
+ * `bondRadiusSet: "vdw"` — the legacy van der Waals radii at `vdwScale`
+ * (default 0.6).
+ */
+export function distanceBondCriterion(params: DistanceBondParams): {
+  scale: number;
+  options: DistanceBondOptions;
+} {
+  if (params.bondRadiusSet === "vdw") {
+    return {
+      scale: params.vdwScale ?? DEFAULT_VDW_BOND_SCALE,
+      options: { radiusSet: "vdw", radii: params.bondRadii },
+    };
+  }
+  return {
+    scale: params.bondScale ?? DEFAULT_BOND_SCALE,
+    options: { radiusSet: "covalent", radii: params.bondRadii, metalMetal: params.metalMetalBonds },
+  };
+}
 
 /** Pairs of `[0, nAtoms)` bonded by distance under `params` (see `inferBondsDistanceJS`). */
 function inferDistancePairs(
@@ -74,14 +101,8 @@ function inferDistancePairs(
   box: Float32Array | null,
   params: DistanceBondParams,
 ): Uint32Array {
-  return inferBondsDistanceJS(
-    positions,
-    elements,
-    nAtoms,
-    params.bondScale ?? DEFAULT_BOND_SCALE,
-    box,
-    { radii: params.bondRadii, metalMetal: params.metalMetalBonds },
-  );
+  const { scale, options } = distanceBondCriterion(params);
+  return inferBondsDistanceJS(positions, elements, nAtoms, scale, box, options);
 }
 
 /**
@@ -100,8 +121,8 @@ function inferDistancePeriodicTopology(
     snapshot.box,
     params,
   );
-  const scale = params.bondScale ?? DEFAULT_BOND_SCALE;
-  const radii = bondRadiusTable(params.bondRadii);
+  const { scale, options } = distanceBondCriterion(params);
+  const radii = bondRadiusTable(options.radii, options.radiusSet);
   const box = snapshot.box;
   const inverse = box && box.some((value) => value !== 0) ? invert3x3(box) : null;
   if (!box || !inverse) return topologyFromPairs(pairs, null, particle);

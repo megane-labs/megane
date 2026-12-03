@@ -25,9 +25,14 @@ import {
   BOND_SCALE_MAX,
   BOND_SCALE_MIN,
   DEFAULT_BOND_SCALE,
+  DEFAULT_VDW_BOND_SCALE,
+  VDW_BOND_SCALE_MAX,
+  VDW_BOND_SCALE_MIN,
+  bondRadiusTable,
   isValidBondRadius,
+  type BondRadiusSet,
 } from "../../parsers/inferBondsJS";
-import { atomicNumberFromSymbol, getCovalentRadius, getElementSymbol } from "../../constants";
+import { atomicNumberFromSymbol, getElementSymbol } from "../../constants";
 import { isImeComposing } from "../../utils/ime";
 import type { BondSource } from "../../types";
 import { useRef, useCallback, useState, type CSSProperties } from "react";
@@ -59,9 +64,11 @@ function parseRadius(text: string): number | null {
  */
 function BondRadiiEditor({
   radii,
+  radiusSet,
   onChange,
 }: {
   radii: Record<string, number>;
+  radiusSet: BondRadiusSet;
   onChange: (radii: Record<string, number>) => void;
 }) {
   const [symbol, setSymbol] = useState("");
@@ -140,7 +147,7 @@ function BondRadiiEditor({
           min={0.01}
           step={0.01}
           value={radius}
-          placeholder={z !== null ? getCovalentRadius(z).toFixed(2) : "r (Å)"}
+          placeholder={z !== null ? bondRadiusTable(null, radiusSet)[z].toFixed(2) : "r (Å)"}
           aria-label="Radius"
           style={error ? { ...radiusInputStyle, ...inputErrorStyle } : radiusInputStyle}
           onChange={(event) => {
@@ -157,8 +164,9 @@ function BondRadiiEditor({
       </div>
       {error && <div style={errorTextStyle}>{error}</div>}
       <div style={hintStyle}>
-        Bond when d ≤ (r₁ + r₂) × threshold; r is the covalent radius (Cordero 2008, as ASE) unless
-        set here.
+        {radiusSet === "vdw"
+          ? "Bond when d ≤ (r₁ + r₂) × threshold; r is the van der Waals radius (the criterion used before covalent radii) unless set here."
+          : "Bond when d ≤ (r₁ + r₂) × threshold; r is the covalent radius (Cordero 2008, as ASE) unless set here."}
       </div>
     </Section>
   );
@@ -167,6 +175,7 @@ function BondRadiiEditor({
 export function AddBondNode({ id, data }: NodeProps<Node<PipelineNodeData>>) {
   const updateNodeParams = useScopedPipelineStore((s) => s.updateNodeParams);
   const params = data.params as AddBondParams;
+  const radiusSet: BondRadiusSet = params.bondRadiusSet ?? "covalent";
   const inputRef = useRef<HTMLInputElement>(null);
 
   const handleTopologyFile = useCallback(
@@ -209,30 +218,62 @@ export function AddBondNode({ id, data }: NodeProps<Node<PipelineNodeData>>) {
         </Field>
         {params.bondSource === "distance" && (
           <>
-            <SliderField
-              label="Threshold"
-              testId="add-bond-scale"
-              min={BOND_SCALE_MIN}
-              max={BOND_SCALE_MAX}
-              step={BOND_SCALE_STEP}
-              value={params.bondScale ?? DEFAULT_BOND_SCALE}
-              format={(v) => v.toFixed(2)}
-              onChange={(v) => updateNodeParams(id, { bondScale: v })}
-            />
-            <Field label="Metal–metal">
-              <input
-                type="checkbox"
-                className="nodrag"
-                data-testid="add-bond-metal-metal"
-                aria-label="Bond metal pairs"
-                checked={params.metalMetalBonds === true}
-                style={checkboxStyle}
-                onChange={(event) =>
-                  updateNodeParams(id, { metalMetalBonds: event.target.checked })
-                }
+            <Field label="Radii" group>
+              <TabSelector<BondRadiusSet>
+                size="compact"
+                ariaLabel="Bond radii"
+                testIdFor={(v) => `add-bond-radius-set-${v}`}
+                options={[
+                  { value: "covalent", label: "Covalent" },
+                  { value: "vdw", label: "vdW (legacy)" },
+                ]}
+                value={radiusSet}
+                onChange={(v) => updateNodeParams(id, { bondRadiusSet: v })}
               />
             </Field>
-            <BondRadiiEditor radii={params.bondRadii ?? {}} onChange={setBondRadii} />
+            {radiusSet === "vdw" ? (
+              <SliderField
+                label="Threshold"
+                testId="add-bond-scale"
+                min={VDW_BOND_SCALE_MIN}
+                max={VDW_BOND_SCALE_MAX}
+                step={BOND_SCALE_STEP}
+                value={params.vdwScale ?? DEFAULT_VDW_BOND_SCALE}
+                format={(v) => v.toFixed(2)}
+                onChange={(v) => updateNodeParams(id, { vdwScale: v })}
+              />
+            ) : (
+              <SliderField
+                label="Threshold"
+                testId="add-bond-scale"
+                min={BOND_SCALE_MIN}
+                max={BOND_SCALE_MAX}
+                step={BOND_SCALE_STEP}
+                value={params.bondScale ?? DEFAULT_BOND_SCALE}
+                format={(v) => v.toFixed(2)}
+                onChange={(v) => updateNodeParams(id, { bondScale: v })}
+              />
+            )}
+            {radiusSet === "covalent" && (
+              <Field label="Metal–metal">
+                <input
+                  type="checkbox"
+                  className="nodrag"
+                  data-testid="add-bond-metal-metal"
+                  aria-label="Bond metal pairs"
+                  checked={params.metalMetalBonds === true}
+                  style={checkboxStyle}
+                  onChange={(event) =>
+                    updateNodeParams(id, { metalMetalBonds: event.target.checked })
+                  }
+                />
+              </Field>
+            )}
+            <BondRadiiEditor
+              radii={params.bondRadii ?? {}}
+              radiusSet={radiusSet}
+              onChange={setBondRadii}
+            />
           </>
         )}
         {params.bondSource === "file" && (

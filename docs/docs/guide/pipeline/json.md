@@ -200,9 +200,11 @@ input on the `in` handle and emits the tagged particle stream on `out`.
 | ------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `bondSource` | `string` | `"structure"` (bonds from the structure file; a file that declares none, such as a PDB without CONECT records, falls back to distance inference), `"distance"` (distance inference with covalent radii, the default), `"file"` (a separate topology file), or `"none"`                                        |
 | `bondFileName` | `string?` | Optional. Name of the topology file used when `bondSource` is `"file"` (the editor does not serialize the parsed bonds; Python's `AddBonds(top=…)` writes them as `bondFileData`) |
-| `bondScale`  | `number` | Optional. Threshold scale for `"distance"` mode: atoms bond when their separation is `≤ (r_i + r_j) * bondScale`, `r` the covalent radius (Cordero et al. 2008, as ASE's `ase.data.covalent_radii`). Higher loosens (more bonds), lower tightens. Defaults to `1.3`. A pipeline saved with the older van der Waals `vdwScale` loads with `bondScale = vdwScale / 0.6 × 1.3`. |
-| `bondRadii`  | `object` | Optional. Bonding radius in Å per element symbol for `"distance"` mode, replacing that element's covalent radius, e.g. `{ "Al": 1.1 }`. Unknown symbols and non-positive radii are ignored. |
-| `metalMetalBonds` | `boolean` | Optional. Also bond two metal atoms in `"distance"` mode. Defaults to `false`, so ionic solids show no cation–cation bonds and bulk metals no metal–metal bonds. |
+| `bondRadiusSet` | `string` | Optional. Radii for `"distance"` mode: `"covalent"` (the default; Cordero et al. 2008, as ASE's `ase.data.covalent_radii`) or `"vdw"` — the van der Waals radii distance bonds used before, with no metal rule, for reproducing an older picture. A node saved with a `vdwScale` and no `bondRadiusSet` loads as `"vdw"`. |
+| `bondScale`  | `number` | Optional. Threshold scale for covalent radii: atoms bond when their separation is `≤ (r_i + r_j) * bondScale`. Higher loosens (more bonds), lower tightens. Defaults to `1.3`. |
+| `vdwScale`   | `number` | Optional. Threshold scale for `bondRadiusSet: "vdw"`: atoms bond when their separation is `≤ (vdw_i + vdw_j) * vdwScale`. Defaults to `0.6`. |
+| `bondRadii`  | `object` | Optional. Bonding radius in Å per element symbol for `"distance"` mode, replacing that element's radius in the active radius set, e.g. `{ "Al": 1.1 }`. Unknown symbols and non-positive radii are ignored. |
+| `metalMetalBonds` | `boolean` | Optional. Also bond two metal atoms with covalent radii. Defaults to `false`, so ionic solids show no cation–cation bonds and bulk metals no metal–metal bonds. The vdW set has no metal rule. |
 
 #### `label_generator`
 

@@ -210,6 +210,51 @@ describe("AddBondNode", () => {
     expect(updateNodeParams).toHaveBeenCalledWith("ab1", { metalMetalBonds: false });
   });
 
+  describe("radius set", () => {
+    function renderSet(params: Partial<AddBondParams>) {
+      const updateNodeParams = vi.fn();
+      const seeded = seedPipelineStore("add_bond", {
+        id: "ab1",
+        params: { bondSource: "distance", ...params },
+      });
+      usePipelineStore.setState({ updateNodeParams });
+      render(<AddBondNode {...nodeProps("ab1", seeded.data.params as AddBondParams)} />);
+      return updateNodeParams;
+    }
+
+    it("defaults to covalent and switches to the legacy vdW set", () => {
+      const updateNodeParams = renderSet({});
+      const covalent = screen.getByTestId("add-bond-radius-set-covalent");
+      expect(covalent).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByTestId("add-bond-radius-set-vdw")).toHaveTextContent("vdW (legacy)");
+      fireEvent.click(screen.getByTestId("add-bond-radius-set-vdw"));
+      expect(updateNodeParams).toHaveBeenCalledWith("ab1", { bondRadiusSet: "vdw" });
+    });
+
+    it("shows the vdW threshold, range and radii, and no metal toggle", () => {
+      const updateNodeParams = renderSet({ bondRadiusSet: "vdw", bondScale: 1.5 });
+      expect(screen.getByTestId("add-bond-radius-set-vdw")).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      const slider = screen.getByTestId("add-bond-scale") as HTMLInputElement;
+      expect([slider.value, slider.min, slider.max]).toEqual(["0.6", "0.3", "1.2"]);
+      expect(screen.getByText("0.60")).toBeInTheDocument();
+      fireEvent.change(slider, { target: { value: "0.7" } });
+      expect(updateNodeParams).toHaveBeenCalledWith("ab1", { vdwScale: 0.7 });
+      expect(screen.queryByTestId("add-bond-metal-metal")).toBeNull();
+      // The radius placeholder shows the vdW radius an override replaces.
+      fireEvent.change(screen.getByLabelText("Element"), { target: { value: "Al" } });
+      expect((screen.getByLabelText("Radius") as HTMLInputElement).placeholder).toBe("1.54");
+      expect(screen.getByText(/van der Waals radius/)).toBeInTheDocument();
+    });
+
+    it("keeps an explicit vdwScale", () => {
+      renderSet({ bondRadiusSet: "vdw", vdwScale: 0.8 });
+      expect((screen.getByTestId("add-bond-scale") as HTMLInputElement).value).toBe("0.8");
+    });
+  });
+
   describe("element radii", () => {
     function renderDistance(params: Partial<AddBondParams> = {}) {
       const updateNodeParams = vi.fn();

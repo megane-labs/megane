@@ -30,6 +30,8 @@
 import {
   COVALENT_RADII,
   DEFAULT_COVALENT_RADIUS,
+  DEFAULT_RADIUS,
+  VDW_RADII,
   atomicNumberFromSymbol,
   isMetal,
 } from "../constants";
@@ -46,6 +48,22 @@ export const DEFAULT_BOND_SCALE = 1.3;
  */
 export const BOND_SCALE_MIN = 0.8;
 export const BOND_SCALE_MAX = 2.0;
+
+/**
+ * Which radii distance bonds compare against:
+ * - `"covalent"` (the default): Cordero 2008 covalent radii, as ASE, with the
+ *   metal rule (two metals bond only with `metalMetal`).
+ * - `"vdw"`: the van der Waals radii of `VDW_RADII` (VESTA) and no metal rule —
+ *   the criterion Megane used before covalent radii, kept so an older picture
+ *   can be reproduced exactly.
+ */
+export type BondRadiusSet = "covalent" | "vdw";
+
+/** Default scale on the van der Waals radius sum (the pre-covalent default). */
+export const DEFAULT_VDW_BOND_SCALE = 0.6;
+/** Range the editors offer for the van der Waals scale (as before covalent radii). */
+export const VDW_BOND_SCALE_MIN = 0.3;
+export const VDW_BOND_SCALE_MAX = 1.2;
 const MIN_BOND_DIST = 0.4;
 /**
  * Smallest cell edge; `planDistanceScan` widens it when the cutoffs need it.
@@ -60,16 +78,22 @@ const WIDE_ATOM_SHARE = 8;
 
 /**
  * Per-element bonding-radius overrides in Å, keyed by element symbol
- * (`{ Al: 1.3 }`). An overridden radius replaces the element's covalent radius
- * and is still multiplied by the scale like every other radius.
+ * (`{ Al: 1.3 }`). An overridden radius replaces the element's radius in the
+ * active {@link BondRadiusSet} and is still multiplied by the scale like every
+ * other radius.
  */
 export type BondRadii = Readonly<Record<string, number>>;
 
 /** What else, beside the scale, decides which pairs bond. */
 export interface DistanceBondOptions {
+  /** The radii to compare against (default `"covalent"`, see {@link BondRadiusSet}). */
+  radiusSet?: BondRadiusSet;
   /** Per-element radius overrides (see {@link BondRadii}). */
   radii?: BondRadii | null;
-  /** Also bond two metal atoms (off by default, see `isMetal`). */
+  /**
+   * Also bond two metal atoms (off by default, see `isMetal`). Only the
+   * covalent set has the metal rule; the vdW set always bonds metal pairs.
+   */
   metalMetal?: boolean;
 }
 
@@ -101,23 +125,28 @@ export function invalidBondRadii(overrides: BondRadii | null | undefined): strin
     .map(([symbol]) => symbol);
 }
 
-function covalentTable(): Float32Array {
-  const table = new Float32Array(256).fill(DEFAULT_COVALENT_RADIUS);
-  for (const [z, r] of Object.entries(COVALENT_RADII)) table[Number(z)] = r;
+function radiusTable(radii: Record<number, number>, fallback: number): Float32Array {
+  const table = new Float32Array(256).fill(fallback);
+  for (const [z, r] of Object.entries(radii)) table[Number(z)] = r;
   return table;
 }
 
-const DEFAULT_RADIUS_TABLE = covalentTable();
+const DEFAULT_RADIUS_TABLE = radiusTable(COVALENT_RADII, DEFAULT_COVALENT_RADIUS);
+const VDW_RADIUS_TABLE = radiusTable(VDW_RADII, DEFAULT_RADIUS);
 
 /**
- * Bonding radius for every atomic number 0..255: the covalent radius, or the
- * caller's override for that element. The table without overrides is shared;
- * treat the result as read-only.
+ * Bonding radius for every atomic number 0..255 in `radiusSet` (covalent by
+ * default), or the caller's override for that element. The tables without
+ * overrides are shared; treat the result as read-only.
  */
-export function bondRadiusTable(overrides?: BondRadii | null): Float32Array {
+export function bondRadiusTable(
+  overrides?: BondRadii | null,
+  radiusSet: BondRadiusSet = "covalent",
+): Float32Array {
+  const base = radiusSet === "vdw" ? VDW_RADIUS_TABLE : DEFAULT_RADIUS_TABLE;
   const resolved = resolveBondRadii(overrides);
-  if (resolved.length === 0) return DEFAULT_RADIUS_TABLE;
-  const table = DEFAULT_RADIUS_TABLE.slice();
+  if (resolved.length === 0) return base;
+  const table = base.slice();
   for (const [z, r] of resolved) table[z] = r;
   return table;
 }
@@ -236,9 +265,10 @@ export function maxDenseCells(nAtoms: number): number {
 /**
  * Infer bonds from interatomic distances. Two atoms are bonded if:
  *   MIN_BOND_DIST < distance <= (r_i + r_j) * scale
- * with `r` the covalent radius, or the override in `options.radii` for that
- * element, and they are not both metals unless `options.metalMetal`. A scale
- * that is not finite and positive finds no bonds.
+ * with `r` the radius of `options.radiusSet` (covalent by default), or the
+ * override in `options.radii` for that element; with covalent radii the two
+ * atoms must also not both be metals unless `options.metalMetal`. A scale that
+ * is not finite and positive finds no bonds.
  *
  * When a periodic box is provided, uses minimum-image convention
  * so bonds across cell boundaries are correctly detected.
@@ -260,10 +290,10 @@ export function inferBondsDistanceJS(
   // Precompute per-atom radius — replaces the per-pair Record lookup — and
   // whether the atom is a metal the metal rule applies to (a pair bonds only
   // when `atomMetal[i] & atomMetal[j]` is 0).
-  const table = bondRadiusTable(options.radii);
+  const table = bondRadiusTable(options.radii, options.radiusSet);
   const atomRadii = new Float32Array(nAtoms);
   const atomMetal = new Uint8Array(nAtoms);
-  const metalRule = options.metalMetal !== true;
+  const metalRule = options.radiusSet !== "vdw" && options.metalMetal !== true;
   for (let i = 0; i < nAtoms; i++) {
     atomRadii[i] = table[elements[i]];
     if (metalRule && isMetal(elements[i])) atomMetal[i] = 1;

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { computeFrameDistanceBonds, executeAddBond } from "@/pipeline/executors/addBond";
+import {
+  computeFrameDistanceBonds,
+  distanceBondCriterion,
+  executeAddBond,
+} from "@/pipeline/executors/addBond";
 import type { BondData, ParticleData } from "@/pipeline/types";
 import type { Snapshot } from "@/types";
 
@@ -139,5 +143,47 @@ describe("executeAddBond — distance source", () => {
     expect(topology({ bondRadii: { Cu: 0.5 } })).toEqual([]);
     // (1.32 + 0.66) × 1.9 = 3.76 Å reaches the 3.6 Å O–Cu pair.
     expect(topology({ bondScale: 1.9 })).toEqual(["0-1", "1-2"]);
+  });
+
+  it("uses the legacy van der Waals criterion for bondRadiusSet 'vdw'", () => {
+    // vdW Cu 1.88, O 1.52: Cu–O cuts off at 3.4 × 0.6 = 2.04 Å (bonded), the
+    // Cu–Cu pair at 3.76 × 0.6 = 2.26 Å (2.6 Å apart: not), and the metal
+    // rule does not apply — so vdwScale 0.7 (2.63 Å) bonds the two Cu.
+    expect(topology({ bondRadiusSet: "vdw" })).toEqual(["0-1"]);
+    expect(topology({ bondRadiusSet: "vdw", vdwScale: 0.7 })).toEqual(["0-1", "0-2"]);
+    // bondScale and metalMetalBonds belong to the covalent set.
+    expect(topology({ bondRadiusSet: "vdw", bondScale: 2, metalMetalBonds: true })).toEqual([
+      "0-1",
+    ]);
+  });
+});
+
+describe("distanceBondCriterion", () => {
+  it("resolves the scale and options of each radius set", () => {
+    expect(distanceBondCriterion({})).toEqual({
+      scale: 1.3,
+      options: { radiusSet: "covalent", radii: undefined, metalMetal: undefined },
+    });
+    expect(
+      distanceBondCriterion({ bondScale: 1.5, bondRadii: { Al: 1 }, metalMetalBonds: true }),
+    ).toEqual({
+      scale: 1.5,
+      options: { radiusSet: "covalent", radii: { Al: 1 }, metalMetal: true },
+    });
+    expect(distanceBondCriterion({ bondRadiusSet: "vdw" })).toEqual({
+      scale: 0.6,
+      options: { radiusSet: "vdw", radii: undefined },
+    });
+    expect(distanceBondCriterion({ bondRadiusSet: "vdw", vdwScale: 0.8 }).scale).toBe(0.8);
+  });
+
+  it("drives the per-frame path too", () => {
+    // Al–C 1.96 Å: bonded covalently, not with the legacy vdW radii.
+    const positions = new Float32Array([0, 0, 0, 1.96, 0, 0]);
+    const elements = new Uint8Array([13, 6]);
+    expect(computeFrameDistanceBonds(positions, elements, 2, null).nBonds).toBe(1);
+    expect(
+      computeFrameDistanceBonds(positions, elements, 2, null, { bondRadiusSet: "vdw" }).nBonds,
+    ).toBe(0);
   });
 });

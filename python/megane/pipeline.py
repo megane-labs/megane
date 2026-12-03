@@ -32,7 +32,6 @@ Example::
 from __future__ import annotations
 
 import math
-import warnings
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Literal
 
@@ -550,22 +549,19 @@ class Representation(PipelineNode):
         self.mode = mode
 
 
-#: Default distance-bond threshold scale (``DEFAULT_BOND_SCALE`` in
-#: ``src/parsers/inferBondsJS.ts``).
+#: Default distance-bond threshold scale for covalent radii
+#: (``DEFAULT_BOND_SCALE`` in ``src/parsers/inferBondsJS.ts``).
 DEFAULT_BOND_SCALE = 1.3
-#: The van der Waals factor distance bonds used before covalent radii.
-_LEGACY_VDW_BOND_FACTOR = 0.6
+#: Default threshold scale for the legacy van der Waals radius set
+#: (``DEFAULT_VDW_BOND_SCALE`` in ``src/parsers/inferBondsJS.ts``).
+DEFAULT_VDW_BOND_SCALE = 0.6
+
+_BOND_RADIUS_SETS = ("covalent", "vdw")
 
 
-def _bond_scale_from_vdw_scale(vdw_scale: float) -> float:
-    """Convert a legacy vdW ``vdw_scale`` to a covalent ``bond_scale``.
-
-    Keeps how far it loosened or tightened the old default (0.6), exactly as
-    the viewer migrates a saved ``vdwScale``.
-    """
-    # Half-up to two decimals, as JavaScript's Math.round (Python's round()
-    # would give 1.62 for 0.75, the viewer 1.63).
-    return math.floor(vdw_scale / _LEGACY_VDW_BOND_FACTOR * DEFAULT_BOND_SCALE * 100 + 0.5) / 100
+def _check_scale(name: str, value: float | None) -> None:
+    if value is not None and not (math.isfinite(value) and value > 0):
+        raise ValueError(f"{name} must be positive, got {value!r}")
 
 
 def _normalize_bond_radii(bond_radii: Mapping[str, float]) -> dict[str, float]:
@@ -589,7 +585,9 @@ class AddBonds(PipelineNode):
     ``(r_i + r_j) * bond_scale``, where ``r`` is the covalent radius of Cordero
     et al. 2008 (the same table as ``ase.data.covalent_radii``) unless
     *bond_radii* overrides it, and never bonds two metal atoms unless
-    *metal_metal_bonds* is set.
+    *metal_metal_bonds* is set. ``bond_radius_set="vdw"`` switches to the
+    criterion used before covalent radii: van der Waals radii at
+    ``vdw_scale`` (default 0.6), with no metal rule.
 
     Args:
         source: ``"distance"`` for distance-based inference,
@@ -598,16 +596,21 @@ class AddBonds(PipelineNode):
         top: Path to a topology file (GROMACS ``.top`` or CHARMM/NAMD ``.psf``).
              When provided, *source* is ignored and bonds are read from the
              topology.
-        bond_scale: Threshold scale for distance inference. ``None`` (the
+        bond_radius_set: ``"covalent"`` or ``"vdw"`` (legacy). ``None`` (the
+             default) means covalent, unless *vdw_scale* is given: a node with
+             a ``vdw_scale`` and no radius set is a legacy vdW node, as in
+             pipelines saved before covalent radii.
+        bond_scale: Threshold scale for covalent radii. ``None`` (the
              default) uses the viewer's default, 1.3.
+        vdw_scale: Threshold scale for the vdW radius set. ``None`` uses the
+             viewer's default, 0.6.
         bond_radii: Per-element bonding radii in Å keyed by element symbol,
-             e.g. ``{"Al": 1.3}``, replacing that element's covalent radius.
-        metal_metal_bonds: Also bond two metal atoms by distance. Off by
-             default: covalent radii put the cation–cation contacts of ionic
-             solids (Na–Na in NaCl, Ti–Ti in TiO2) and the neighbours of a bulk
-             metal within bonding range.
-        vdw_scale: Deprecated. The old van der Waals threshold (default 0.6);
-             converted to ``bond_scale = vdw_scale / 0.6 * 1.3``.
+             e.g. ``{"Al": 1.3}``, replacing that element's radius in the
+             active radius set.
+        metal_metal_bonds: Also bond two metal atoms by covalent distance.
+             Off by default: covalent radii put the cation–cation contacts of
+             ionic solids (Na–Na in NaCl, Ti–Ti in TiO2) and the neighbours of
+             a bulk metal within bonding range. The vdW set has no metal rule.
 
     Ports:
         inp.particle — atom data
@@ -623,26 +626,24 @@ class AddBonds(PipelineNode):
         *,
         source: Literal["distance", "structure", "file"] = "distance",
         top: str | None = None,
+        bond_radius_set: Literal["covalent", "vdw"] | None = None,
         bond_scale: float | None = None,
+        vdw_scale: float | None = None,
         bond_radii: Mapping[str, float] | None = None,
         metal_metal_bonds: bool = False,
-        vdw_scale: float | None = None,
     ) -> None:
         super().__init__()
-        if vdw_scale is not None:
-            warnings.warn(
-                "AddBonds(vdw_scale=...) is deprecated: distance bonds now use covalent "
-                "radii; pass bond_scale (default 1.3) instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            if bond_scale is None:
-                bond_scale = _bond_scale_from_vdw_scale(vdw_scale)
-        if bond_scale is not None and not (math.isfinite(bond_scale) and bond_scale > 0):
-            raise ValueError(f"bond_scale must be positive, got {bond_scale!r}")
+        if bond_radius_set is not None and bond_radius_set not in _BOND_RADIUS_SETS:
+            raise ValueError(f'bond_radius_set must be "covalent" or "vdw", got {bond_radius_set!r}')
+        _check_scale("bond_scale", bond_scale)
+        _check_scale("vdw_scale", vdw_scale)
+        if bond_radius_set is None and vdw_scale is not None:
+            bond_radius_set = "vdw"
         self.source = "structure" if source == "file" else source
         self.top = top
+        self.bond_radius_set = bond_radius_set
         self.bond_scale = bond_scale
+        self.vdw_scale = vdw_scale
         self.bond_radii = _normalize_bond_radii(bond_radii or {})
         self.metal_metal_bonds = metal_metal_bonds
 
@@ -1115,22 +1116,25 @@ class Pipeline:
             return BoundaryCompletion(mode=nd.get("mode", "neighbors"))
         elif ntype == "add_bond":
             bond_source = nd.get("bondSource", "distance")
+            bond_radius_set = nd.get("bondRadiusSet")
             bond_scale = nd.get("bondScale")
-            legacy_vdw_scale = nd.get("vdwScale")
-            if bond_scale is None and isinstance(legacy_vdw_scale, (int, float)) and legacy_vdw_scale > 0:
-                bond_scale = _bond_scale_from_vdw_scale(legacy_vdw_scale)
+            vdw_scale = nd.get("vdwScale")
             bond_radii = nd.get("bondRadii") or None
             metal_metal_bonds = bool(nd.get("metalMetalBonds", False))
             if bond_source == "file":
                 return AddBonds(
                     top=nd.get("bondFileName", ""),
+                    bond_radius_set=bond_radius_set,
                     bond_scale=bond_scale,
+                    vdw_scale=vdw_scale,
                     bond_radii=bond_radii,
                     metal_metal_bonds=metal_metal_bonds,
                 )
             return AddBonds(
                 source=bond_source,
+                bond_radius_set=bond_radius_set,
                 bond_scale=bond_scale,
+                vdw_scale=vdw_scale,
                 bond_radii=bond_radii,
                 metal_metal_bonds=metal_metal_bonds,
             )
@@ -1358,8 +1362,12 @@ class Pipeline:
                 base["bondFileData"] = self._parse_top_bonds(node)
             else:
                 base["bondSource"] = node.source
+            if node.bond_radius_set is not None:
+                base["bondRadiusSet"] = node.bond_radius_set
             if node.bond_scale is not None:
                 base["bondScale"] = node.bond_scale
+            if node.vdw_scale is not None:
+                base["vdwScale"] = node.vdw_scale
             if node.bond_radii:
                 base["bondRadii"] = dict(node.bond_radii)
             if node.metal_metal_bonds:

@@ -1939,10 +1939,12 @@ pub fn parse_jcampdx(text: &str) -> Result<SpectrumResult, JsError> {
 
 /// Infer bonds from interatomic distances: bond when
 /// `d <= (r_i + r_j) * scale`, `r` the covalent radius (Cordero 2008, as ASE)
-/// unless `override_elements[k]` is given `override_radii[k]`, and never
-/// between two metals unless `metal_metal`. Returns flat Uint32Array
-/// [a0, b0, a1, b1, ...].
+/// — or, with `vdw_radii`, the legacy van der Waals radius — unless
+/// `override_elements[k]` is given `override_radii[k]`. With covalent radii
+/// two metals never bond unless `metal_metal`; the vdW set has no metal rule.
+/// Returns flat Uint32Array [a0, b0, a1, b1, ...].
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn infer_bonds_distance(
     positions: &[f32],
     elements: &[u8],
@@ -1951,11 +1953,17 @@ pub fn infer_bonds_distance(
     override_elements: &[u8],
     override_radii: &[f32],
     metal_metal: bool,
+    vdw_radii: bool,
 ) -> Uint32Array {
-    let criterion = bonds::BondCriterion {
-        radii: bonds::BondRadii::with_overrides(&override_pairs(override_elements, override_radii)),
-        scale,
-        metal_metal,
+    let overrides = override_pairs(override_elements, override_radii);
+    let criterion = if vdw_radii {
+        bonds::BondCriterion::vdw(scale, &overrides)
+    } else {
+        bonds::BondCriterion {
+            radii: bonds::BondRadii::with_overrides(&overrides),
+            scale,
+            metal_metal,
+        }
     };
     let result = bonds::infer_bonds_distance(positions, elements, n_atoms as usize, &criterion);
     Uint32Array::from(&bonds::flatten_pairs(&result)[..])

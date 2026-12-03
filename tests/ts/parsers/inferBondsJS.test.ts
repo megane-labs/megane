@@ -10,7 +10,13 @@ import {
   resolveBondRadii,
   type DistanceBondOptions,
 } from "@/parsers/inferBondsJS";
-import { COVALENT_RADII, DEFAULT_COVALENT_RADIUS, isMetal } from "@/constants";
+import {
+  COVALENT_RADII,
+  DEFAULT_COVALENT_RADIUS,
+  DEFAULT_RADIUS,
+  VDW_RADII,
+  isMetal,
+} from "@/constants";
 
 describe("inferBondsDistanceJS", () => {
   it("returns empty array for 0 atoms", () => {
@@ -651,6 +657,77 @@ describe("inferBondsDistanceJS — covalent radii, overrides and the metal rule"
     // A bulk-metal pair (Cu–Cu 2.55 Å) and a metal–non-metal pair (Cu–O).
     const cu = new Float32Array([0, 0, 0, 2.55, 0, 0, 0, 1.9, 0]);
     expect(pairs(inferBondsDistanceJS(cu, new Uint8Array([29, 29, 8]), 3))).toEqual(["0-2"]);
+  });
+});
+
+describe("inferBondsDistanceJS — legacy van der Waals radius set", () => {
+  const vdw = { radiusSet: "vdw" as const };
+  const pairs = (bonds: Uint32Array): string[] => {
+    const out: string[] = [];
+    for (let i = 0; i < bonds.length; i += 2) out.push(`${bonds[i]}-${bonds[i + 1]}`);
+    return out.sort();
+  };
+
+  it("reproduces the pre-covalent criterion", () => {
+    // Al–C 1.96 Å: (1.54 + 1.70) × 0.6 = 1.944 Å in the vdW set — the bond
+    // the old criterion missed — but (1.21 + 0.76) × 1.3 = 2.56 Å covalent.
+    const alC = new Float32Array([0, 0, 0, 1.96, 0, 0]);
+    const elements = new Uint8Array([13, 6]);
+    expect(inferBondsDistanceJS(alC, elements, 2, 0.6, null, vdw)).toHaveLength(0);
+    expect(pairs(inferBondsDistanceJS(alC, elements, 2, 0.7, null, vdw))).toEqual(["0-1"]);
+    expect(pairs(inferBondsDistanceJS(alC, elements, 2))).toEqual(["0-1"]);
+  });
+
+  it("has no metal rule and applies overrides to the vdW radii", () => {
+    // Cu–Cu 2.2 Å: (1.88 + 1.88) × 0.6 = 2.256 Å.
+    const cu = new Float32Array([0, 0, 0, 2.2, 0, 0]);
+    const el = new Uint8Array([29, 29]);
+    expect(pairs(inferBondsDistanceJS(cu, el, 2, 0.6, null, vdw))).toEqual(["0-1"]);
+    expect(
+      pairs(inferBondsDistanceJS(cu, el, 2, 0.6, null, { ...vdw, metalMetal: false })),
+    ).toEqual(["0-1"]);
+    // Cu at 1.6 Å: (1.6 + 1.6) × 0.6 = 1.92 Å.
+    expect(inferBondsDistanceJS(cu, el, 2, 0.6, null, { ...vdw, radii: { Cu: 1.6 } })).toHaveLength(
+      0,
+    );
+  });
+
+  it("builds the vdW table from VDW_RADII", () => {
+    const table = bondRadiusTable(null, "vdw");
+    expect(table).toBe(bondRadiusTable({}, "vdw"));
+    expect(table[6]).toBeCloseTo(VDW_RADII[6], 6);
+    expect(table[13]).toBeCloseTo(1.54, 6);
+    expect(table[0]).toBeCloseTo(DEFAULT_RADIUS, 6);
+    expect(bondRadiusTable({ Al: 1.8 }, "vdw")[13]).toBeCloseTo(1.8, 6);
+    expect(table).not.toBe(bondRadiusTable());
+  });
+
+  it("matches brute force in a periodic box", () => {
+    const n = 600;
+    const box = new Float32Array([16, 0, 0, 0, 16, 0, 0, 0, 16]);
+    let s = 9;
+    const next = (): number => ((s = (Math.imul(s, 1103515245) + 12345) >>> 0) >>> 8) / 16777216;
+    const positions = new Float32Array(n * 3).map(() => next() * 16);
+    const heavy = [19, 11, 16, 17, 26, 53, 55];
+    const elements = new Uint8Array(n).map((_, i) =>
+      i % 13 === 0 ? heavy[(i / 13) % heavy.length] : [1, 1, 6, 7, 8][i % 5],
+    );
+    const table = bondRadiusTable(null, "vdw");
+    const expected = new Set<string>();
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        let d2 = 0;
+        for (let k = 0; k < 3; k++) {
+          let d = positions[j * 3 + k] - positions[i * 3 + k];
+          d -= 16 * Math.round(d / 16);
+          d2 += d * d;
+        }
+        const th = (table[elements[i]] + table[elements[j]]) * 0.8;
+        if (d2 > 0.16 && d2 <= th * th) expected.add(`${i}-${j}`);
+      }
+    }
+    const got = new Set(pairs(inferBondsDistanceJS(positions, elements, n, 0.8, box, vdw)));
+    expect(got).toEqual(expected);
   });
 });
 

@@ -1398,17 +1398,29 @@ class TestPipelineEditorFieldRoundTrip:
         assert node["metalMetalBonds"] is True
         assert "vdwScale" not in node
 
-    def test_legacy_vdw_scale_is_converted(self):
+    def test_legacy_vdw_scale_loads_in_the_vdw_set(self):
         d = {
             "version": 3,
-            "nodes": [{"id": "ab", "type": "add_bond", "bondSource": "distance", "vdwScale": 0.75}],
+            "nodes": [
+                {"id": "ab", "type": "add_bond", "bondSource": "distance", "vdwScale": 0.75},
+                {
+                    "id": "cov",
+                    "type": "add_bond",
+                    "bondSource": "distance",
+                    "bondRadiusSet": "covalent",
+                    "vdwScale": 0.7,
+                },
+            ],
             "edges": [],
         }
-        node = Pipeline.from_dict(d).to_dict()["nodes"][0]
-        # 0.75 / 0.6 × 1.3 = 1.625: loosened by the same 25 % as before,
-        # rounded half-up like the viewer.
-        assert node["bondScale"] == 1.63
-        assert "vdwScale" not in node
+        nodes = {n["id"]: n for n in Pipeline.from_dict(d).to_dict()["nodes"]}
+        # Saved before covalent radii: it keeps drawing the vdW bonds it drew.
+        assert nodes["ab"]["bondRadiusSet"] == "vdw"
+        assert nodes["ab"]["vdwScale"] == 0.75
+        assert "bondScale" not in nodes["ab"]
+        # An explicit radius set wins; the vdW scale is kept for a switch back.
+        assert nodes["cov"]["bondRadiusSet"] == "covalent"
+        assert nodes["cov"]["vdwScale"] == 0.7
 
     def test_file_url_preserved(self):
         assert self._round_trip()["loader-1"]["fileUrl"] == "https://example.org/1crn.pdb"
@@ -1468,17 +1480,35 @@ class TestPipelineEditorFieldRoundTrip:
         assert node["bondSource"] == "file"
         assert node["bondScale"] == 1.4
 
-    def test_deprecated_vdw_scale_argument_converts(self):
-        with pytest.warns(DeprecationWarning, match="bond_scale"):
-            node = AddBonds(vdw_scale=0.5)
-        assert node.bond_scale == 1.08
-        with pytest.warns(DeprecationWarning):
-            assert AddBonds(vdw_scale=0.5, bond_scale=1.2).bond_scale == 1.2
+    def test_vdw_scale_selects_the_legacy_vdw_set(self):
+        node = AddBonds(vdw_scale=0.5)
+        assert node.bond_radius_set == "vdw"
+        assert node.vdw_scale == 0.5
+        assert node.bond_scale is None
+        # An explicit radius set wins.
+        assert AddBonds(vdw_scale=0.5, bond_radius_set="covalent").bond_radius_set == "covalent"
+        assert AddBonds().bond_radius_set is None
 
+    def test_radius_set_serializes(self):
+        pipe = Pipeline()
+        a = pipe.add_node(AddBonds(bond_radius_set="vdw"))
+        b = pipe.add_node(AddBonds(bond_radius_set="covalent", bond_scale=1.4, vdw_scale=0.8))
+        by_id = {n["id"]: n for n in pipe.to_dict()["nodes"]}
+        assert by_id[a._id]["bondRadiusSet"] == "vdw"
+        assert "vdwScale" not in by_id[a._id]
+        assert by_id[b._id]["bondRadiusSet"] == "covalent"
+        assert by_id[b._id]["bondScale"] == 1.4
+        assert by_id[b._id]["vdwScale"] == 0.8
+
+    def test_radius_set_is_validated(self):
+        with pytest.raises(ValueError, match="bond_radius_set"):
+            AddBonds(bond_radius_set="ionic")
+
+    @pytest.mark.parametrize("name", ["bond_scale", "vdw_scale"])
     @pytest.mark.parametrize("scale", [0.0, -1.0, float("nan"), float("inf")])
-    def test_bond_scale_must_be_positive(self, scale):
-        with pytest.raises(ValueError, match="bond_scale"):
-            AddBonds(bond_scale=scale)
+    def test_scales_must_be_positive(self, name, scale):
+        with pytest.raises(ValueError, match=name):
+            AddBonds(**{name: scale})
 
     @pytest.mark.parametrize(
         ("radii", "message"),

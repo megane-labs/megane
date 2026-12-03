@@ -171,6 +171,42 @@ pub fn is_metal(atomic_num: u8) -> bool {
     )
 }
 
+/// Van der Waals radius in Å assumed for an element outside [`VDW_RADII`]
+/// (no element at all), as `DEFAULT_RADIUS` in `src/constants.ts`.
+pub const DEFAULT_VDW_RADIUS: f32 = 1.5;
+
+/// Van der Waals radii in Å for Z = 1..=118, indexed by `Z - 1`: the VESTA
+/// `elements.ini` values of `VDW_RADII` in `src/constants.ts` (pinned by
+/// `tests/ts/parsers/covalentRadiiParity.test.ts`). Distance bonds compared
+/// against these, at 0.6 × their sum, before covalent radii; the "vdw"
+/// radius set ([`crate::bonds::BondRadii::vdw`]) keeps that criterion.
+pub const VDW_RADII: [f32; 118] = [
+    1.20, 1.40, 1.40, 1.40, 1.40, 1.70, 1.55, 1.52, // H..O
+    1.47, 1.54, 1.54, 1.54, 1.54, 2.10, 1.80, 1.80, // F..S
+    1.75, 1.88, 1.88, 1.88, 1.88, 1.88, 1.88, 1.88, // Cl..Cr
+    1.88, 1.88, 1.88, 1.88, 1.88, 1.88, 1.88, 1.88, // Mn..Ge
+    1.85, 1.90, 1.85, 2.02, 2.02, 2.02, 2.02, 2.02, // As..Zr
+    2.02, 2.02, 2.02, 2.02, 2.02, 2.02, 2.02, 2.02, // Nb..Cd
+    2.02, 2.02, 2.00, 2.06, 1.98, 2.16, 2.16, 2.16, // In..Ba
+    2.16, 2.16, 2.16, 2.16, 2.16, 2.16, 2.16, 2.16, // La..Gd
+    2.16, 2.16, 2.16, 2.16, 2.16, 2.16, 2.16, 2.16, // Tb..Hf
+    2.16, 2.16, 2.16, 2.16, 2.16, 2.16, 2.16, 2.16, // Ta..Hg
+    2.16, 2.16, 2.16, 2.16, 2.16, 2.16, 2.16, 2.16, // Tl..Ra
+    2.16, 2.16, 2.16, 2.16, 2.16, 2.16, 2.16, 2.16, // Ac..Cm
+    2.16, 2.16, 2.16, 2.16, 2.16, 2.16, 2.16, 2.16, // Bk..Rf
+    2.16, 2.16, 2.16, 2.16, 2.16, 2.16, 2.16, 2.16, // Db..Cn
+    2.16, 2.16, 2.16, 2.16, 2.16, 2.16, // Nh..Og
+];
+
+/// Van der Waals radius in Å of `atomic_num` (see [`VDW_RADII`]), or
+/// [`DEFAULT_VDW_RADIUS`] when the table has none.
+pub fn vdw_radius(atomic_num: u8) -> f32 {
+    match atomic_num {
+        1..=118 => VDW_RADII[atomic_num as usize - 1],
+        _ => DEFAULT_VDW_RADIUS,
+    }
+}
+
 // ── Mass → atomic number ──────────────────────────────────────────────────
 
 /// `(mass in amu, atomic number)` for every element [`mass_to_atomic_num`]
@@ -553,6 +589,17 @@ pub(crate) fn element_from_atom_name_in_residue(name: &str, res_name: &str) -> u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vdw_radius_is_the_vesta_table_with_a_fallback() {
+        assert_eq!(vdw_radius(1), 1.20);
+        assert_eq!(vdw_radius(6), 1.70);
+        assert_eq!(vdw_radius(13), 1.54);
+        assert_eq!(vdw_radius(118), VDW_RADII[117]);
+        for z in [0, 119, 255] {
+            assert_eq!(vdw_radius(z), DEFAULT_VDW_RADIUS, "Z {z}");
+        }
+    }
 
     #[test]
     fn covalent_radius_is_cordero_2008_with_a_carbon_like_fallback() {

@@ -42,7 +42,11 @@ import type {
 } from "./types";
 import { defaultParams } from "./types";
 import { QUICK_STYLE_NODE_PREFIX, isInspectorLayerId, isQuickStyleId } from "./inspectorSync";
-import { DEFAULT_BOND_SCALE } from "../parsers/inferBondsJS";
+import {
+  DEFAULT_BOND_SCALE,
+  DEFAULT_VDW_BOND_SCALE,
+  type BondRadiusSet,
+} from "../parsers/inferBondsJS";
 
 export type QuickStyleLabels = "none" | LabelGeneratorParams["source"];
 
@@ -57,7 +61,10 @@ export interface QuickStyle {
   atomOpacity: number;
   bondScale: number;
   bondOpacity: number;
-  /** add_bond's distance tolerance; null when bonds are not inferred by distance. */
+  /**
+   * add_bond's distance tolerance — `bondScale`, or `vdwScale` in the vdW
+   * radius set; null when bonds are not inferred by distance.
+   */
   bondTolerance: number | null;
   labels: QuickStyleLabels;
   perspective: boolean;
@@ -87,6 +94,8 @@ export interface QuickStyleAvailability {
   foreignLabels: boolean;
   /** Color / representation / modify nodes the user (or chat) authored. */
   foreignStyleNodes: number;
+  /** The radius set `bondTolerance` scales (null when it is null). */
+  bondRadiusSet: BondRadiusSet | null;
 }
 
 export interface QuickStyleState {
@@ -206,7 +215,11 @@ export function readQuickStyle(nodes: Node<PipelineNodeData>[], edges: Edge[]): 
       bondScale: bonds?.scale ?? 1,
       bondOpacity: bonds?.opacity ?? 1,
       bondTolerance:
-        addBond?.bondSource === "distance" ? (addBond.bondScale ?? DEFAULT_BOND_SCALE) : null,
+        addBond?.bondSource !== "distance"
+          ? null
+          : addBond.bondRadiusSet === "vdw"
+            ? (addBond.vdwScale ?? DEFAULT_VDW_BOND_SCALE)
+            : (addBond.bondScale ?? DEFAULT_BOND_SCALE),
       labels: labels?.source ?? "none",
       perspective: vp?.perspective ?? false,
       cellAxesVisible: vp?.cellAxesVisible ?? true,
@@ -221,6 +234,8 @@ export function readQuickStyle(nodes: Node<PipelineNodeData>[], edges: Edge[]): 
       bonds: !!bondSrc,
       foreignLabels,
       foreignStyleNodes,
+      bondRadiusSet:
+        addBond?.bondSource === "distance" ? (addBond.bondRadiusSet ?? "covalent") : null,
     },
   };
 }
@@ -487,8 +502,10 @@ export function applyQuickStyle(
     }
     if (bondSrc && n.id === bondSrc.id && n.type === "add_bond" && style.bondTolerance !== null) {
       const p = n.data.params as AddBondParams;
-      if (p.bondSource !== "distance" || p.bondScale === style.bondTolerance) return n;
-      return { ...n, data: { ...n.data, params: { ...p, bondScale: style.bondTolerance } } };
+      if (p.bondSource !== "distance") return n;
+      const key = p.bondRadiusSet === "vdw" ? "vdwScale" : "bondScale";
+      if (p[key] === style.bondTolerance) return n;
+      return { ...n, data: { ...n.data, params: { ...p, [key]: style.bondTolerance } } };
     }
     if (vectors && n.id === vectors.id && style.vectorScale !== null) {
       const p = n.data.params as VectorOverlayParams;

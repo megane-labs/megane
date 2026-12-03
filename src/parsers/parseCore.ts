@@ -16,7 +16,13 @@ import { deserializeScalarChannels, deserializeVectorChannels } from "./vectorCh
 import { labelsFromText } from "./labels";
 import { perfMark, perfMeasure } from "../perf";
 import { structureExtFromFileName, type TrajectoryKind } from "./fileNames";
-import { DEFAULT_BOND_SCALE, resolveBondRadii, type BondRadii } from "./inferBondsJS";
+import {
+  DEFAULT_BOND_SCALE,
+  DEFAULT_VDW_BOND_SCALE,
+  resolveBondRadii,
+  type BondRadii,
+  type BondRadiusSet,
+} from "./inferBondsJS";
 
 export interface StructureParseResult {
   snapshot: Snapshot;
@@ -468,6 +474,7 @@ interface WasmModule {
     override_elements: Uint8Array,
     override_radii: Float32Array,
     metal_metal: boolean,
+    vdw_radii: boolean,
   ) => Uint32Array;
   parse_top_bonds: (text: string, n_atoms: number) => Uint32Array;
   parse_top_bonds_with_includes: (
@@ -1651,26 +1658,34 @@ export function collectResultBuffers(result: StructureParseResult | XTCParseResu
 
 /**
  * Infer bonds from interatomic distances in the Rust core (the criterion
- * `inferBondsDistanceJS` ports): bond when d ≤ (r_i + r_j) × scale, with
- * covalent radii unless `radii` overrides an element, and never between two
- * metals unless `metalMetal`. Main-thread.
+ * `inferBondsDistanceJS` ports): bond when d ≤ (r_i + r_j) × scale, with the
+ * radii of `radiusSet` (covalent by default) unless `radii` overrides an
+ * element; with covalent radii two metals bond only with `metalMetal`.
+ * Main-thread.
  */
 export async function inferBondsDistance(
   positions: Float32Array,
   elements: Uint8Array,
   nAtoms: number,
-  options: { scale?: number; radii?: BondRadii | null; metalMetal?: boolean } = {},
+  options: {
+    scale?: number;
+    radiusSet?: BondRadiusSet;
+    radii?: BondRadii | null;
+    metalMetal?: boolean;
+  } = {},
 ): Promise<Uint32Array> {
   await ensureInit();
+  const vdw = options.radiusSet === "vdw";
   const overrides = resolveBondRadii(options.radii);
   return wasmModule!.infer_bonds_distance(
     positions,
     elements,
     nAtoms,
-    options.scale ?? DEFAULT_BOND_SCALE,
+    options.scale ?? (vdw ? DEFAULT_VDW_BOND_SCALE : DEFAULT_BOND_SCALE),
     Uint8Array.from(overrides, ([z]) => z),
     Float32Array.from(overrides, ([, r]) => r),
     options.metalMetal ?? false,
+    vdw,
   );
 }
 
