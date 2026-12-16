@@ -3,32 +3,46 @@ name: Release Dry Run
 on:
   workflow_dispatch:
 
+# A called workflow's jobs get at most what the calling job grants. The publish
+# and deploy jobs that request id-token / pages are skipped in a dry run, but
+# the grant must still cover what they declare.
 permissions:
   contents: read
-  id-token: write
-  pages: write
 
 jobs:
   dry-run-npm:
     name: "Dry run: npm"
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/publish-npm.yml
     with:
       dry_run: true
 
   dry-run-pypi:
     name: "Dry run: PyPI"
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/publish-pypi.yml
     with:
       dry_run: true
 
   dry-run-vscode:
     name: "Dry run: VS Code Marketplace"
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/publish-vscode.yml
     with:
       dry_run: true
 
   dry-run-docs:
     name: "Dry run: Docs"
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     uses: ./.github/workflows/docs.yml
     with:
       dry_run: true

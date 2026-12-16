@@ -145,6 +145,56 @@ front saves a round trip:
 4. Open a pull request against `main` and fill out the PR template.
 5. A maintainer will review your PR. Please address any feedback promptly.
 
+## CI credentials (maintainers)
+
+Publishing and deploying use short-lived OIDC credentials wherever the target supports them, so the repository holds as few long-lived secrets as possible. Every secret that remains belongs to a GitHub **environment**, except the Codecov token.
+
+| Workflow | Credential | Where it lives |
+| --- | --- | --- |
+| `publish-pypi.yml` | PyPI trusted publishing (OIDC) | pypi.org → project → Publishing: `megane-labs/megane`, `publish-pypi.yml`, environment `pypi` |
+| `publish-npm.yml` | npm trusted publishing (OIDC) | npmjs.com → `megane-viewer` → Settings → Trusted publishing: `megane-labs/megane`, `publish-npm.yml`, environment `npm` |
+| `publish-vscode.yml` | Marketplace trusted publishing (OIDC, `vsce publish --oidc`) | marketplace.visualstudio.com/manage → publisher → Trusted Publishing: `megane-labs`, `megane`, `publish-vscode.yml`, environment `vscode` |
+| `deploy.yml` | AWS IAM role via OIDC | `AWS_ROLE_ARN` repository variable; the role trusts `repo:megane-labs/megane:environment:demo` |
+| `deploy-llm-proxy.yml` | `CLOUDFLARE_API_TOKEN` | secret of the `cloudflare` environment |
+| LLM proxy Worker | `PLAMO_API_KEY`, `OPENROUTER_API_KEY` | Worker secrets only (`wrangler secret put`), never in GitHub |
+| `llm-prompt-eval.yml`, `llm-flow-eval.yml` | `OPENROUTER_API_KEY` / `PLAMO_API_KEY` / `ANTHROPIC_API_KEY` | secrets of the `llm-eval` environment; only the provider `MEGANE_LLM_BENCH_PROVIDER` selects is needed |
+| `ci.yml` | `CODECOV_TOKEN` | repository Actions secret **and** Dependabot secret (see above) |
+
+Rules the workflows follow, which new workflows should keep:
+
+- **Build where nothing can be published, publish where nothing is built.** `npm ci` runs every dependency's install scripts, so a job that runs it never has `id-token: write` or a deploy secret. The package, VSIX or site is built in one job and handed to a separate publish job as an artifact.
+- **Least privilege per job.** Workflows default to `permissions: contents: read`; `id-token: write` and other grants are given only to the job that needs them.
+- **No persisted checkout credentials** (`persist-credentials: false`) unless the job pushes, and **no dependency cache** in publish and deploy workflows.
+
+Environment settings (Settings → Environments):
+
+- `npm`, `pypi`, `vscode`: deployment tags `v*` only. Release tags should also be protected by a tag ruleset so only maintainers can create `v*` tags.
+- `demo`, `cloudflare`: deployment branch `main` only.
+- `llm-eval`: no branch restriction, because PR runs deploy from the PR ref. Use a provider key that is separate from the proxy's and has a spending limit.
+
+The AWS role for `deploy.yml` needs an IAM OIDC identity provider for `token.actions.githubusercontent.com` (audience `sts.amazonaws.com`) and this trust policy:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": { "Federated": "arn:aws:iam::<account-id>:oidc-provider/token.actions.githubusercontent.com" },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+          "token.actions.githubusercontent.com:sub": "repo:megane-labs/megane:environment:demo"
+        }
+      }
+    }
+  ]
+}
+```
+
+Its permissions are those `deploy/terraform` needs: the Terraform state bucket, the site bucket and its policy, CloudFront, ACM and the Route 53 records.
+
 ## Reporting Issues
 
 Use the GitHub issue templates for bug reports and feature requests. Include as much detail as possible, especially the file format you were viewing and steps to reproduce the problem.

@@ -1,5 +1,11 @@
 name: Deploy LLM Proxy Worker
 
+# Only CLOUDFLARE_API_TOKEN comes from GitHub, as a secret of the `cloudflare`
+# environment (deployable from main only). The provider keys the Worker uses
+# (PLAMO_API_KEY, OPENROUTER_API_KEY) are NOT stored in GitHub: they are Worker
+# secrets set once with `wrangler secret put` (see workers/llm-proxy/wrangler.toml),
+# and Cloudflare keeps them across deploys.
+
 on:
   push:
     branches: [main]
@@ -18,18 +24,22 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    environment: cloudflare
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # wrangler v4 (workers/llm-proxy devDependency) requires Node 22+. On
       # Node 20 the wrangler-action rejects the local install and falls back
       # to wrangler@3.90.0, which ERESOLVEs against @cloudflare/workers-types
       # v5 — the reason every deploy after PR #666 still failed.
+      #
+      # No dependency cache in deploy workflows: a cache written by another
+      # run must not be able to change what gets deployed.
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: workers/llm-proxy/package-lock.json
 
       - name: Install dependencies
         working-directory: workers/llm-proxy
@@ -49,16 +59,3 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           workingDirectory: workers/llm-proxy
           command: deploy
-          # Upload both provider API keys as Worker secrets on every deploy.
-          # The Worker skips any provider whose key is empty at request time,
-          # but both repository secrets (PLAMO_API_KEY, OPENROUTER_API_KEY)
-          # must exist — wrangler-action fails on a name whose env value is
-          # missing. The values are read from the job env below; only the
-          # names are listed here. Cloudflare persists Worker secrets across
-          # deploys, so this is idempotent.
-          secrets: |
-            PLAMO_API_KEY
-            OPENROUTER_API_KEY
-        env:
-          PLAMO_API_KEY: ${{ secrets.PLAMO_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}

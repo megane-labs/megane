@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Releases and deploys no longer use long-lived tokens where the target supports OIDC.** npm (`megane-viewer`) and the VS Code Marketplace now publish through trusted publishing, like PyPI already did, and the demo deploy assumes an AWS IAM role instead of using access keys; `NPM_TOKEN`, `VSCE_PAT` and the AWS access keys are gone from the repository. The remaining secrets moved to GitHub environments (`cloudflare`, `llm-eval`), the LLM proxy's provider keys are kept only as Cloudflare Worker secrets, and every publish/deploy workflow now builds in a job that cannot request credentials. `@vscode/vsce` is 4.1 (needed for `--oidc`). Maintainer setup: CONTRIBUTING.md → *CI credentials*.
+
 ## [0.22.0] - 2026-12-03
 
 ### Added

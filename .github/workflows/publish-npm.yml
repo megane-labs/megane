@@ -1,5 +1,16 @@
 name: Publish to npm
 
+# Publishes megane-viewer with npm trusted publishing (OIDC): there is no npm
+# token anywhere in this repository. npm trusts this exact workflow file
+# (publish-npm.yml) in megane-labs/megane, running in the `npm` environment;
+# the trust relationship lives on npmjs.com (package settings -> Trusted
+# publishing). Provenance is attached automatically.
+#
+# The package is built in a job that cannot mint an OIDC token, and only the
+# finished tarball reaches the publish job. `npm ci` runs every dependency's
+# install scripts, so a compromised dependency must never run in a job that can
+# request a publish credential.
+
 on:
   push:
     tags:
@@ -19,15 +30,15 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
-  publish:
-    name: Build and publish to npm
+  build:
+    name: Build npm package
     runs-on: ubuntu-latest
-    environment: ${{ (!inputs.dry_run) && 'npm' || '' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -36,11 +47,11 @@ jobs:
       - name: Install wasm-pack
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
 
+      # No dependency cache in release workflows: a cache written by another
+      # run must not be able to change what gets published.
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
-          registry-url: "https://registry.npmjs.org"
 
       - run: npm ci
 
@@ -63,8 +74,47 @@ jobs:
         if: inputs.dry_run
         run: npm publish --dry-run --access public
 
+      - name: Pack tarball
+        run: |
+          mkdir -p npm-dist
+          npm pack --pack-destination npm-dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: npm-dist/*.tgz
+          if-no-files-found: error
+
+  publish:
+    name: Publish to npm
+    if: ${{ !inputs.dry_run }}
+    needs: build
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # Trusted publishing needs npm >= 11.5.1, which Node 22's bundled npm is
+      # not; Node 24 ships npm 11.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Check npm supports trusted publishing
+        run: |
+          node -e '
+            const [a, b, c] = process.argv[1].split(".").map(Number);
+            if (a * 1e6 + b * 1e3 + c < 11005001) {
+              console.error(`::error::npm ${process.argv[1]} is older than 11.5.1 and cannot use trusted publishing`);
+              process.exit(1);
+            }
+          ' "$(npm --version)"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+          path: npm-dist
+
       - name: Publish to npm
-        if: ${{ !inputs.dry_run }}
-        run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish npm-dist/*.tgz --access public

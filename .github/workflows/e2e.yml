@@ -69,6 +69,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           # A pull_request checkout is the PR merged into its base: the first
           # parent is the base, so HEAD^1..HEAD is exactly what the PR changes.
           fetch-depth: 2
@@ -109,6 +110,8 @@ jobs:
       MEGANE_E2E_REQUIRE_BASELINE: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/e2e-setup
 
@@ -178,6 +181,8 @@ jobs:
       MEGANE_E2E_NO_WEBSERVER: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/e2e-setup
         with:
