@@ -154,7 +154,7 @@ Publishing and deploying use short-lived OIDC credentials wherever the target su
 | `publish-pypi.yml` | PyPI trusted publishing (OIDC) | pypi.org → project → Publishing: `megane-labs/megane`, `publish-pypi.yml`, environment `pypi` |
 | `publish-npm.yml` | npm trusted publishing (OIDC) | npmjs.com → `megane-viewer` → Settings → Trusted publishing: `megane-labs/megane`, `publish-npm.yml`, environment `npm` |
 | `publish-vscode.yml` | Marketplace trusted publishing (OIDC, `vsce publish --oidc`) | marketplace.visualstudio.com/manage → publisher → Trusted Publishing: `megane-labs`, `megane`, `publish-vscode.yml`, environment `vscode` |
-| `deploy.yml` | AWS IAM role via OIDC | `AWS_ROLE_ARN` repository variable; the role trusts `repo:megane-labs/megane:environment:demo` |
+| `deploy.yml` | AWS IAM role via OIDC | `AWS_ROLE_ARN` repository variable; the role trusts `repo:megane-labs@320438156/megane@1168431595:environment:demo` |
 | `deploy-llm-proxy.yml` | `CLOUDFLARE_API_TOKEN` | secret of the `cloudflare` environment |
 | LLM proxy Worker | `PLAMO_API_KEY`, `OPENROUTER_API_KEY` | Worker secrets only (`wrangler secret put`), never in GitHub |
 | `llm-prompt-eval.yml`, `llm-flow-eval.yml` | `OPENROUTER_API_KEY` / `PLAMO_API_KEY` / `ANTHROPIC_API_KEY` | secrets of the `llm-eval` environment; only the provider `MEGANE_LLM_BENCH_PROVIDER` selects is needed |
@@ -185,13 +185,15 @@ The AWS role for `deploy.yml` needs an IAM OIDC identity provider for `token.act
       "Condition": {
         "StringEquals": {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "repo:megane-labs/megane:environment:demo"
+          "token.actions.githubusercontent.com:sub": "repo:megane-labs@320438156/megane@1168431595:environment:demo"
         }
       }
     }
   ]
 }
 ```
+
+The subject is in GitHub's immutable format, `repo:<owner>@<owner-id>/<repo>@<repo-id>:environment:<name>`, which GitHub applies to repositories created, renamed or transferred since July 2026; this repository was transferred to `megane-labs`, so the name-only form (`repo:megane-labs/megane:…`) is rejected with `Not authorized to perform sts:AssumeRoleWithWebIdentity`. The IDs come from `gh api repos/megane-labs/megane --jq '{owner_id: .owner.id, repo_id: .id}'`, and a rejected attempt's actual subject is the `userIdentity.userName` of the `AssumeRoleWithWebIdentity` event in CloudTrail (ap-northeast-1).
 
 Its permissions are those `deploy/terraform` needs: the Terraform state bucket, the site bucket and its policy, CloudFront, ACM and the Route 53 records.
 
