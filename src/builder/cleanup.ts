@@ -3,7 +3,7 @@
  * an MMFF94s minimisation, UFF where MMFF has no parameters) and put the
  * result back where the molecule was.
  *
- * `megane-rdkit` exposes embedding, not minimisation from given coordinates,
+ * `rdkit-wasm` exposes embedding, not minimisation from given coordinates,
  * so each bonded molecule goes to it as a V2000 mol block of its own atoms
  * and bonds with hydrogens as they are (`addHs` off keeps RDKit's atom order
  * equal to ours), and the conformer that comes back is rigidly superposed on

@@ -41,7 +41,7 @@ from megane.writers import StructureFormat, format_from_path
 __all__ = ["Builder"]
 
 _STATIC_DIR = pathlib.Path(__file__).parent / "static"
-_RDKIT_WASM = _STATIC_DIR / "megane-rdkit.wasm"
+_RDKIT_WASM = _STATIC_DIR / "rdkit-wasm.wasm"
 _FORMATS: tuple[StructureFormat, ...] = ("xyz", "pdb", "mol", "cif", "poscar")
 
 

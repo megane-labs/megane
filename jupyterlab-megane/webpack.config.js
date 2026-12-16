@@ -39,13 +39,13 @@ module.exports = {
     new webpack.NormalModuleReplacementPlugin(/^\.\/embed\.worker\?worker$/, (resource) => {
       resource.request = path.resolve(__dirname, "../src/builder/library/embedWorker.webpack.ts");
     }),
-    // ...and imports RDKit's `.wasm` by URL (Vite `?url`). megane-rdkit's
+    // ...and imports RDKit's `.wasm` by URL (Vite `?url`). rdkit-wasm's
     // `exports` map does not list the file, so point at it directly.
-    new webpack.NormalModuleReplacementPlugin(/^megane-rdkit\/dist\/megane-rdkit\.wasm\?url$/, (resource) => {
+    new webpack.NormalModuleReplacementPlugin(/^rdkit-wasm\/dist\/rdkit-wasm\.wasm\?url$/, (resource) => {
       resource.request =
-        path.resolve(__dirname, "../node_modules/megane-rdkit/dist/megane-rdkit.wasm") + "?url";
+        path.resolve(__dirname, "../node_modules/rdkit-wasm/dist/rdkit-wasm.wasm") + "?url";
     }),
-    // megane-rdkit loads `node:module` only under Node; never in the browser.
+    // rdkit-wasm loads `node:module` only under Node; never in the browser.
     new webpack.IgnorePlugin({ resourceRegExp: /^node:module$/ })
   ],
   module: {
@@ -78,7 +78,7 @@ module.exports = {
         }
       },
       {
-        test: /megane-rdkit[\\/]dist[\\/]megane-rdkit\.mjs$/,
+        test: /rdkit-wasm[\\/]dist[\\/]rdkit-wasm\.mjs$/,
         loader: path.resolve(__dirname, "rdkit-no-default-wasm-loader.js")
       },
       // Vite's `?raw` suffix (src/renderer/RenderCapture.ts inlines the gif.js

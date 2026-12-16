@@ -6,7 +6,7 @@
  * Builder's preset molecules, the tool listing is the reference tool
  * server's recorded `tools/list` (`tests/fixtures/builder-tools/`), a Manual
  * structure is built by the Builder's own crystal code, and SMILES are
- * embedded by the same `megane-rdkit` WebAssembly build with the options
+ * embedded by the same `rdkit-wasm` WebAssembly build with the options
  * `embedSketch` passes. Only two things differ, because Node has neither:
  * the embedding runs in-process rather than in a Web Worker, and its mol
  * block is read by a small V2000 reader rather than the WASM MOL parser.
@@ -19,7 +19,7 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { loadRDKit, type RDKit } from "megane-rdkit";
+import { loadRDKit, type RDKit } from "rdkit-wasm";
 import { bulkSnapshot } from "@/crystal/bulk";
 import { elementFromSymbol } from "@/crystal/bulk";
 import { crystalSpec, defaultBuiltinParams } from "@/builder/flow/builtins";
@@ -68,11 +68,11 @@ export function manualStructure(kind: ManualStructure): FlowData {
 
 let rdkit: Promise<RDKit> | null = null;
 
-/** The `megane-rdkit` module, loaded once per process from the installed package. */
+/** The `rdkit-wasm` module, loaded once per process from the installed package. */
 export function getRDKit(): Promise<RDKit> {
   if (!rdkit) {
     const wasm = createRequire(join(process.cwd(), "package.json")).resolve(
-      "megane-rdkit/dist/megane-rdkit.wasm",
+      "rdkit-wasm/dist/rdkit-wasm.wasm",
     );
     rdkit = loadRDKit({ locateFile: () => wasm }).catch((err: unknown) => {
       rdkit = null;

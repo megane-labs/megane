@@ -1,7 +1,7 @@
 /**
  * The "Sketch a molecule" dialog: Ketcher in a modal, a name field, and an
  * *Add to library* button that reads the sketch back as a molfile and turns
- * it into a library molecule (`draftFromMolfile`): RDKit (`megane-rdkit`,
+ * it into a library molecule (`draftFromMolfile`): RDKit (`rdkit-wasm`,
  * in a worker) embeds it in 3D with the hydrogens it leaves implicit;
  * *Add hydrogens* turns those off for a bare skeleton. RDKit is the only
  * way a sketch becomes 3D, so when it cannot run (no Web Workers, the WASM

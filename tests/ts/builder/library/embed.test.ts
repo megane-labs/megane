@@ -12,7 +12,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 const { state, FakeWorker } = vi.hoisted(() => {
   const state = {
     mode: "ok" as "ok" | "error" | "silent" | "crash" | "crash-message" | "unreadable",
-    wasmAsset: "/assets/megane-rdkit.wasm",
+    wasmAsset: "/assets/rdkit-wasm.wasm",
     requests: [] as { id: number; wasmUrl: string; molfile: string; options: unknown }[],
     created: 0,
     terminated: 0,
@@ -65,7 +65,7 @@ const { state, FakeWorker } = vi.hoisted(() => {
 });
 
 vi.mock("@/builder/library/embed.worker?worker", () => ({ default: FakeWorker }));
-vi.mock("megane-rdkit/dist/megane-rdkit.wasm?url", () => ({
+vi.mock("rdkit-wasm/dist/rdkit-wasm.wasm?url", () => ({
   get default() {
     return state.wasmAsset;
   },
@@ -79,7 +79,7 @@ async function freshClient() {
 
 beforeEach(() => {
   state.mode = "ok";
-  state.wasmAsset = "/assets/megane-rdkit.wasm";
+  state.wasmAsset = "/assets/rdkit-wasm.wasm";
   state.requests = [];
   state.created = 0;
   state.terminated = 0;
@@ -106,7 +106,7 @@ describe("embedSketch", () => {
     expect(state.requests).toHaveLength(1);
     const req = state.requests[0];
     expect(req.molfile).toBe("MOL");
-    expect(req.wasmUrl).toMatch(/\/assets\/megane-rdkit\.wasm$/);
+    expect(req.wasmUrl).toMatch(/\/assets\/rdkit-wasm\.wasm$/);
     expect(req.options).toEqual({
       format: "auto",
       sanitize: true,
@@ -244,7 +244,7 @@ describe("setRDKitWasmSource", () => {
     expect(state.requests[0].wasmUrl).toBe("blob:rdkit");
     setRDKitWasmSource(null);
     await embedSketch("B");
-    expect(state.requests[1].wasmUrl).toMatch(/\/assets\/megane-rdkit\.wasm$/);
+    expect(state.requests[1].wasmUrl).toMatch(/\/assets\/rdkit-wasm\.wasm$/);
   });
 
   it("rejects with the provider's error and sends nothing", async () => {

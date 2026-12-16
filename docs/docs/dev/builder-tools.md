@@ -544,7 +544,7 @@ sampling. Hosts that get a bridge must be listed in
   installed from Git
   (`uvx --from git+https://github.com/megane-labs/megane-builder-tools megane-builder-tools`;
   it is not on PyPI yet). It is split out for the same
-  reasons as `megane-rdkit`: its dependencies (packmol, RadonPy, RDKit, their
+  reasons as `rdkit-wasm`: its dependencies (packmol, RadonPy, RDKit, their
   licences) and release cadence have nothing to do with Megane's wheel and CI.
   It contains:
   - `megane_builder_tools.sdk` — the `Structure` / `BuilderResult` /

@@ -273,7 +273,7 @@ and grows with your own molecules:
   needs no server). Draw the molecule, give it a name (the formula is used
   when you leave it blank), and press **Add to library**. The sketch is read
   back as a molfile and embedded in 3D by [RDKit](https://www.rdkit.org/) —
-  the [`megane-rdkit`](https://github.com/hodakamori/megane-rdkit)
+  the [`rdkit-wasm`](https://github.com/megane-labs/rdkit-wasm)
   WebAssembly build, loaded on first use and run in a Web Worker: ETKDG
   conformer generation, the hydrogens you left implicit added first, then an
   MMFF94s minimisation (UFF when MMFF has no parameters for the molecule).
