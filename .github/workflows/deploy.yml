@@ -2,8 +2,11 @@ name: Deploy demo to AWS S3 + CloudFront
 
 # AWS access uses GitHub OIDC: the deploy job assumes the IAM role named by
 # the `AWS_ROLE_ARN` repository variable, whose trust policy accepts only
-# tokens for repo:megane-labs/megane:environment:demo. There are no AWS access
-# keys in this repository.
+# tokens whose subject is
+#   repo:megane-labs@320438156/megane@1168431595:environment:demo
+# (GitHub's immutable subject format: owner and repository names with their
+# numeric IDs, used for repositories transferred after July 2026). There are
+# no AWS access keys in this repository.
 #
 # The site is built in a job that cannot mint an OIDC token, and only the built
 # files reach the deploy job, so no dependency install script ever runs where
