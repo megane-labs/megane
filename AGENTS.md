@@ -149,7 +149,7 @@ which scores the PR branch and its base branch via OpenRouter, Preferred
 Networks' PLaMo API, or the Anthropic API — the provider comes from the
 `MEGANE_LLM_BENCH_PROVIDER` repository variable (`openrouter`, the default, or
 `plamo` / `anthropic`), reading the matching `OPENROUTER_API_KEY` /
-`PLAMO_API_KEY` / `ANTHROPIC_API_KEY` repository secret; the model defaults per
+`PLAMO_API_KEY` / `ANTHROPIC_API_KEY` secret of the `llm-eval` environment; the model defaults per
 provider (`anthropic/claude-haiku-4.5` / `plamo-3.0-prime` / `claude-haiku-4-5`)
 and is overridable via the `MEGANE_LLM_BENCH_MODEL` repository variable — and posts a
 before/after score comparison as a PR comment. It is opt-in (real, paid API calls) and only runs for PRs from

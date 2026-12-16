@@ -11,7 +11,7 @@ name: LLM Flow Eval
 # It shares the pipeline benchmark's settings (see llm-prompt-eval.yml): the
 # provider comes from the `MEGANE_LLM_BENCH_PROVIDER` repository variable
 # (`openrouter` by default, or `plamo` / `anthropic`), the key from the matching
-# repository secret (`OPENROUTER_API_KEY` / `PLAMO_API_KEY` /
+# secret of the `llm-eval` environment (`OPENROUTER_API_KEY` / `PLAMO_API_KEY` /
 # `ANTHROPIC_API_KEY`), the model from `MEGANE_LLM_BENCH_MODEL` (empty: the
 # provider's default), and only the users in the `LLM_EVAL_ALLOWED_USERS`
 # variable (a JSON array, default `["hodakamori"]`) can trigger a run. Forks
@@ -41,12 +41,15 @@ jobs:
        contains(github.event.pull_request.labels.*.name, 'llm-eval-flow'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # The provider keys are secrets of this environment, not repository-wide.
+    # It must not restrict deployment branches: PR runs deploy from the PR ref.
+    environment: llm-eval
+    # The provider keys are NOT in the job env: `npm ci` runs every
+    # dependency's install scripts, so the keys are handed only to the two
+    # benchmark steps.
     env:
       MEGANE_LLM_BENCH: "1"
       MEGANE_LLM_BENCH_CASES: ${{ inputs.cases || '' }}
-      PLAMO_API_KEY: ${{ secrets.PLAMO_API_KEY }}
-      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       MEGANE_LLM_PROVIDER: ${{ vars.MEGANE_LLM_BENCH_PROVIDER || 'openrouter' }}
       # Empty falls through to the provider's default model (bench/llm/providers.ts).
       MEGANE_LLM_MODEL: ${{ vars.MEGANE_LLM_BENCH_MODEL || '' }}
@@ -56,6 +59,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: after
+          persist-credentials: false
 
       - name: Checkout the PR base (before)
         if: github.event_name == 'pull_request'
@@ -63,6 +67,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: before
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -74,13 +79,17 @@ jobs:
 
       - name: Run benchmark (after)
         working-directory: after
+        env:
+          PLAMO_API_KEY: ${{ secrets.PLAMO_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           npx vitest run tests/ts/bench/flow.bench.test.ts
           cp "$(ls -t bench/flow/results/*.json | head -1)" "$GITHUB_WORKSPACE/after.json"
 
       # The base of the PR that adds the benchmark has none: the comment then
       # reports the branch alone.
-      - name: Run benchmark (before)
+      - name: Install dependencies (before)
         if: github.event_name == 'pull_request'
         working-directory: before
         run: |
@@ -89,6 +98,18 @@ jobs:
             exit 0
           fi
           npm ci
+
+      - name: Run benchmark (before)
+        if: github.event_name == 'pull_request'
+        working-directory: before
+        env:
+          PLAMO_API_KEY: ${{ secrets.PLAMO_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ ! -f tests/ts/bench/flow.bench.test.ts ]; then
+            exit 0
+          fi
           npx vitest run tests/ts/bench/flow.bench.test.ts
           cp "$(ls -t bench/flow/results/*.json | head -1)" "$GITHUB_WORKSPACE/before.json"
 

@@ -106,7 +106,8 @@ and the uploaded artifact.
 
 It uses the pipeline benchmark's repository settings — the
 `MEGANE_LLM_BENCH_PROVIDER` / `MEGANE_LLM_BENCH_MODEL` variables, the matching
-`OPENROUTER_API_KEY` / `PLAMO_API_KEY` / `ANTHROPIC_API_KEY` secret, and the
+`OPENROUTER_API_KEY` / `PLAMO_API_KEY` / `ANTHROPIC_API_KEY` secret of the
+`llm-eval` environment, and the
 `LLM_EVAL_ALLOWED_USERS` allowlist — and, like it, runs only for PRs from
 branches of this repository. A run is 20 generations per side plus one per
 repair round.

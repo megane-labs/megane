@@ -17,9 +17,10 @@ on:
         type: boolean
         default: false
 
+# Only the publish job may mint an OIDC token (PyPI trusted publishing, `pypi`
+# environment); the build jobs run `npm ci` and must not be able to.
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   build-frontend:
@@ -27,6 +28,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -35,10 +38,11 @@ jobs:
       - name: Install wasm-pack
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
 
+      # No dependency cache in release workflows: a cache written by another
+      # run must not be able to change what gets published.
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
 
       - uses: actions/setup-python@v5
         with:
@@ -76,6 +80,8 @@ jobs:
             target: aarch64
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@v4
         with:
@@ -104,6 +110,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@v4
         with:
@@ -132,6 +140,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
+      contents: read
       id-token: write
     steps:
       - uses: actions/download-artifact@v4
@@ -154,6 +163,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:

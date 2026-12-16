@@ -107,9 +107,11 @@ It makes real, paid API calls — at least 48 generations per run (24 cases x
 before/after), plus one more per repair round the self-check triggers — so it is
 opt-in via the label rather than running on every PR.
 The provider comes from the `MEGANE_LLM_BENCH_PROVIDER` repository variable —
-`openrouter` (the default; requires the `OPENROUTER_API_KEY` repository
-secret), `plamo` (requires `PLAMO_API_KEY`), or `anthropic` (requires
-`ANTHROPIC_API_KEY`). The model defaults per provider
+`openrouter` (the default; requires the `OPENROUTER_API_KEY` secret),
+`plamo` (requires `PLAMO_API_KEY`), or `anthropic` (requires
+`ANTHROPIC_API_KEY`). The keys are secrets of the `llm-eval` environment
+(Settings → Environments), not repository secrets, and only the selected
+provider's key has to exist. The model defaults per provider
 (`anthropic/claude-haiku-4.5` / `plamo-3.0-prime` / `claude-haiku-4-5`);
 override it with the
 `MEGANE_LLM_BENCH_MODEL` repository variable (a PLaMo id from

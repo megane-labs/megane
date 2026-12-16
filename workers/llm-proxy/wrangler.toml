@@ -69,6 +69,9 @@ id = "e40298c13f7b46db89436cb67390fd86"
 # PLAMO_API_KEY and OPENROUTER_API_KEY are secrets — set them with:
 #   wrangler secret put PLAMO_API_KEY
 #   wrangler secret put OPENROUTER_API_KEY
+# CI (deploy-llm-proxy.yml) does not upload them and GitHub does not store
+# them; Cloudflare keeps them across deploys, so rotating a key is the same
+# `wrangler secret put` again.
 # Get a PLaMo key from https://plamo.preferredai.jp/ and an OpenRouter key
 # from https://openrouter.ai/keys. Setting at least one is required; a
 # provider without a key is skipped. Never commit them to wrangler.toml

@@ -1,5 +1,15 @@
 name: Publish to VS Code Marketplace
 
+# Publishes the extension with Visual Studio Marketplace trusted publishing
+# (OIDC, `vsce publish --oidc`): there is no Marketplace token in this
+# repository. The publisher's Trusted Publishing policy (Marketplace ->
+# Manage publishers -> Trusted Publishing) names megane-labs/megane, this
+# workflow file (publish-vscode.yml) and the `vscode` environment.
+#
+# The VSIX is built in a job that cannot mint an OIDC token, and only the
+# finished package reaches the publish job, so no dependency install script
+# ever runs where a publish credential can be requested.
+
 on:
   push:
     tags:
@@ -21,12 +31,13 @@ permissions:
   contents: read
 
 jobs:
-  publish:
-    name: Build and publish VS Code extension
+  build:
+    name: Build VS Code extension
     runs-on: ubuntu-latest
-    environment: ${{ (!inputs.dry_run) && 'vscode' || '' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -35,10 +46,11 @@ jobs:
       - name: Install wasm-pack
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
 
+      # No dependency cache in release workflows: a cache written by another
+      # run must not be able to change what gets published.
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
 
       - run: npm ci
 
@@ -62,7 +74,7 @@ jobs:
         run: cp README.md vscode-megane/README.md
 
       - name: Package VSIX
-        run: cd vscode-megane && npx vsce package
+        run: cd vscode-megane && npx vsce package --out megane.vsix
 
       - name: Verify VSIX package (dry run)
         if: inputs.dry_run
@@ -101,8 +113,40 @@ jobs:
           fi
           echo "Version ${PKG_VERSION} is available (latest published: ${LATEST:-none})"
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vsix
+          path: vscode-megane/megane.vsix
+          if-no-files-found: error
+
+  publish:
+    name: Publish to VS Code Marketplace
+    if: ${{ !inputs.dry_run }}
+    needs: build
+    runs-on: ubuntu-latest
+    environment: vscode
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # Only for vsce itself, at the version vscode-megane/package-lock.json
+      # pins; nothing is built here and no install script runs.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: vscode-megane
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install vsce
+        run: cd vscode-megane && npm ci --ignore-scripts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vsix
+          path: vsix
+
       - name: Publish to VS Code Marketplace
-        if: ${{ !inputs.dry_run }}
-        run: cd vscode-megane && npx vsce publish
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: cd vscode-megane && npx vsce publish --packagePath ../vsix/megane.vsix --oidc

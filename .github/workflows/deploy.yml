@@ -1,5 +1,14 @@
 name: Deploy demo to AWS S3 + CloudFront
 
+# AWS access uses GitHub OIDC: the deploy job assumes the IAM role named by
+# the `AWS_ROLE_ARN` repository variable, whose trust policy accepts only
+# tokens for repo:megane-labs/megane:environment:demo. There are no AWS access
+# keys in this repository.
+#
+# The site is built in a job that cannot mint an OIDC token, and only the built
+# files reach the deploy job, so no dependency install script ever runs where
+# AWS credentials can be requested.
+
 on:
   push:
     branches: [main]
@@ -13,11 +22,13 @@ env:
   APP_NAME: megane
 
 jobs:
-  deploy:
-    name: Build and deploy
+  build:
+    name: Build demo site
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -32,10 +43,11 @@ jobs:
             sleep $((i*5))
           done
 
+      # No dependency cache in deploy workflows: a cache written by another
+      # run must not be able to change what gets deployed.
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
 
       - run: npm ci
 
@@ -59,10 +71,35 @@ jobs:
       - name: Verify build artifacts
         run: test -f python/megane/static/app/index.html
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: demo-site
+          path: python/megane/static/app/
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy to S3 + CloudFront
+    needs: build
+    runs-on: ubuntu-latest
+    environment: demo
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # The Terraform configuration only; nothing from npm runs in this job.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: demo-site
+          path: site
+
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-session-name: megane-demo-deploy-${{ github.run_id }}
           aws-region: ${{ env.AWS_REGION }}
 
       - uses: hashicorp/setup-terraform@v3
@@ -95,6 +132,8 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Sync static site to S3
+        env:
+          BUCKET: ${{ steps.tf.outputs.bucket_name }}
         run: |
           set -euo pipefail
           # Long cache for hashed Vite assets, short cache for every HTML
@@ -102,30 +141,36 @@ jobs:
           # Matched by extension rather than by name: the app has more than one
           # entry, and an immutable HTML file would pin users to asset hashes
           # the next --delete sync removes.
-          aws s3 sync python/megane/static/app/ "s3://${{ steps.tf.outputs.bucket_name }}/" \
+          aws s3 sync site/ "s3://${BUCKET}/" \
             --delete \
             --exclude "*.html" \
             --cache-control "public,max-age=31536000,immutable"
-          for html in python/megane/static/app/*.html; do
+          for html in site/*.html; do
             aws s3 cp "$html" \
-              "s3://${{ steps.tf.outputs.bucket_name }}/$(basename "$html")" \
+              "s3://${BUCKET}/$(basename "$html")" \
               --cache-control "public,max-age=0,must-revalidate" \
               --content-type "text/html; charset=utf-8"
           done
 
       - name: Invalidate CloudFront cache
+        env:
+          DISTRIBUTION_ID: ${{ steps.tf.outputs.distribution_id }}
         run: |
           set -euo pipefail
           aws cloudfront create-invalidation \
-            --distribution-id "${{ steps.tf.outputs.distribution_id }}" \
+            --distribution-id "$DISTRIBUTION_ID" \
             --paths "/*" \
             --no-cli-pager
 
       - name: Print deployment summary
+        env:
+          SERVICE_URL: ${{ steps.tf.outputs.service_url }}
+          BUCKET: ${{ steps.tf.outputs.bucket_name }}
+          DISTRIBUTION_ID: ${{ steps.tf.outputs.distribution_id }}
         run: |
           {
             echo "## Deployment Complete"
-            echo "URL: ${{ steps.tf.outputs.service_url }}"
-            echo "Bucket: ${{ steps.tf.outputs.bucket_name }}"
-            echo "Distribution: ${{ steps.tf.outputs.distribution_id }}"
+            echo "URL: ${SERVICE_URL}"
+            echo "Bucket: ${BUCKET}"
+            echo "Distribution: ${DISTRIBUTION_ID}"
           } >> "$GITHUB_STEP_SUMMARY"
