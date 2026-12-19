@@ -2,7 +2,7 @@
  * 3D embedding of a sketch with RDKit, for the Builder's molecule library.
  *
  * A Ketcher sketch is a flat drawing; what the user wants in the document is
- * a 3D molecule. `megane-rdkit` (RDKit compiled to WebAssembly) turns the
+ * a 3D molecule. `rdkit-wasm` (RDKit compiled to WebAssembly) turns the
  * molfile into a conformer with ETKDG, adds the hydrogens the valences call
  * for, and relaxes it with MMFF94s (UFF when MMFF has no parameters for the
  * molecule). The work runs in a Web Worker (`embed.worker.ts`) because the
@@ -22,8 +22,8 @@
  */
 
 import EmbedWorker from "./embed.worker?worker";
-import wasmAssetUrl from "megane-rdkit/dist/megane-rdkit.wasm?url";
-import type { EmbedOptions, EmbedResult } from "megane-rdkit";
+import wasmAssetUrl from "rdkit-wasm/dist/rdkit-wasm.wasm?url";
+import type { EmbedOptions, EmbedResult } from "rdkit-wasm";
 import type { EmbedRequest, EmbedResponse } from "./embedMessages";
 import { fetchAsBlobUrl, isCrossOriginAsset } from "../../utils/workerAssets";
 

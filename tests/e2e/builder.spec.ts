@@ -676,7 +676,7 @@ test.describe("builder: webapp", () => {
 
     // Sketch: Ketcher (the real standalone build) loads in the dialog; a
     // molecule set through its API is embedded in 3D by RDKit (the real
-    // megane-rdkit WASM build, in a worker) with its implicit hydrogens.
+    // rdkit-wasm WASM build, in a worker) with its implicit hydrogens.
     await page.locator('[data-testid="builder-place-fragment"]').click();
     await page.locator('[data-testid="builder-library-sketch"]').click();
     await expect(page.locator('[data-testid="sketch-modal"]')).toBeVisible();

@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+- **RDKit's WebAssembly build is now the general-purpose `rdkit-wasm` package, and the companion repositories moved to megane-labs.** `megane-rdkit` was renamed `rdkit-wasm` (repository [megane-labs/rdkit-wasm](https://github.com/megane-labs/rdkit-wasm), npm `rdkit-wasm`, module `dist/rdkit-wasm.wasm`), since nothing in it is specific to Megane; Megane depends on `rdkit-wasm` ^0.2.0 and the Python widget ships `static/rdkit-wasm.wasm`. The reference Builder tool server moved to [megane-labs/megane-builder-tools](https://github.com/megane-labs/megane-builder-tools), and the pinned `uvx` source, docs and tests name it there. The old `hodakamori/…` GitHub URLs redirect.
 - **Releases and deploys no longer use long-lived tokens where the target supports OIDC.** npm (`megane-viewer`) and the VS Code Marketplace now publish through trusted publishing, like PyPI already did, and the demo deploy assumes an AWS IAM role instead of using access keys; `NPM_TOKEN`, `VSCE_PAT` and the AWS access keys are gone from the repository. The remaining secrets moved to GitHub environments (`cloudflare`, `llm-eval`), the LLM proxy's provider keys are kept only as Cloudflare Worker secrets, and every publish/deploy workflow now builds in a job that cannot request credentials. `@vscode/vsce` is 4.1 (needed for `--oidc`). Maintainer setup: CONTRIBUTING.md → *CI credentials*.
 
 ## [0.22.0] - 2026-12-03

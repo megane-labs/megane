@@ -4,7 +4,7 @@ title: Builder Tool Contract (MCP)
 
 **Status: contract version 1.** Builder implements it over Streamable HTTP
 (`src/builder/tools/`, the *Tools* menu on the operations rail left of the view); the
-reference server is [megane-builder-tools](https://github.com/hodakamori/megane-builder-tools).
+reference server is [megane-builder-tools](https://github.com/megane-labs/megane-builder-tools).
 This page is the specification Megane Builder and third-party structure tools
 implement. Change
 it here first, then change the code; cite the section in the PR.
@@ -419,7 +419,7 @@ works in LLM clients:
     "megane-builder-tools": {
       "command": "uvx",
       "args": [
-        "--from", "git+https://github.com/hodakamori/megane-builder-tools",
+        "--from", "git+https://github.com/megane-labs/megane-builder-tools",
         "megane-builder-tools"
       ]
     },
@@ -457,7 +457,7 @@ workspaces, and an HTTP entry must use HTTPS unless it is on loopback.
 **Both bridges offer the reference server without any configuration**
 (`megane-builder-tools`, §10): the `megane-builder-tools` command if it is on
 PATH (or in uv's `~/.local/bin`, which an editor started from the Dock does not
-see), else `uvx --from git+https://github.com/hodakamori/megane-builder-tools@<commit>
+see), else `uvx --from git+https://github.com/megane-labs/megane-builder-tools@<commit>
 megane-builder-tools` at a commit pinned in Megane (`DEFAULT_SERVER_SOURCE` in
 `builderTools.ts` and `config.py`, kept equal by a test). An entry named
 `megane-builder-tools` replaces it and `null` hides it; the usual confirmation
@@ -540,11 +540,11 @@ sampling. Hosts that get a bridge must be listed in
 - **This contract lives in Megane** (this page), because Megane is the client
   that has to implement it and it is versioned with Builder.
 - **The reference server lives in its own repository**,
-  [`hodakamori/megane-builder-tools`](https://github.com/hodakamori/megane-builder-tools),
+  [`megane-labs/megane-builder-tools`](https://github.com/megane-labs/megane-builder-tools),
   installed from Git
-  (`uvx --from git+https://github.com/hodakamori/megane-builder-tools megane-builder-tools`;
+  (`uvx --from git+https://github.com/megane-labs/megane-builder-tools megane-builder-tools`;
   it is not on PyPI yet). It is split out for the same
-  reasons as `megane-rdkit`: its dependencies (packmol, RadonPy, RDKit, their
+  reasons as `rdkit-wasm`: its dependencies (packmol, RadonPy, RDKit, their
   licences) and release cadence have nothing to do with Megane's wheel and CI.
   It contains:
   - `megane_builder_tools.sdk` — the `Structure` / `BuilderResult` /

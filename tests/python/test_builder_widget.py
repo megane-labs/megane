@@ -243,7 +243,7 @@ def test_save_request_reports_write_errors(tmp_path):
 
 
 def test_rdkit_request_sends_the_module(monkeypatch, tmp_path):
-    wasm = tmp_path / "megane-rdkit.wasm"
+    wasm = tmp_path / "rdkit-wasm.wasm"
     wasm.write_bytes(b"\0asm")
     monkeypatch.setattr("megane.builder._RDKIT_WASM", wasm)
     b = Builder()

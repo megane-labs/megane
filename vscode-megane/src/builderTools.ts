@@ -12,7 +12,7 @@
  * "megane.builder.mcpServers": {
  *   "builder-tools": {
  *     "command": "uvx",
- *     "args": ["--from", "git+https://github.com/hodakamori/megane-builder-tools", "megane-builder-tools"]
+ *     "args": ["--from", "git+https://github.com/megane-labs/megane-builder-tools", "megane-builder-tools"]
  *   },
  *   "lab": { "url": "https://tools.example.org/mcp", "headers": { "Authorization": "Bearer …" } }
  * }
@@ -198,11 +198,11 @@ export function serverFingerprint(config: ServerConfig): string {
 export const DEFAULT_SERVER_ID = "megane-builder-tools";
 /**
  * The version uv starts when `megane-builder-tools` is not installed: a commit
- * of hodakamori/megane-builder-tools, pinned so megane never runs code it was
+ * of megane-labs/megane-builder-tools, pinned so megane never runs code it was
  * not tested with. Move it with megane releases.
  */
 export const DEFAULT_SERVER_SOURCE =
-  "git+https://github.com/hodakamori/megane-builder-tools@b2aa9436c6030889ae18f04607fabe47c3a1f19f";
+  "git+https://github.com/megane-labs/megane-builder-tools@b2aa9436c6030889ae18f04607fabe47c3a1f19f";
 
 /**
  * Where a program is looked for besides PATH. An editor started from the Dock

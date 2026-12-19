@@ -194,7 +194,7 @@ describe("createBuilderToolsHost", () => {
     const [reference] = await list(undefined);
     expect(reference.id).toBe("megane-builder-tools");
     expect(reference.description).toMatch(
-      /^\/home\/me\/\.local\/bin\/uvx --from git\+https:\/\/github\.com\/hodakamori\/megane-builder-tools@[0-9a-f]{40} megane-builder-tools$/,
+      /^\/home\/me\/\.local\/bin\/uvx --from git\+https:\/\/github\.com\/megane-labs\/megane-builder-tools@[0-9a-f]{40} megane-builder-tools$/,
     );
     expect((await list({ mine: { command: "x" } })).map((s) => s.id)).toEqual([
       "megane-builder-tools",

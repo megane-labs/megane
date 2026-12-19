@@ -1,5 +1,5 @@
 /**
- * Web Worker that embeds a sketch in 3D with RDKit (the `megane-rdkit`
+ * Web Worker that embeds a sketch in 3D with RDKit (the `rdkit-wasm`
  * WebAssembly build: ETKDG conformer generation followed by an MMFF94s / UFF
  * minimisation). The call is synchronous inside RDKit and takes tens to
  * hundreds of milliseconds for a drug-sized molecule, so it runs off the main
@@ -10,7 +10,7 @@
  * every request so the worker never has to guess its own base path.
  */
 
-import { loadRDKit, type RDKit } from "megane-rdkit";
+import { loadRDKit, type RDKit } from "rdkit-wasm";
 import type { EmbedRequest, EmbedResponse } from "./embedMessages";
 
 interface WorkerSelf {

@@ -8,7 +8,7 @@ generator. Each case is a request, the Builder it is made in, and a rubric.
 What sets it apart: every flow the assistant writes is **run**. The reply goes
 through the production prompt, self-check and repair loop, the resulting flow
 through the production engine (`runFlow`) — crystals, slabs and placement in
-TypeScript, SMILES and polymers embedded by the same `megane-rdkit`
+TypeScript, SMILES and polymers embedded by the same `rdkit-wasm`
 WebAssembly build the Builder uses, now in Node — and the structure its output
 block builds is checked. A graph can be well-formed and wired exactly as asked
 and still build carbon monoxide as methanol; only running it shows that.

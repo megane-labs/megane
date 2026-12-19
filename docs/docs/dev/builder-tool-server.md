@@ -19,7 +19,7 @@ Builder.
 
 - Python 3.11 or newer and [uv](https://docs.astral.sh/uv/).
 - The SDK, which ships with the reference server in
-  [hodakamori/megane-builder-tools](https://github.com/hodakamori/megane-builder-tools).
+  [megane-labs/megane-builder-tools](https://github.com/megane-labs/megane-builder-tools).
   It is not on PyPI yet, so install it from Git.
 - A Megane Builder with a *Tools* menu: the web app (`megane serve`, a local
   build, the hosted demo), VS Code, or JupyterLab (see
@@ -27,7 +27,7 @@ Builder.
 
 ```bash
 uv init my-tools && cd my-tools
-uv add "megane-builder-tools @ git+https://github.com/hodakamori/megane-builder-tools"
+uv add "megane-builder-tools @ git+https://github.com/megane-labs/megane-builder-tools"
 ```
 
 The package pulls in packmol, RadonPy and RDKit for the reference tools, so the

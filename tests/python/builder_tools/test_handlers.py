@@ -93,7 +93,7 @@ async def test_offers_the_reference_server_by_default(jp_serverapp, jp_ws_fetch,
         reply, _ = await rpc(ws, {"type": "tools:servers", "requestId": 1})
         assert [s["id"] for s in reply["value"]] == ["megane-builder-tools", "fake"]
         assert reply["value"][0]["description"].startswith(
-            "/b/uvx --from git+https://github.com/hodakamori/megane-builder-tools@"
+            "/b/uvx --from git+https://github.com/megane-labs/megane-builder-tools@"
         )
     finally:
         ws.close()
