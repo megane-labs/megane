@@ -2,9 +2,9 @@
  * Worker-backed frame provider for lazy/streaming trajectory playback.
  *
  * Instead of decoding every frame up-front, the owning code builds a frame
- * index in the parse worker (which keeps the file bytes resident) and hands the
- * resulting handle to this provider, which has the worker decode the frames the
- * player asks for and the ones it reaches next (see `ReadAheadFrameProvider`).
+ * index in the parse worker and hands the resulting handle to this provider,
+ * which has the worker decode the frames the player asks for and the ones it
+ * reaches next (see `ReadAheadFrameProvider`).
  *
  * Two shapes are supported:
  *  - Trajectory files (XTC / LAMMPS dump): provider frame `i` == decoder frame

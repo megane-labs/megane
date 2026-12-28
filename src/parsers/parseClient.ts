@@ -469,10 +469,9 @@ export function parseNetCDFFile(file: File, expectedNAtoms: number): Promise<XTC
 /**
  * Build a lazy trajectory decoder in the worker: scans its frame index (no
  * coordinate decode) so frames can be decoded on demand via
- * {@link decodeTrajectoryFrame}. An XTC stays in its File — the worker reads
- * windows of it for the index and each frame's bytes when it is decoded, so
- * its memory does not grow with the trajectory; a LAMMPS dump is read whole
- * and kept resident in the worker.
+ * {@link decodeTrajectoryFrame}. The trajectory stays in its File: the worker
+ * reads windows of it for the index, and each frame's bytes when it is decoded,
+ * so memory does not grow with the trajectory.
  * Returns `null` — the single uniform "fall back to eager parse" signal — when
  * the worker is unavailable (incl. the `parseClientSync` build) or gives no
  * answer. Rejects when the worker cannot read the file: neither can the eager
@@ -486,8 +485,6 @@ export async function indexTrajectoryLazy(
   if (workerUnavailable()) return null;
   const trajectoryId = nextTrajId++;
   try {
-    // The worker indexes the File from windows and reads each frame when it
-    // is shown, so neither thread ever holds the whole trajectory.
     const index = await send<TrajectoryIndexResult>(
       {
         id: nextId++,
@@ -600,11 +597,10 @@ export function prewarmParseWorker(): void {
 // ── Lazy multi-frame structure files (XYZ / PDB) ────────────────────────
 //
 // Structure files carry frame 0 as the eager snapshot and frames 1..N as
-// "extra" frames. `indexStructureLazy` reads the file ONCE: the worker builds a
-// persistent decoder (the extra-frame index) AND parses frame 0 from the same
-// bytes, so frame 0 can render immediately while the rest stream in on demand
-// via {@link decodeTrajectoryFrame}. The decoder shares the trajectory decoder
-// map, so `decodeTrajectoryFrame` / `disposeTrajectoryLazy` service it too.
+// "extra" frames. `indexStructureLazy` has the worker index the extra frames and
+// parse frame 0, which can render while the rest stream in on demand via
+// {@link decodeTrajectoryFrame}. The decoder shares the trajectory decoder map,
+// so `decodeTrajectoryFrame` / `disposeTrajectoryLazy` service it too.
 
 // Initial / max prefix read for `parseStructurePrefix`. One large frame of a
 // big multi-frame file (e.g. 100k atoms ≈ a few MB) must fit; grow-and-retry
@@ -756,11 +752,11 @@ function sendTrajFrame0(
 }
 
 /**
- * Build a lazy structure-frame decoder in the worker AND get frame 0 in one file
- * read: the worker scans the extra-frame index (no bulk coordinate decode),
- * keeps the bytes resident, and parses frame 0 from the same copy. Returns `null`
- * (fall back to eager parse) when the worker is unavailable or gives no answer,
- * and rejects when it cannot index the file.
+ * Build a lazy structure-frame decoder in the worker and get frame 0. The file
+ * stays where it is, as in {@link indexTrajectoryLazy}: the worker indexes it
+ * from windows, and reads frame 0 and each later frame from just their bytes.
+ * Returns `null` (fall back to eager parse) when the worker is unavailable or
+ * gives no answer, and rejects when it cannot index the file.
  */
 export async function indexStructureLazy(
   file: File,
@@ -769,8 +765,6 @@ export async function indexStructureLazy(
   if (workerUnavailable()) return null;
   const trajectoryId = nextTrajId++;
   try {
-    // The File itself: the worker indexes it from windows and reads frame 0
-    // and each later frame from just their bytes.
     const { index, frame0 } = await send<IndexStructureResult>(
       {
         id: nextId++,
