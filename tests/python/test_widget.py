@@ -10,7 +10,7 @@ import megane.widget
 from megane.parsers.common import encode_trajectory_frame
 from megane.pipeline import Pipeline, LoadStructure, LoadTrajectory, AddBonds
 from megane.protocol import MAGIC, MSG_SNAPSHOT, MSG_TRAJECTORY
-from megane.widget import MolecularViewer
+from megane.widget import FRAMES_MESSAGE, FRAMES_REQUEST_LIMIT, MolecularViewer
 
 FIXTURES = Path(__file__).parent.parent / "fixtures"
 
@@ -31,6 +31,51 @@ def _make_trajectory_pipeline() -> Pipeline:
     t = pipe.add_node(LoadTrajectory(xtc=str(FIXTURES / "1crn_vibration.xtc")))
     pipe.add_edge(s.out.particle, t.inp.particle)
     return pipe
+
+
+def _load(v: MolecularViewer, *args, **kwargs) -> None:
+    """Helper: the deprecated load(), without its warning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        v.load(*args, **kwargs)
+
+
+class _Comm:
+    """Stands in for the connection to the front end: keeps the messages sent, with their buffers."""
+
+    kernel = object()
+    comm_id = "test-comm"
+
+    def __init__(self):
+        self.sent: list[tuple[dict, list[bytes]]] = []
+
+    def send(self, data=None, buffers=None, **kwargs):
+        if data is not None:
+            self.sent.append((data, [bytes(b) for b in buffers or []]))
+
+    def on_msg(self, callback):
+        pass
+
+    def close(self, *args, **kwargs):
+        pass
+
+    def take_updates(self) -> list[dict]:
+        """The state updates sent since the last call; bytes traits travel as buffers."""
+        updates = []
+        for data, buffers in self.sent:
+            if data["method"] == "update":
+                paths = [path[0] for path in data.get("buffer_paths", [])]
+                updates.append({**data["state"], **dict(zip(paths, buffers))})
+        self.sent.clear()
+        return updates
+
+
+def _connected(v: MolecularViewer) -> _Comm:
+    """Connect *v* to a front end."""
+    comm = _Comm()
+    v.comm = comm
+    comm.sent.clear()
+    return comm
 
 
 def _embedded_frames(data: bytes) -> list[bytes]:
@@ -104,6 +149,8 @@ def test_widget_state_keys():
         "_snapshot_data",
         "_frame_data",
         "_trajectory_data",
+        "_trajectory_epoch",
+        "_front_end_frame",
         "frame_index",
         "total_frames",
     }
@@ -196,9 +243,7 @@ def test_set_pipeline_none_resets_frames():
 def test_set_pipeline_keeps_a_legacy_load_trajectorys_frame_count():
     """load(xtc=...) frames are still served after a pipeline without a trajectory."""
     v = MolecularViewer()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        v.load(str(FIXTURES / "1crn.pdb"), xtc=str(FIXTURES / "1crn_vibration.xtc"))
+    _load(v, str(FIXTURES / "1crn.pdb"), xtc=str(FIXTURES / "1crn_vibration.xtc"))
     n_frames = v.total_frames
     v.frame_index = 3
     v.set_pipeline(None)
@@ -207,35 +252,39 @@ def test_set_pipeline_keeps_a_legacy_load_trajectorys_frame_count():
 
 def test_set_pipeline_resets_frames_in_one_state_update():
     """The front end gets the new pipeline and the reset frame state in one message."""
-
-    class Comm:
-        kernel = object()
-        comm_id = "test-comm"
-
-        def __init__(self):
-            self.sent = []
-
-        def send(self, data=None, buffers=None, **kwargs):
-            self.sent.append(data)
-
-        def on_msg(self, callback):
-            pass
-
-        def close(self, *args, **kwargs):
-            pass
-
     v = MolecularViewer()
     v.set_pipeline(_make_trajectory_pipeline())
     v.frame_index = 5
-    v.comm = Comm()
-    v.comm.sent.clear()
+    comm = _connected(v)
     v.set_pipeline(_make_pdb_pipeline(str(FIXTURES / "1crn.pdb")))
-    updates = [m for m in v.comm.sent if m and m.get("method") == "update"]
-    assert len(updates) == 1
-    state = updates[0]["state"]
+    (state,) = comm.take_updates()
     assert state["frame_index"] == 0 and state["total_frames"] == 0
-    buffers = {path[0] for path in updates[0].get("buffer_paths", [])}  # bytes traits travel as buffers
-    assert {"_pipeline_json", "_frame_data"} <= set(state) | buffers
+    assert state["_trajectory_epoch"] == 2
+    assert state["_frame_data"] == b""
+    assert "_pipeline_json" in state
+
+
+def test_load_starts_over_in_one_state_update():
+    """After load() nothing of the trajectory before it is left to be shown."""
+    v = MolecularViewer()
+    _load(v, str(FIXTURES / "1crn.pdb"), xtc=str(FIXTURES / "1crn_vibration.xtc"))
+    v.frame_index = 3
+    comm = _connected(v)
+    _load(v, str(FIXTURES / "caffeine_water.pdb"))
+    (state,) = comm.take_updates()
+    assert state["_trajectory_epoch"] == 2
+    assert "_snapshot_data" in state
+    assert _frame_state(v) == (b"", 0, 0, b"")
+
+
+def test_a_load_that_fails_keeps_the_trajectory(tmp_path):
+    v = MolecularViewer()
+    v.set_pipeline(_make_trajectory_pipeline())
+    v.frame_index = 3
+    before = _frame_state(v), v._trajectory_epoch
+    with pytest.raises(OSError):
+        _load(v, str(tmp_path / "missing.pdb"))
+    assert (_frame_state(v), v._trajectory_epoch) == before
 
 
 def test_deprecated_load_warns():
@@ -247,6 +296,157 @@ def test_deprecated_load_warns():
     assert len(w) == 1
     assert issubclass(w[0].category, DeprecationWarning)
     assert "set_pipeline" in str(w[0].message)
+
+
+# ─── frames the front end asks for ─────────────────────────────────────
+
+
+def _ask(v: MolecularViewer, **request) -> list[tuple[dict, list[bytes]]]:
+    """Send a request for frames as the front end does, and return the answers."""
+    comm = _connected(v)
+    v._handle_custom_msg({"type": FRAMES_MESSAGE, "epoch": v._trajectory_epoch, **request}, [])
+    return [(data["content"], buffers) for data, buffers in comm.sent if data["method"] == "custom"]
+
+
+def _answer(v: MolecularViewer, failed: list[int]) -> dict:
+    return {"type": FRAMES_MESSAGE, "epoch": v._trajectory_epoch, "failed": failed}
+
+
+def test_frames_request_is_answered_with_the_encoded_frames():
+    pipe = _make_trajectory_pipeline()
+    v = MolecularViewer()
+    v.set_pipeline(pipe)
+    traj = next(iter(pipe._trajectories.values()))
+    assert _ask(v, indices=[4, 5, 2]) == [(_answer(v, []), [encode_trajectory_frame(traj, i) for i in (4, 5, 2)])]
+    # The playhead stays where it is.
+    assert _frame_state(v) == (b"", 0, traj.n_frames, b"")
+
+
+@pytest.mark.parametrize("name", ["water_var_cell.traj", "water_var_atoms.traj"])
+def test_requested_frames_carry_their_own_cell_and_elements(name):
+    """The same message as the one in _frame_data, for a load()ed trajectory too."""
+    v = MolecularViewer()
+    _load(v, "", traj=str(FIXTURES / name))
+    ((_, (frame,)),) = _ask(v, indices=[2])
+    v.frame_index = 2
+    assert frame == v._frame_data
+    assert len(frame) > 16 + v._trajectory.n_atoms_at(2) * 12
+
+
+def test_an_answer_is_split_into_messages_of_a_bounded_size(monkeypatch):
+    v = MolecularViewer()
+    v.set_pipeline(_make_trajectory_pipeline())
+    ((_, frames),) = _ask(v, indices=[1, 2, 3, 4, 5])
+    monkeypatch.setattr(megane.widget, "FRAMES_ANSWER_BYTES", 2 * len(frames[0]))
+    assert _ask(v, indices=[1, 2, 3, 4, 5]) == [
+        (_answer(v, []), frames[:2]),
+        (_answer(v, []), frames[2:4]),
+        (_answer(v, []), frames[4:]),
+    ]
+    # A frame larger than that still goes out, alone.
+    monkeypatch.setattr(megane.widget, "FRAMES_ANSWER_BYTES", 1)
+    assert [len(buffers) for _, buffers in _ask(v, indices=[1, 2])] == [1, 1]
+
+
+def test_frames_that_cannot_be_read_are_named_in_the_answer(monkeypatch):
+    pipe = _make_trajectory_pipeline()
+    v = MolecularViewer()
+    v.set_pipeline(pipe)
+    traj = next(iter(pipe._trajectories.values()))
+    read = traj.get_frame
+
+    def get_frame(index):
+        if index == 2:
+            raise ValueError("the file is damaged here")
+        return read(index)
+
+    monkeypatch.setattr(traj, "get_frame", get_frame)
+    asked = [1, 2, 3, -1, traj.n_frames]
+    ((content, buffers),) = _ask(v, indices=asked)
+    assert content == _answer(v, [2, -1, traj.n_frames])
+    assert buffers == [encode_trajectory_frame(traj, i) for i in (1, 3)]
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        {"type": "something else", "indices": [1]},
+        {"epoch": 0, "indices": [1]},
+        {},
+        {"indices": 1},
+        {"indices": [1.5]},
+        {"indices": ["1"]},
+        {"indices": [True]},
+        {"indices": [1] * (FRAMES_REQUEST_LIMIT + 1)},
+    ],
+)
+def test_requests_that_are_not_for_these_frames_are_ignored(request_):
+    v = MolecularViewer()
+    v.set_pipeline(_make_trajectory_pipeline())
+    assert _ask(v, **request_) == []
+
+
+def test_other_custom_messages_are_left_alone():
+    v = MolecularViewer()
+    comm = _connected(v)
+    v._handle_custom_msg("hello", [])
+    assert comm.sent == []
+
+
+def _move_in_front_end(v: MolecularViewer, index: int, *, streamed: bool = True) -> None:
+    """Move the playhead as the front end does."""
+    v.set_state({"_front_end_frame": index if streamed else -1, "frame_index": index})
+
+
+def test_frame_data_is_not_sent_for_a_frame_the_front_end_draws_itself():
+    v = MolecularViewer()
+    v.set_pipeline(_make_trajectory_pipeline())
+    seen = []
+    v.on_event("frame_change", seen.append)
+    comm = _connected(v)
+    _move_in_front_end(v, 3)
+    assert v.frame_index == 3
+    assert seen == [{"frame_index": 3}]
+    assert comm.take_updates() == []
+
+
+def test_python_can_move_the_playhead_while_the_front_end_plays():
+    pipe = _make_trajectory_pipeline()
+    v = MolecularViewer()
+    v.set_pipeline(pipe)
+    traj = next(iter(pipe._trajectories.values()))
+    _move_in_front_end(v, 3)
+    comm = _connected(v)
+    v.frame_index = 7
+    assert comm.take_updates() == [{"frame_index": 7}, {"_frame_data": encode_trajectory_frame(traj, 7)}]
+    _move_in_front_end(v, 8)
+    assert comm.take_updates() == []
+
+
+def test_frame_data_follows_once_the_playhead_is_at_rest():
+    pipe = _make_trajectory_pipeline()
+    v = MolecularViewer()
+    v.set_pipeline(pipe)
+    traj = next(iter(pipe._trajectories.values()))
+    _move_in_front_end(v, 3)
+    comm = _connected(v)
+    v.set_state({"_front_end_frame": -1})
+    assert comm.take_updates() == [{"_frame_data": encode_trajectory_frame(traj, 3)}]
+    # It is not sent again while it is that frame already.
+    _move_in_front_end(v, 4)
+    _move_in_front_end(v, 3)
+    v.set_state({"_front_end_frame": -1})
+    assert comm.take_updates() == []
+
+
+def test_frame_data_is_sent_for_a_front_end_that_cannot_ask_for_frames():
+    pipe = _make_trajectory_pipeline()
+    v = MolecularViewer()
+    v.set_pipeline(pipe)
+    traj = next(iter(pipe._trajectories.values()))
+    comm = _connected(v)
+    _move_in_front_end(v, 3, streamed=False)
+    assert comm.take_updates() == [{"_frame_data": encode_trajectory_frame(traj, 3)}]
 
 
 # ─── embed_trajectory ──────────────────────────────────────────────────
@@ -338,9 +538,7 @@ def test_embedded_trajectory_cleared_by_later_calls():
     assert v._trajectory_data == b""
 
     v.set_pipeline(_make_trajectory_pipeline(), embed_trajectory=True)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        v.load(str(FIXTURES / "1crn.pdb"))
+    _load(v, str(FIXTURES / "1crn.pdb"))
     assert v._trajectory_data == b""
 
 

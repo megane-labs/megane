@@ -82,10 +82,41 @@ describe("ReadAheadFrameProvider: what is asked for", () => {
     expect(p.getFrame(20)).toBeNull();
     p.getFrame(20);
     expect(p.asked()).toEqual([20]);
-    p.getFrame(19);
-    expect(p.asked()).toEqual([19]);
+    p.getFrame(21);
+    expect(p.asked()).toEqual([21, 22, 23, 24]);
+  });
+
+  it("asks for one jump at a time, the last one made, when the timeline is dragged", () => {
+    const p = new TestProvider();
+    p.asked();
     p.getFrame(20);
-    expect(p.asked()).toEqual([21, 22, 23]);
+    p.getFrame(30);
+    p.getFrame(40);
+    expect(p.asked()).toEqual([20]);
+    p.arrive(1); // asked for before the jump
+    expect(p.asked()).toEqual([]);
+    p.arrive(20);
+    expect(p.asked()).toEqual([40]);
+    p.getFrame(10);
+    p.giveUp(40);
+    expect(p.asked()).toEqual([10]);
+  });
+
+  it("asks for frames to read ahead a few at a time, and at once for the one that is wanted", () => {
+    const p = new TestProvider({ prefetchAhead: 6, maxRequests: 4, minReadAhead: 2 });
+    expect(p.calls.splice(0)).toEqual([[0, 1, 2, 3]]);
+    p.arrive(0);
+    expect(p.calls).toEqual([]);
+    p.arrive(1);
+    expect(p.calls.splice(0)).toEqual([[4, 5]]);
+    p.arrive(2, 3, 4, 5);
+    // One frame is left of the window, and each step adds another.
+    expect(p.calls).toEqual([]);
+    p.getFrame(1);
+    expect(p.calls.splice(0)).toEqual([[6, 7]]);
+    p.arrive(6);
+    p.getFrame(30);
+    expect(p.calls.splice(0)).toEqual([[30]]);
   });
 
   it("asks for nothing outside the trajectory", () => {
@@ -216,14 +247,32 @@ describe("ReadAheadFrameProvider: requests on their way", () => {
     p.asked();
     vi.advanceTimersByTime(1001);
     p.getFrame(0);
-    // The requests may be lost: they are made again, but nothing waits for them.
-    expect(p.asked()).toEqual([0, 1, 2, 3]);
+    // The requests may be lost: one is made again, but nothing waits for it.
+    expect(p.asked()).toEqual([0]);
     expect(p.pending(0)).toBe(false);
     p.getFrame(1);
-    expect(p.asked()).toEqual([4]);
-    expect(p.pending(4)).toBe(false);
+    expect(p.asked()).toEqual([]);
     p.arrive(0);
+    expect(p.asked()).toEqual([1, 2, 3, 4]);
     expect(p.pending(1)).toBe(true);
+  });
+
+  it("asks a silent source ever more rarely, since it may only be busy", () => {
+    vi.useFakeTimers();
+    const p = new TestProvider({ answerTimeoutMs: 1000 });
+    const askedAfter = (seconds: number): number[] => {
+      p.asked();
+      vi.advanceTimersByTime(1000 * seconds + 1);
+      p.getFrame(0);
+      return p.asked();
+    };
+    expect(askedAfter(1)).toEqual([0]);
+    expect(askedAfter(1)).toEqual([]);
+    expect(askedAfter(1)).toEqual([0]);
+    expect(askedAfter(3)).toEqual([]);
+    expect(askedAfter(1)).toEqual([0]);
+    p.arrive(1);
+    expect(askedAfter(1)).toEqual([0]);
   });
 
   it("counts the silence from the first request, not from the last frame", () => {

@@ -20,6 +20,10 @@ import {
   stepPlaybackFrame,
   type PlaybackBounds,
 } from "../logic/playbackLoop";
+import type { FrameProvider } from "../pipeline/types";
+
+/** How long the playhead of a paused player stays put before it is at rest. */
+export const REST_DELAY_MS = 300;
 
 export interface ControlledPlaybackOptions {
   /** The frame currently shown (owned by the host). */
@@ -27,6 +31,10 @@ export interface ControlledPlaybackOptions {
   totalFrames: number;
   /** Ask the host to show `frame`. */
   onSeek: (frame: number) => void;
+  /** Where the host gets its frames from, if they take time to come: playback waits for them. */
+  frames?: FrameProvider | null;
+  /** Told when the playhead has come to rest: paused, and not moved for `REST_DELAY_MS`. */
+  onRest?: () => void;
 }
 
 export interface ControlledPlayback {
@@ -48,6 +56,8 @@ export function useControlledPlayback({
   currentFrame,
   totalFrames,
   onSeek,
+  frames,
+  onRest,
 }: ControlledPlaybackOptions): ControlledPlayback {
   const [playing, setPlaying] = useState(false);
   const [fps, setFps] = useState(30);
@@ -59,6 +69,8 @@ export function useControlledPlayback({
   // re-armed when its period changes.
   const onSeekRef = useRef(onSeek);
   onSeekRef.current = onSeek;
+  const onRestRef = useRef(onRest);
+  onRestRef.current = onRest;
   const frameRef = useRef(currentFrame);
   frameRef.current = currentFrame;
   const bounds: PlaybackBounds = { totalFrames, loopStart, loopEnd };
@@ -70,6 +82,9 @@ export function useControlledPlayback({
     setLoopStart(0);
     setLoopEnd(totalFrames > 0 ? totalFrames - 1 : 0);
   }, [totalFrames]);
+  useEffect(() => {
+    frames?.setLoopRange?.(loopStart, loopEnd);
+  }, [frames, loopStart, loopEnd]);
 
   // Nothing left to play (the host swapped in a single-frame structure while
   // playing): stop, instead of re-seeking frame 0 on every tick with the
@@ -83,17 +98,29 @@ export function useControlledPlayback({
   // and cleared on pause and on unmount.
   useEffect(() => {
     if (!playing || !canPlay) return;
+    // Ask for the next frame now, so that it can be there for the first tick.
+    const first = nextPlaybackFrame(frameRef.current, boundsRef.current);
+    if (first !== null) frames?.getFrame(first);
     const id = setInterval(
       () => {
         const next = nextPlaybackFrame(frameRef.current, boundsRef.current);
         if (next === null) return;
+        // Wait for a frame that is on its way. A playhead that ran on would
+        // leave every frame that takes longer than a tick unseen.
+        if (frames?.getFrame(next) === null && frames.pending?.(next)) return;
         frameRef.current = next;
         onSeekRef.current(next);
       },
       playbackIntervalMs(fps, speedMultiplier),
     );
     return () => clearInterval(id);
-  }, [playing, canPlay, fps, speedMultiplier]);
+  }, [playing, canPlay, fps, speedMultiplier, frames]);
+
+  useEffect(() => {
+    if (playing) return;
+    const id = setTimeout(() => onRestRef.current?.(), REST_DELAY_MS);
+    return () => clearTimeout(id);
+  }, [playing, currentFrame]);
 
   const handlePlayPause = useCallback(() => {
     setPlaying((prev) => !prev && boundsRef.current.totalFrames > 1);

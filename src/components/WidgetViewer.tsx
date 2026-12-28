@@ -44,6 +44,10 @@ interface WidgetViewerProps {
   currentFrame: number;
   totalFrames: number;
   onSeek: (frame: number) => void;
+  /** Where the frames that `onSeek` moves to come from, if they take time to come. */
+  frames?: FrameProvider | null;
+  /** Called when the playhead has come to rest (paused, or a scrub has ended). */
+  onRest?: () => void;
   selectedAtoms?: number[];
   onMeasurementChange?: (measurement: Measurement | null) => void;
   pipelineJson?: string;
@@ -135,6 +139,8 @@ export function WidgetViewer({
   currentFrame,
   totalFrames,
   onSeek,
+  frames,
+  onRest,
   selectedAtoms,
   onMeasurementChange,
   pipelineJson,
@@ -184,7 +190,7 @@ export function WidgetViewer({
 
   // The playhead is the Python model's `frame_index`, so playback is
   // controlled: ticks go out through `onSeek` and come back as `currentFrame`.
-  const playback = useControlledPlayback({ currentFrame, totalFrames, onSeek });
+  const playback = useControlledPlayback({ currentFrame, totalFrames, onSeek, frames, onRest });
 
   // Sync external atom selection from Python
   useEffect(() => {

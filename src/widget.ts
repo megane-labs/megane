@@ -23,6 +23,7 @@ import {
   MSG_TRAJECTORY,
   type EmbeddedTrajectory,
 } from "./protocol/protocol";
+import { KernelFrameProvider, type MessageBuffer } from "./stream/KernelFrameProvider";
 import type { Snapshot, Frame, Measurement } from "./types";
 import type { MeganeCameraState } from "./renderer/MoleculeRenderer";
 
@@ -30,7 +31,8 @@ interface AnyWidgetModel {
   get(key: string): unknown;
   set(key: string, value: unknown): void;
   save_changes(): void;
-  on(event: string, callback: () => void): void;
+  send(content: unknown): void;
+  on(event: string, callback: (...args: unknown[]) => void): void;
 }
 
 function render({ model, el }: { model: AnyWidgetModel; el: HTMLElement }) {
@@ -51,9 +53,20 @@ function render({ model, el }: { model: AnyWidgetModel; el: HTMLElement }) {
 
   let root: Root | null = null;
   let currentSnapshot: Snapshot | null = null;
-  let currentFrame: Frame | null = null;
-  let embeddedTrajectory: EmbeddedTrajectory | null = null;
   let disposed = false;
+
+  // The trajectory: embedded in the widget state, or read by the kernel, which
+  // sends the frames this view asks for (`kernelFrames`). `_frame_data` holds
+  // the frame Python code moved to, or the one the playhead came to rest at.
+  let trajectoryEpoch: unknown;
+  let embeddedTrajectory: EmbeddedTrajectory | null = null;
+  let kernelFrames: KernelFrameProvider | null = null;
+  // The frame on screen; null shows the structure itself.
+  let currentFrame: Frame | null = null;
+  // The frames the playhead came to before they were here, the latest last.
+  const awaited = new Set<number>();
+  // Whether this view moved the playhead without `_frame_data` following it.
+  let movedAhead = false;
 
   // Without a kernel (a saved notebook reopened, or a static HTML export) the
   // model has no comm to sync over and save_changes() throws. Local state is
@@ -100,24 +113,97 @@ function render({ model, el }: { model: AnyWidgetModel; el: HTMLElement }) {
     return msgType === MSG_TRAJECTORY ? decodeTrajectory(buffer, data.byteOffset) : null;
   }
 
-  /** The frame to show: from the embedded trajectory when there is one. */
-  function resolveFrame(): Frame | null {
-    if (embeddedTrajectory) {
-      return embeddedTrajectory.getFrame((model.get("frame_index") as number) || 0);
+  function playhead(): number {
+    return (model.get("frame_index") as number) || 0;
+  }
+
+  function openKernelFrames(): KernelFrameProvider | null {
+    const nFrames = (model.get("total_frames") as number) || 0;
+    if (embeddedTrajectory || nFrames <= 1) return null;
+    const structures = [
+      model.get("_snapshot_data"),
+      ...Object.values(model.get("_node_snapshots_data") ?? {}),
+    ] as (DataView | undefined)[];
+    // A snapshot message starts with its header (8 bytes) and its atom count.
+    const nAtoms = Math.max(...structures.map((s) => (s?.byteLength ? s.getUint32(8, true) : 0)));
+    const frames = new KernelFrameProvider(
+      (request) => model.send(request),
+      trajectoryEpoch as number,
+      { nFrames, timestepPs: 0, nAtoms },
+    );
+    frames.playheadAt(playhead());
+    frames.onFrameReady(showIfAwaited);
+    return frames;
+  }
+
+  /** Take over the trajectory the model holds now. */
+  function startOver() {
+    trajectoryEpoch = model.get("_trajectory_epoch");
+    embeddedTrajectory = parseTrajectory();
+    kernelFrames = openKernelFrames();
+    currentFrame = embeddedTrajectory ? null : parseFrame();
+    awaited.clear();
+    movedAhead = model.get("_front_end_frame") === playhead();
+    // Until it is moved, a viewer shows the structure itself, which may differ
+    // from the trajectory's frame 0.
+    if (embeddedTrajectory || movedAhead || (currentFrame?.frameId ?? 0) !== playhead()) {
+      followPlayhead();
     }
-    return parseFrame();
+  }
+
+  /** Show the frame at the playhead. The last one shown stays while it is not here. */
+  function followPlayhead() {
+    const index = playhead();
+    if (embeddedTrajectory) {
+      currentFrame = embeddedTrajectory.getFrame(index);
+      return;
+    }
+    const frame = kernelFrames?.held(index) ?? parseFrame();
+    if (frame?.frameId === index) {
+      currentFrame = frame;
+      awaited.clear();
+    } else {
+      awaited.delete(index);
+      awaited.add(index);
+    }
+    // Python sends a frame it moved to by itself, in `_frame_data`.
+    if (awaited.has(index) && model.get("_front_end_frame") === index) {
+      kernelFrames?.getFrame(index);
+    } else {
+      kernelFrames?.playheadAt(index);
+    }
+  }
+
+  /** Show a frame that has come, unless it was read ahead or a later one has been shown. */
+  function showIfAwaited(frame: Frame) {
+    if (!awaited.has(frame.frameId)) return;
+    for (const index of awaited) {
+      awaited.delete(index);
+      if (index === frame.frameId) break;
+    }
+    currentFrame = frame;
+    renderApp();
   }
 
   function handleSeek(frame: number) {
     const totalFrames = (model.get("total_frames") as number) || 0;
-    if (frame === -1) {
-      // "next frame" signal from playback
-      const current = (model.get("frame_index") as number) || 0;
-      const next = (current + 1) % totalFrames;
-      model.set("frame_index", next);
-    } else {
-      model.set("frame_index", frame);
+    // -1 is the "next frame" signal from playback.
+    const index = frame === -1 ? (playhead() + 1) % totalFrames : frame;
+    if (index === playhead()) return;
+    if (kernelFrames) {
+      // Set first: whoever hears of the new frame_index looks at it.
+      movedAhead = kernelFrames.getFrame(index) !== null || kernelFrames.pending(index);
+      model.set("_front_end_frame", movedAhead ? index : -1);
     }
+    model.set("frame_index", index);
+    saveChanges();
+  }
+
+  /** Have Python put the frame on screen into `_frame_data`, for a notebook saved from now on. */
+  function handleRest() {
+    if (!movedAhead) return;
+    movedAhead = false;
+    model.set("_front_end_frame", -1);
     saveChanges();
   }
 
@@ -161,7 +247,7 @@ function render({ model, el }: { model: AnyWidgetModel; el: HTMLElement }) {
 
   function renderApp() {
     if (!root || disposed) return;
-    const frameIndex = (model.get("frame_index") as number) || 0;
+    const frameIndex = playhead();
     const totalFrames = (model.get("total_frames") as number) || 0;
     const selectedAtoms = (model.get("selected_atoms") as number[]) || [];
     const pipelineJson = (model.get("_pipeline_json") as string) || "";
@@ -177,6 +263,8 @@ function render({ model, el }: { model: AnyWidgetModel; el: HTMLElement }) {
           currentFrame: frameIndex,
           totalFrames: totalFrames,
           onSeek: handleSeek,
+          frames: kernelFrames,
+          onRest: handleRest,
           selectedAtoms: selectedAtoms,
           onMeasurementChange: handleMeasurementChange,
           pipelineJson: pipelineJson,
@@ -197,8 +285,7 @@ function render({ model, el }: { model: AnyWidgetModel; el: HTMLElement }) {
 
     root = createRoot(container);
     currentSnapshot = parseSnapshot();
-    embeddedTrajectory = parseTrajectory();
-    currentFrame = resolveFrame();
+    startOver();
     renderApp();
     perfMark("megane:widget:end");
     perfMeasure("megane:widget-mount", "megane:widget:start", "megane:widget:end");
@@ -219,21 +306,29 @@ function render({ model, el }: { model: AnyWidgetModel; el: HTMLElement }) {
     else initApp();
   });
 
-  model.on("change:_frame_data", () => {
-    if (embeddedTrajectory) return;
-    currentFrame = parseFrame();
+  // What changes together with the trajectory comes in one update, whose values
+  // are all there when the first of them is announced. This listener takes them
+  // in, whether it is called before or after the others.
+  const isNewTrajectory = () => model.get("_trajectory_epoch") !== trajectoryEpoch;
+
+  model.on("change:_trajectory_epoch", () => {
+    startOver();
     renderApp();
   });
 
-  model.on("change:_trajectory_data", () => {
-    embeddedTrajectory = parseTrajectory();
-    currentFrame = resolveFrame();
-    renderApp();
+  model.on("change:_frame_data", () => {
+    if (embeddedTrajectory || isNewTrajectory()) return;
+    const frame = parseFrame();
+    if (frame) showIfAwaited(frame);
   });
 
   model.on("change:frame_index", () => {
-    if (embeddedTrajectory) currentFrame = resolveFrame();
+    if (!isNewTrajectory()) followPlayhead();
     renderApp();
+  });
+
+  model.on("msg:custom", (content, buffers) => {
+    kernelFrames?.receive(content, (buffers ?? []) as MessageBuffer[]);
   });
 
   model.on("change:total_frames", () => {
@@ -268,6 +363,7 @@ function render({ model, el }: { model: AnyWidgetModel; el: HTMLElement }) {
 
   // Cleanup
   return () => {
+    handleRest();
     disposed = true;
     ro.disconnect();
     uninstallThemeSync();
