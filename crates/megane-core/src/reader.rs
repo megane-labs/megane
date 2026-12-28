@@ -131,6 +131,13 @@ fn ends_column(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t'..=b'\r')
 }
 
+/// The number in a fixed-width field of a line: `field.trim().parse().ok()`.
+pub(crate) fn number(field: &str) -> Option<f32> {
+    let mut reader = TextReader::new(field);
+    let value = reader.next_number()?;
+    reader.next_column().is_none().then_some(value)
+}
+
 /// Powers of ten, all of which an `f64` holds exactly.
 static POWERS_OF_TEN: [f64; 19] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
@@ -236,6 +243,20 @@ mod tests {
             }
             assert_eq!(lines.next_line(), None, "{text:?}");
             assert!(lines.has_lines(0) && !lines.has_lines(1), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_field_is_read_like_the_trimmed_text() {
+        let fields = short_texts()
+            .into_iter()
+            .filter(|text| !text.contains('\n'));
+        for text in fields {
+            assert_eq!(
+                bits(number(&text)),
+                bits(text.trim().parse().ok()),
+                "{text:?}"
+            );
         }
     }
 
