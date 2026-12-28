@@ -4,14 +4,12 @@
  * The extension host posts either a single structure file or a pipeline
  * (.megane.json + companion files) into the webview. A large file is only
  * announced: its bytes stay with the extension host, and the parsers ask for
- * the parts they read (`src/hosts/hostFiles.ts`). Both flows are funneled
- * through the canonical `usePipelineStore.openFile` ingestion path so the
- * pipeline graph stays in sync with whatever was opened — exactly the same
- * contract the webapp drag-drop and the JupyterLab DocWidget use.
+ * the parts they read (`src/hosts/hostFiles.ts`).
  *
- * `useMeganeLocal` is still instantiated to keep `MeganeViewer.snapshot` /
- * `frame` props populated for atom selection and measurement until PR-B
- * removes those props in favour of subscribing to pipeline state directly.
+ * A pipeline goes through the canonical `usePipelineStore.openFile`, the same
+ * contract the webapp drag-drop and the JupyterLab pipeline document use. A
+ * single file, and a template's demo files, go through `useMeganeLocal`, which
+ * writes to the same pipeline store.
  */
 
 import { StrictMode, useState, useEffect, useCallback } from "react";
@@ -33,7 +31,7 @@ import { classifyStandaloneFile } from "../../src/hosts/classifyStandaloneFile";
 import { createHostFiles, type HostFilePayload } from "../../src/hosts/hostFiles";
 import { fileFromBytes } from "../../src/parsers/fileBytes";
 import { perfMark } from "../../src/perf";
-import { prewarmParseWorker } from "../../src/parsers/structure";
+import { prewarmParseWorker, vectorChannelsOf } from "../../src/parsers/structure";
 import "../../src/styles/megane.css";
 
 // Compile the parser's WASM in its worker while the extension host is still
@@ -169,16 +167,14 @@ function App() {
             type: "application/json",
           });
           await usePipelineStore.getState().openFile(meganeFile, { companions });
-          perfMark("megane:open:pipeline");
 
-          // Populate useMeganeLocal so MeganeViewer props (atom selection,
-          // measurements) keep working in pipeline mode. applyResult re-runs
-          // setNodeSnapshot on the first load_structure node — that's
-          // idempotent because openFile already set the same snapshot for
-          // that node a moment ago. PR-B will drop these props entirely.
-          const firstStructure = companionFiles.findIndex((c) => c.nodeType === "load_structure");
-          if (firstStructure >= 0) {
-            await local.loadFile(companions[firstStructure]);
+          // Offer the vectors a structure file carries (GRO velocities, …) in
+          // the Load Vector node, as opening that file by itself does.
+          const store = usePipelineStore.getState();
+          const structure = companionFiles.findIndex((c) => c.nodeType === "load_structure");
+          const channels = structure < 0 ? [] : vectorChannelsOf(companions[structure]);
+          if (channels.length > 0 && !store.embeddedVectorChannels) {
+            store.setEmbeddedVectorChannels(channels);
           }
           perfMark("megane:open:loaded");
         })()
