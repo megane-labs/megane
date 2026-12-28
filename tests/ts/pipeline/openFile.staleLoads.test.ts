@@ -10,12 +10,14 @@ vi.mock("@/parsers/structure", () => ({
   parseStructureFile: vi.fn(),
   parseTopBonds: vi.fn(),
   parsePsfBonds: vi.fn(),
+  shouldUseLazyStructure: () => false,
 }));
 vi.mock("@/parsers/xtc", () => ({
   parseXTCFile: vi.fn(),
   parseLammpstrjFile: vi.fn(),
   parseDCDFile: vi.fn(),
   parseNetCDFFile: vi.fn(),
+  shouldUseLazyTrajectory: () => false,
 }));
 
 import { parseStructureFile } from "@/parsers/structure";
@@ -94,6 +96,10 @@ beforeEach(async () => {
   await store.getState().openFile(new File(["x"], "start.pdb"), { mode: "replace" });
 });
 
+/** Wait until `n` structure parses have started, the one of `beforeEach` included. */
+const parsing = (n: number) =>
+  vi.waitFor(() => expect(mockParseStructureFile).toHaveBeenCalledTimes(n));
+
 describe("structure loads finishing out of order", () => {
   it("keeps the later file when an earlier, slower parse finishes last", async () => {
     const big = deferred<StructureParseResult>();
@@ -101,6 +107,7 @@ describe("structure loads finishing out of order", () => {
     mockParseStructureFile.mockReturnValueOnce(big.promise).mockReturnValueOnce(small.promise);
 
     const openBig = store.getState().openFile(new File(["x"], "big.pdb"));
+    await parsing(2);
     const openSmall = store.getState().openFile(new File(["x"], "small.xyz"));
     small.resolve(structure(5));
     await openSmall;
@@ -117,6 +124,7 @@ describe("structure loads finishing out of order", () => {
     mockParseStructureFile.mockReturnValueOnce(big.promise).mockResolvedValueOnce(structure(5));
 
     const openBig = store.getState().openFile(new File(["x"], "big.pdb"));
+    await parsing(2);
     await store.getState().openFile(new File(["x"], "small.xyz"));
     big.reject(new Error("malformed big.pdb"));
 

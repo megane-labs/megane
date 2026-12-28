@@ -10,12 +10,14 @@ vi.mock("@/parsers/structure", () => ({
   parseStructureFile: vi.fn(),
   parseTopBonds: vi.fn(),
   parsePsfBonds: vi.fn(),
+  shouldUseLazyStructure: () => false,
 }));
 vi.mock("@/parsers/xtc", () => ({
   parseXTCFile: vi.fn(),
   parseLammpstrjFile: vi.fn(),
   parseDCDFile: vi.fn(),
   parseNetCDFFile: vi.fn(),
+  shouldUseLazyTrajectory: () => false,
 }));
 vi.mock("@/parsers/spectrum", () => ({ parseSpectrum: vi.fn() }));
 vi.mock("@/pipeline/executors/parseVolumetric", () => ({ parseVolumetric: vi.fn() }));

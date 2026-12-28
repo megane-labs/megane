@@ -409,7 +409,9 @@ export function parseNetCDFFile(file: File, expectedNAtoms: number): Promise<XTC
  * its memory does not grow with the trajectory; a LAMMPS dump is read whole
  * and kept resident in the worker.
  * Returns `null` — the single uniform "fall back to eager parse" signal — when
- * the worker is unavailable (incl. the `parseClientSync` build) or indexing fails.
+ * the worker is unavailable (incl. the `parseClientSync` build) or gives no
+ * answer. Rejects when the worker cannot read the file: neither can the eager
+ * parse, which would take all of the file into memory to find that out.
  */
 export async function indexTrajectoryLazy(
   file: File,
@@ -429,8 +431,8 @@ export async function indexTrajectoryLazy(
     );
     liveDecoders.add(trajectoryId);
     return { trajectoryId, kind, index };
-  } catch {
-    // Any failure ⇒ let the caller fall back to eager parsing.
+  } catch (err) {
+    if (err instanceof WorkerReplyError) throw err;
     return null;
   }
 }
@@ -666,7 +668,8 @@ function sendTrajFrame0(
  * Build a lazy structure-frame decoder in the worker AND get frame 0 in one file
  * read: the worker scans the extra-frame index (no bulk coordinate decode),
  * keeps the bytes resident, and parses frame 0 from the same copy. Returns `null`
- * (fall back to eager parse) when the worker is unavailable or indexing fails.
+ * (fall back to eager parse) when the worker is unavailable or gives no answer,
+ * and rejects when it cannot index the file.
  */
 export async function indexStructureLazy(
   file: File,
@@ -684,7 +687,8 @@ export async function indexStructureLazy(
     );
     liveDecoders.add(trajectoryId);
     return { handle: { trajectoryId, kind, index }, frame0 };
-  } catch {
+  } catch (err) {
+    if (err instanceof WorkerReplyError) throw err;
     return null;
   }
 }

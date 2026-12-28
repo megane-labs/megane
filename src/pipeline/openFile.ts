@@ -16,6 +16,10 @@
  *                                 channel and update the first
  *                                 `load_trajectory` node's fileName.
  *
+ * The frames of a large file are not held: `streamingLoad.ts` shows its first
+ * frame and then attaches a provider that decodes the others when they are
+ * needed (`structureProvider` / `fileProvider`).
+ *
  * This module is host-agnostic so the webapp, VSCode webview, JupyterLab
  * DocWidget, and anywidget bundle can share a single ingestion path. Hosts
  * call it via the `openFile` action on `usePipelineStore`.
@@ -23,7 +27,7 @@
 
 import type { StoreApi } from "zustand";
 import type { Node, Edge } from "@xyflow/react";
-import { parseStructureFile, parseTopBonds, parsePsfBonds } from "../parsers/structure";
+import { parseTopBonds, parsePsfBonds } from "../parsers/structure";
 import {
   basename,
   isVaspBareName,
@@ -32,7 +36,6 @@ import {
   STRUCTURE_EXTS,
   TRAJECTORY_EXTS,
 } from "../parsers/fileNames";
-import { parseTrajectoryByName } from "../parsers/trajectoryDispatch";
 import { parseSpectrum } from "../parsers/spectrum";
 import { loadVectorFileData } from "../logic/vectorSourceLogic";
 import { companionFileName } from "./companionFiles";
@@ -41,9 +44,11 @@ import { createMinimalStructurePipeline } from "./defaults";
 import { getLayoutedElements } from "./layout";
 import type { PipelineNodeData } from "./execute";
 import type { PipelineStore } from "./store";
+import { loadStructureFile, loadTrajectoryFile } from "./streamingLoad";
 import type { SerializedPipeline } from "./types";
-import type { Snapshot, BondSource } from "../types";
+import type { BondSource, Frame, Snapshot, TrajectoryMeta, VectorChannel } from "../types";
 import type { StructureParseResult } from "../parsers/structure";
+import type { ProgressiveFile } from "../hosts/progressiveFile";
 import { LazyFrameProvider } from "../stream/LazyFrameProvider";
 
 export type OpenFileMode = "replace" | "merge";
@@ -239,6 +244,7 @@ export function installMinimalGraph(api: StoreApi<PipelineStore>): void {
     fileMeta: null,
     fileProvider: null,
     fileVectors: null,
+    _loads: {},
   });
 }
 
@@ -281,10 +287,10 @@ export type AppliedStructure = Pick<
  * Write a parsed structure file into the `load_structure` node `loaderId`.
  *
  * This is the one place that decides what opening a structure does to the
- * pipeline; every structure-open path (`openFile`, the legacy
- * `useMeganeLocal` loader the VSCode / JupyterLab single-file viewers use, and
- * the Load Structure node's own file picker) calls it, so a file opens the
- * same way on every host.
+ * pipeline; every structure-open path (`loadStructure`, which `openFile` and
+ * the `useMeganeLocal` loader of the VSCode / JupyterLab single-file viewers
+ * go through, and the Load Structure node's own file picker) calls it, so a
+ * file opens the same way on every host.
  *
  * For any loader it sets the node snapshot and `fileName` / `hasTrajectory` /
  * `hasCell`, picks the downstream AddBond source from the file format, and
@@ -298,14 +304,18 @@ export type AppliedStructure = Pick<
  * switches it back to "file", dropping a loaded trajectory whose atom count
  * no longer matches. The node's `fileName` is cleared whenever no file
  * trajectory is left, so it never names a file that is not loaded.
+ *
+ * `restore` puts the file back into a saved graph instead: the graph already
+ * says where its bonds come from and which trajectory it plays.
  */
 export function applyStructureToPipeline(
   api: StoreApi<PipelineStore>,
   loaderId: string,
   result: AppliedStructure,
   fileName: string,
+  restore = false,
 ): void {
-  api.getState().batch(() => writeStructure(api, loaderId, result, fileName));
+  api.getState().batch(() => writeStructure(api, loaderId, result, fileName, restore));
 }
 
 function writeStructure(
@@ -313,6 +323,7 @@ function writeStructure(
   loaderId: string,
   result: AppliedStructure,
   fileName: string,
+  restore: boolean,
 ): void {
   const state = api.getState();
   const isPrimary = findNodeId(api, "load_structure") === loaderId;
@@ -331,19 +342,13 @@ function writeStructure(
     hasCell: !!result.snapshot.box,
   });
 
-  syncAddBondSourceForLoader(api.getState(), loaderId, fileName);
+  offerVectorChannels(state, result.vectorChannels ?? []);
+  if (restore) return;
 
-  // Offer embedded vector channels to the load_vector node UI; nothing
-  // renders until the user activates one (a parse must not switch a visual
-  // overlay on as a side effect).
-  const channels = result.vectorChannels ?? [];
-  state.setEmbeddedVectorChannels(
-    channels.length > 0 ? channels.map((ch) => ({ name: ch.name, frames: ch.frames })) : null,
-  );
+  syncAddBondSourceForLoader(api.getState(), loaderId, fileName);
 
   if (!isPrimary) return;
 
-  const trajNodeId = findNodeId(api, "load_trajectory");
   if (hasFrames) {
     // Multi-frame structure (.traj, multi-MODEL PDB, multi-frame XYZ): the
     // frames live in the structure file itself. Feed the structure channel
@@ -357,10 +362,7 @@ function writeStructure(
         nAtoms: result.snapshot.nAtoms,
       },
     );
-    state.setFileFrames(null, null);
-    if (trajNodeId) {
-      state.updateNodeParams(trajNodeId, { source: "structure", fileName: "" });
-    }
+    playStructureFrames(api);
     return;
   }
 
@@ -371,6 +373,7 @@ function writeStructure(
   if (prevSnapshot && prevSnapshot.nAtoms !== result.snapshot.nAtoms) {
     state.setFileFrames(null, null);
   }
+  const trajNodeId = findNodeId(api, "load_trajectory");
   if (trajNodeId) {
     const after = api.getState();
     const fileTrajectoryLive = !!after.fileProvider || (after.fileFrames?.length ?? 0) > 0;
@@ -381,98 +384,218 @@ function writeStructure(
   }
 }
 
-/**
- * The newest load request per store and per target node. Parses can finish out
- * of order — the worker reads each file in full first, so a small file dropped
- * right after a big one can be done first — and a load that is no longer the
- * newest for its node must not overwrite the one that is.
- */
-const loadGenerations = new WeakMap<StoreApi<PipelineStore>, Map<string, number>>();
-
-/** Register a load into `target`; the result tells whether it is still the newest. */
-function beginLoad(api: StoreApi<PipelineStore>, target: string): () => boolean {
-  let generations = loadGenerations.get(api);
-  if (!generations) {
-    generations = new Map();
-    loadGenerations.set(api, generations);
-  }
-  const generation = (generations.get(target) ?? 0) + 1;
-  generations.set(target, generation);
-  return () => generations.get(target) === generation;
+/** Play the structure file's own frames, in place of a trajectory file. */
+function playStructureFrames(api: StoreApi<PipelineStore>): void {
+  const state = api.getState();
+  state.setFileFrames(null, null);
+  const trajNodeId = findNodeId(api, "load_trajectory");
+  if (trajNodeId) state.updateNodeParams(trajNodeId, { source: "structure", fileName: "" });
 }
 
 /**
- * Register a structure load into the `load_structure` node `loaderId`, for a
- * load path outside `openFile` (the Load Structure node's own file picker).
- * The result tells whether it is still the newest load into that node, from
- * either path.
+ * Offer a file's embedded vector channels to the load_vector node UI; nothing
+ * renders until the user activates one (a parse must not switch a visual
+ * overlay on as a side effect).
  */
-export function beginStructureLoad(api: StoreApi<PipelineStore>, loaderId: string): () => boolean {
+function offerVectorChannels(state: PipelineStore, channels: VectorChannel[]): void {
+  state.setEmbeddedVectorChannels(
+    channels.length > 0 ? channels.map((ch) => ({ name: ch.name, frames: ch.frames })) : null,
+  );
+}
+
+/**
+ * Register a load into `target`; the result tells whether it is still the
+ * newest. Parses can finish out of order — the worker reads each file in full
+ * first, so a small file dropped right after a big one can be done first — and
+ * a load that is no longer the newest for its node must not overwrite the one
+ * that is. Neither may one land in a graph that replaced the one it was for.
+ */
+function beginLoad(api: StoreApi<PipelineStore>, target: string): () => boolean {
+  const load = {};
+  api.setState((s) => ({ _loads: { ...s._loads, [target]: load } }));
+  return () => api.getState()._loads[target] === load;
+}
+
+/**
+ * Register a structure load into the `load_structure` node `loaderId` (the
+ * graph's first by default), for a host that parses the file itself. The
+ * result tells whether it is still the newest load into that node, from any
+ * path.
+ */
+export function beginStructureLoad(
+  api: StoreApi<PipelineStore>,
+  loaderId = findNodeId(api, "load_structure") ?? "",
+): () => boolean {
   return beginLoad(api, `structure:${loaderId}`);
 }
 
+/** The structure trajectories belong to: the one in the first loader that has any. */
+export function firstStructure(api: StoreApi<PipelineStore>): Snapshot | null {
+  const { nodes, nodeSnapshots } = api.getState();
+  const loader = nodes.find((n) => n.type === "load_structure" && nodeSnapshots[n.id]);
+  return loader ? nodeSnapshots[loader.id].snapshot : null;
+}
+
+/** A file being loaded. Both promises reject when it cannot be read. */
+export interface FileLoad {
+  /** Resolves when its first frame is up (all of it, if it is parsed whole). */
+  shown: Promise<void>;
+  /** Resolves when all of its frames are available. */
+  done: Promise<void>;
+}
+
 /**
- * Await a load's parse. Resolves to null when a newer load into the same node
- * started meanwhile, whose result (or failure) is the one that counts; a
- * failure of the newest load still throws.
+ * Start `load`, which calls the function it is given once the first frame is
+ * up. A load that something newer replaced just ends, even if it failed: what
+ * counts is then the newer one's result.
  */
-async function parseUnlessSuperseded<T>(
-  isLatest: () => boolean,
-  parse: Promise<T>,
-): Promise<T | null> {
-  try {
-    const result = await parse;
-    return isLatest() ? result : null;
-  } catch (err) {
-    if (!isLatest()) return null;
-    throw err;
-  }
+function startLoad(
+  isCurrent: () => boolean,
+  load: (onShown: () => void) => Promise<void>,
+): FileLoad {
+  let onShown!: () => void;
+  const firstFrame = new Promise<void>((resolve) => (onShown = resolve));
+  const done = load(onShown).catch((err: unknown) => {
+    if (isCurrent()) throw err;
+  });
+  const shown = Promise.race([firstFrame, done]);
+  // A caller that waits for one of them leaves the other's failure unhandled.
+  done.catch(() => {});
+  shown.catch(() => {});
+  return { shown, done };
 }
 
-async function openStructure(
-  api: StoreApi<PipelineStore>,
-  file: File,
-  opts: OpenFileOptions,
-): Promise<void> {
-  const target = opts.targetNodeId ?? findNodeId(api, "load_structure") ?? "";
-  const isLatest = beginStructureLoad(api, target);
-  const result = await parseUnlessSuperseded(isLatest, parseStructureFile(file));
-  if (!result) return;
-  const loaderId = ensureStructureLoader(api, opts);
-  applyStructureToPipeline(api, loaderId, result, file.name);
+export interface LoadStructureOptions extends Pick<OpenFileOptions, "mode" | "targetNodeId"> {
+  /** Put the file back into a saved graph (see `applyStructureToPipeline`). */
+  restore?: boolean;
+  /**
+   * The pipeline has `result` in its loader `loaderId`: frame 0, or the whole
+   * file, which may follow the frame 0 shown before. The load waits for it.
+   */
+  onShown?: (result: StructureParseResult, loaderId: string) => void | Promise<void>;
+  /** The pipeline plays the file's frames, decoded as they are needed. */
+  onStreaming?: (meta: TrajectoryMeta) => void;
 }
 
-async function openTrajectory(
+/**
+ * Load a structure file into the pipeline, in two phases when it is large
+ * (`streamingLoad.ts`). Its frames stream only in the graph's first loader,
+ * the one whose frames play; any other loader gets them all in memory.
+ */
+export function loadStructure(
+  api: StoreApi<PipelineStore>,
+  source: File | ProgressiveFile,
+  opts: LoadStructureOptions = {},
+): FileLoad {
+  const firstLoaderId = findNodeId(api, "load_structure");
+  const streams = (opts.targetNodeId ?? firstLoaderId) === firstLoaderId;
+  let isLatest = beginStructureLoad(api, opts.targetNodeId);
+  let shown: Snapshot | null = null;
+  let playing: unknown = null;
+  const isCurrent = () => isLatest() && (shown === null || firstStructure(api) === shown);
+
+  return startLoad(isCurrent, (onShown) =>
+    loadStructureFile(source, {
+      isCurrent,
+      async show(result) {
+        const loaderId = ensureStructureLoader(api, shown ? {} : opts);
+        // The graph may be a new one, which does not know of this load yet.
+        isLatest = beginStructureLoad(api, loaderId);
+        shown = result.snapshot;
+        applyStructureToPipeline(api, loaderId, result, source.name, opts.restore);
+        playing = fileTrajectory(api);
+        await opts.onShown?.(result, loaderId);
+        onShown();
+      },
+      ...(streams && {
+        stream(provider, channels) {
+          const state = api.getState();
+          state.batch(() => {
+            state.setStructureProvider(provider);
+            const loaderId = findNodeId(api, "load_structure");
+            if (loaderId) state.updateNodeParams(loaderId, { hasTrajectory: true });
+            // A trajectory attached since frame 0 was shown is the user's
+            // newer choice: it goes on playing, with its own vectors.
+            if (fileTrajectory(api) !== playing) return;
+            if (channels.length > 0) offerVectorChannels(state, channels);
+            if (!opts.restore) playStructureFrames(api);
+          });
+          opts.onStreaming?.(provider.meta);
+        },
+      }),
+    }),
+  );
+}
+
+/** What identifies the trajectory file that is attached, if one is. */
+function fileTrajectory(api: StoreApi<PipelineStore>): unknown {
+  const { fileProvider, fileFrames } = api.getState();
+  return fileProvider ?? fileFrames;
+}
+
+export interface LoadTrajectoryOptions extends Pick<OpenFileOptions, "targetNodeId"> {
+  /** Put the file back into a saved graph, which says whether it is the one to play. */
+  restore?: boolean;
+  /** The pipeline has frames of the file: frame 0 on its own first, then all. */
+  onShown?: (meta: TrajectoryMeta | null) => void;
+}
+
+/**
+ * Load a trajectory of the structure in the pipeline, in two phases when the
+ * file is large (`streamingLoad.ts`).
+ */
+export function loadTrajectory(
   api: StoreApi<PipelineStore>,
   file: File,
-  opts: OpenFileOptions,
-): Promise<void> {
-  const state = api.getState();
-  const loaderId = findNodeId(api, "load_structure");
-  const loaderSnapshot = loaderId ? state.nodeSnapshots[loaderId]?.snapshot : null;
-  if (!loaderId || !loaderSnapshot) {
+  opts: LoadTrajectoryOptions = {},
+): FileLoad {
+  const structure = firstStructure(api);
+  if (!structure) {
     throw new Error(
       `Cannot open ${file.name}: load a structure file first. Trajectory files require a structure to know the atom count and identities.`,
     );
   }
+  const nodeId = opts.targetNodeId ?? findNodeId(api, "load_trajectory");
+  const isLatest = beginLoad(api, `trajectory:${nodeId ?? ""}`);
+  let frame0: Frame[] | null = null;
+  // The frames are read against `structure`; one opened meanwhile may have
+  // other atoms. Once frame 0 is attached, the pipeline drops it with the
+  // structure it does not fit, like any trajectory.
+  const isCurrent = () =>
+    isLatest() &&
+    (frame0 ? api.getState().fileFrames === frame0 : firstStructure(api) === structure);
 
-  const target = opts.targetNodeId ?? findNodeId(api, "load_trajectory") ?? "";
-  const isLatest = beginLoad(api, `trajectory:${target}`);
-  const parsed = await parseUnlessSuperseded(
-    isLatest,
-    parseTrajectoryByName(file, loaderSnapshot.nAtoms, loaderSnapshot.elements),
-  );
-  // The frames were read against `loaderSnapshot`; a structure opened while
-  // they parsed may have other atoms, so they no longer belong to anything.
-  if (!parsed || api.getState().nodeSnapshots[loaderId]?.snapshot !== loaderSnapshot) return;
-  const { frames, meta } = parsed;
-
-  state.batch(() => {
-    state.setFileFrames(frames, meta ?? null);
-    const trajId = opts.targetNodeId ?? findNodeId(api, "load_trajectory");
-    if (trajId) {
-      state.updateNodeParams(trajId, { fileName: file.name, source: "file" });
-    }
+  return startLoad(isCurrent, (onShown) => {
+    const attach = (
+      setFrames: (state: PipelineStore) => void,
+      meta: TrajectoryMeta | null,
+      channels?: VectorChannel[],
+    ) => {
+      const state = api.getState();
+      state.batch(() => {
+        setFrames(state);
+        const trajNodeId = opts.targetNodeId ?? findNodeId(api, "load_trajectory");
+        if (trajNodeId) {
+          state.updateNodeParams(trajNodeId, {
+            fileName: file.name,
+            ...(!opts.restore && { source: "file" }),
+          });
+        }
+        if (channels) offerVectorChannels(state, channels);
+      });
+      opts.onShown?.(meta);
+      onShown();
+    };
+    return loadTrajectoryFile(file, structure, {
+      isCurrent,
+      show(frames, meta, channels) {
+        frame0 = frames;
+        attach((state) => state.setFileFrames(frames, meta), meta, channels);
+      },
+      stream(provider, channels) {
+        attach((state) => state.setFileProvider(provider), provider.meta, channels);
+      },
+    });
   });
 }
 
@@ -497,52 +620,26 @@ async function openPipeline(
   const fileMap = new Map(companions.map((f) => [f.name, f]));
 
   // Phase 1: structure files. Match by basename of the node's fileName.
-  let firstSnapshot: Snapshot | null = null;
   for (const node of pipeline.nodes ?? []) {
     if (node.type !== "load_structure") continue;
     const fname = companionFileName(node);
     if (!fname) continue;
-    const name = basename(fname);
-    const f = fileMap.get(name);
+    const f = fileMap.get(basename(fname));
     if (!f) continue;
-    const result = await parseStructureFile(f);
-    const state = api.getState();
-    state.batch(() => {
-      state.setNodeSnapshot(node.id, {
-        snapshot: result.snapshot,
-        frames: result.frames.length > 0 ? result.frames : null,
-        meta: result.meta,
-        labels: result.labels,
-      });
-      state.updateNodeParams(node.id, {
-        fileName: name,
-        hasTrajectory: result.frames.length > 0,
-        hasCell: !!result.snapshot.box,
-      });
-    });
-    if (!firstSnapshot) firstSnapshot = result.snapshot;
+    await loadStructure(api, f, { targetNodeId: node.id, restore: true }).done;
   }
+  const structure = firstStructure(api);
 
   // Phase 2: trajectory files. Single global trajectory channel — only
   // attach the first one we find that has a matching companion.
   for (const node of pipeline.nodes ?? []) {
     if (node.type !== "load_trajectory") continue;
-    if (!firstSnapshot) break;
+    if (!structure) break;
     const fname = companionFileName(node);
     if (!fname) continue;
-    const name = basename(fname);
-    const f = fileMap.get(name);
+    const f = fileMap.get(basename(fname));
     if (!f) continue;
-    const { frames, meta } = await parseTrajectoryByName(
-      f,
-      firstSnapshot.nAtoms,
-      firstSnapshot.elements,
-    );
-    const state = api.getState();
-    state.batch(() => {
-      state.setFileFrames(frames, meta ?? null);
-      state.updateNodeParams(node.id, { fileName: name });
-    });
+    await loadTrajectory(api, f, { targetNodeId: node.id, restore: true }).done;
     break;
   }
 
@@ -570,9 +667,9 @@ async function openPipeline(
     await attachAuxiliaryCompanion(api, node.id, node.type, f, name, () => {
       // Single global vector channel, like the trajectory: first one wins, and
       // it needs a structure for the atom count.
-      if (vectorsAttached || !firstSnapshot) return null;
+      if (vectorsAttached || !structure) return null;
       vectorsAttached = true;
-      return firstSnapshot.nAtoms;
+      return structure.nAtoms;
     });
   }
 }
@@ -722,9 +819,9 @@ export async function performOpenFile(
     case "pipeline":
       return openPipeline(api, file, opts);
     case "structure":
-      return openStructure(api, file, opts);
+      return loadStructure(api, file, opts).done;
     case "trajectory":
-      return openTrajectory(api, file, opts);
+      return loadTrajectory(api, file, opts).done;
     case "unknown":
     default:
       throw new Error(`Unsupported file type: ${file.name}`);

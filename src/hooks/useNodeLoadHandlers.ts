@@ -11,10 +11,11 @@ import {
   useLoadHandlers,
 } from "../stores/MeganeProvider";
 import { loadVectorFileData } from "../logic/vectorSourceLogic";
-import { parseStructureFile, shouldUseLazyStructure } from "../parsers/structure";
-import { pdbMayHaveModels } from "../parsers/pdbModels";
-import type { StructureParseResult, FileStructureKind } from "../parsers/structure";
+import { parseStructureFile } from "../parsers/structure";
+import { mayHaveMoreFrames } from "../parsers/frameSniff";
+import type { StructureParseResult } from "../parsers/structure";
 import { applyStructureToPipeline, beginStructureLoad } from "../pipeline/openFile";
+import { lazyStructureKind } from "../pipeline/streamingLoad";
 import type { Snapshot } from "../types";
 import type {
   StructureLoadHandler,
@@ -61,44 +62,25 @@ export function useNodeLoadHandlers({
       // can be done first); only the newest load into this node may land.
       const isLatest = beginStructureLoad(pipelineApi, nodeId);
 
-      // Large multi-frame structure files (XYZ / multi-MODEL PDB / ASE .traj), primary node
-      // only: stream via the lazy path. Delegate to the legacy loader
-      // (loadFile → loadStructureLazy), which indexes the extra frames, parses
-      // frame 0, sets THIS node's snapshot, and installs the structureProvider —
-      // skipping the eager full-file parse here. If lazy is declined (single
-      // frame / no worker) loadFile falls back to an eager parse, which also
-      // populates the node snapshot. Non-primary nodes and other formats keep the
-      // eager path below.
-      const ext = file.name.toLowerCase().match(/\.[^.]+$/)?.[0] ?? "";
-      const lazyKind: FileStructureKind | null =
-        ext === ".xyz" || ext === ".extxyz"
-          ? "xyz"
-          : ext === ".pdb"
-            ? "pdb"
-            : ext === ".traj"
-              ? "traj"
-              : null;
-      if (isPrimary && lazyKind && shouldUseLazyStructure(lazyKind, file.size)) {
-        const streamIt = () => {
-          clearNodeParseError(nodeId);
-          onUploadStructure(file);
-        };
-        if (lazyKind === "pdb") {
-          // A PDB without MODEL records is a single frame: there is nothing to
-          // stream, and without an ENDMDL the lazy path cannot prove frame 0
-          // complete, so it would parse the file up to three times. Parse it
-          // once, here. (An unreadable head falls to the eager path, which
-          // reports the read error on the node.)
-          pdbMayHaveModels(file).then(
-            (multiModel) => (multiModel ? streamIt() : parseEagerly()),
-            parseEagerly,
-          );
-          return;
-        }
-        streamIt();
-        return;
+      // A large multi-frame file whose frames can stream: the host loads it,
+      // through the same `loadStructure` that `openFile` uses, which streams
+      // only into the primary node. Any other file is parsed here, where a
+      // failure is shown on the node, as is an unreadable file's.
+      const lazyKind = isPrimary ? lazyStructureKind(file.name, file.size) : null;
+      if (lazyKind) {
+        mayHaveMoreFrames(file, lazyKind).then(
+          (streams) => (streams ? streamIt() : parseEagerly()),
+          parseEagerly,
+        );
+      } else {
+        parseEagerly();
       }
-      parseEagerly();
+
+      function streamIt() {
+        if (!isLatest()) return;
+        clearNodeParseError(nodeId);
+        onUploadStructure(file);
+      }
 
       function parseEagerly() {
         parseStructureFile(file)

@@ -152,6 +152,13 @@ export interface PipelineStore {
   /** Internal: how deep `batch` calls are nested, and whether one needs an execute. */
   _batch: { depth: number; executePending: boolean };
 
+  /**
+   * Internal: the newest load into each node, by an identity of its own (see
+   * `beginLoad` in openFile.ts). Emptied with the data a graph held, so a file
+   * still loading into that graph never lands in the next one.
+   */
+  _loads: Record<string, object>;
+
   // Single canonical file ingestion entry. Classifies by extension and
   // configures the pipeline accordingly. See openFile.ts for details.
   openFile: (file: File, opts?: OpenFileOptions) => Promise<void>;
@@ -268,6 +275,7 @@ const CLEARED_EXECUTION_CONTEXT = {
   nodeSnapshots: {} as Record<string, NodeSnapshotData>,
   nodeParseErrors: {} as Record<string, string>,
   nodeStreamingData: {} as Record<string, NodeStreamingData>,
+  _loads: {} as Record<string, object>,
 } as const;
 
 /**
@@ -325,6 +333,7 @@ export const pipelineStateCreator: StateCreator<PipelineStore> = (set, get, api)
   nodeStreamingData: {},
   generatedUndoStack: [],
   _batch: { depth: 0, executePending: false },
+  _loads: {},
 
   setSnapshot: (s) => {
     set({ snapshot: s, ...NO_GENERATED_UNDO });

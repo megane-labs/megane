@@ -206,8 +206,11 @@ describe("useMeganeLocal — load tokens", () => {
     let firstLoad!: Promise<void>;
     await act(async () => {
       firstLoad = result.current.loadFile(small("slow.pdb"));
+    });
+    await act(async () => {
       await result.current.loadFile(small("fast.pdb"));
     });
+    expect(parseFileMock).toHaveBeenCalledTimes(2);
     await act(async () => {
       slow.resolve(structure(3));
       await firstLoad;

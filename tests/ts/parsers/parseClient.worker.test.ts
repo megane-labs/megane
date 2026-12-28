@@ -279,10 +279,18 @@ describe("parseClient worker path", () => {
     expect(res?.kind).toBe("lammpstrj");
   });
 
-  it("returns null (full-read fallback) when trajectory indexing errors", async () => {
+  it("passes on what the worker says of a trajectory it cannot index", async () => {
     const client = await freshClient();
     state.mode = "err";
+    await expect(client.indexTrajectoryLazy(fakeFile("t.xtc"), "xtc", 4)).rejects.toThrow("boom");
+  });
+
+  it("returns null (eager fallback) when the worker crashes while it indexes", async () => {
+    state.mode = "crash";
+    const client = await freshClient();
     expect(await client.indexTrajectoryLazy(fakeFile("t.xtc"), "xtc", 4)).toBeNull();
+    const other = await freshClient();
+    expect(await other.indexStructureLazy(fakeFile("m.xyz"), "xyz")).toBeNull();
   });
 
   it("decodes frame 0 from a bounded prefix via the worker", async () => {
@@ -309,10 +317,10 @@ describe("parseClient worker path", () => {
     expect(typeof res?.handle.trajectoryId).toBe("number");
   });
 
-  it("returns null (eager fallback) when structure indexing errors", async () => {
+  it("passes on what the worker says of a structure file it cannot index", async () => {
     const client = await freshClient();
     state.mode = "err";
-    expect(await client.indexStructureLazy(fakeFile("m.xyz"), "xyz")).toBeNull();
+    await expect(client.indexStructureLazy(fakeFile("m.xyz"), "xyz")).rejects.toThrow("boom");
   });
 
   it("parses frame 0 from a prefix via the worker", async () => {

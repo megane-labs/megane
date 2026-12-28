@@ -13,6 +13,7 @@ vi.mock("@/parsers/structure", () => ({
 }));
 
 import { useMeganeLocal } from "@/hooks/useMeganeLocal";
+import { usePipelineStore } from "@/pipeline/store";
 
 function makeResult(overrides: Partial<StructureParseResult> = {}): StructureParseResult {
   return {
@@ -66,6 +67,8 @@ describe("useMeganeLocal.applyStructureResult", () => {
 });
 
 describe("useMeganeLocal.seekFrame", () => {
+  beforeEach(() => usePipelineStore.getState().reset());
+
   it("serves frame 0 from the base snapshot and later frames from the structure frames", async () => {
     const extra = [
       { frameId: 1, nAtoms: 3, positions: new Float32Array(9).fill(1) },

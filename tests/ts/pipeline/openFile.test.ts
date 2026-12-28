@@ -7,12 +7,14 @@ vi.mock("@/parsers/structure", () => ({
   parseStructureFile: vi.fn(),
   parseTopBonds: vi.fn(),
   parsePsfBonds: vi.fn(),
+  shouldUseLazyStructure: () => false,
 }));
 vi.mock("@/parsers/xtc", () => ({
   parseXTCFile: vi.fn(),
   parseLammpstrjFile: vi.fn(),
   parseDCDFile: vi.fn(),
   parseNetCDFFile: vi.fn(),
+  shouldUseLazyTrajectory: () => false,
 }));
 
 import { parseStructureFile, parseTopBonds, parsePsfBonds } from "@/parsers/structure";
