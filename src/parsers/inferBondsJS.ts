@@ -682,6 +682,9 @@ export function inferDistanceBonds(
   if (nAtoms < 2 || !(scale > 0) || !Number.isFinite(scale)) {
     return { pairs: new Uint32Array(0), shifts: inverse && new Int32Array(0) };
   }
+  // Single precision in bonds.rs, so that a pair at the cutoff bonds in both or
+  // in neither.
+  scale = Math.fround(scale);
 
   const memory = WorkMemory.current();
   const wraps = inverse && memory.take("wraps", Int32Array, nAtoms * 3);

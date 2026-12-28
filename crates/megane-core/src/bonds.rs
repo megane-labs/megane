@@ -20,7 +20,8 @@
 /// `src/parsers/inferBondsJS.ts` is a deliberate JS port of
 /// [`scan_distance_bonds`] for the browser's synchronous executor path — keep
 /// the two in sync (any cutoff/tolerance or algorithm change lands in both in
-/// the same commit).
+/// the same commit). Both compute in double precision from single-precision
+/// positions, so that they find exactly the same bonds.
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -32,9 +33,9 @@ pub const DEFAULT_BOND_SCALE: f32 = 1.3;
 /// Default scale on the van der Waals radius sum of the "vdw" radius set
 /// (`DEFAULT_VDW_BOND_SCALE` in `src/parsers/inferBondsJS.ts`).
 pub const DEFAULT_VDW_BOND_SCALE: f32 = 0.6;
-const MIN_BOND_DIST: f32 = 0.4;
+const MIN_BOND_DIST: f64 = 0.4;
 /// Å³ an atom takes at least; the densest matter, compressed hydrogen, is near 1.
-const MIN_ATOM_VOLUME: f32 = 0.5;
+const MIN_ATOM_VOLUME: f64 = 0.5;
 /// An atom this many Å out has no position to measure a bond by: `f32` steps are
 /// 1 Å there.
 const MAX_COORDINATE: f32 = 1e7;
@@ -118,11 +119,11 @@ impl BondCriterion {
 
     /// The bonding cutoff in Å for elements `zi` and `zj` (0 for a pair the
     /// criterion never bonds).
-    pub fn cutoff(&self, zi: u8, zj: u8) -> f32 {
+    pub fn cutoff(&self, zi: u8, zj: u8) -> f64 {
         if self.keeps_apart(zi, zj) {
             return 0.0;
         }
-        (self.radii.get(zi) + self.radii.get(zj)) * self.scale
+        (self.radii.get(zi) as f64 + self.radii.get(zj) as f64) * self.scale as f64
     }
 
     /// Whether elements `zi` and `zj` do not bond at any distance: two metals.
@@ -131,7 +132,7 @@ impl BondCriterion {
     }
 
     /// Whether elements `zi` and `zj` at squared distance `dist_sq` are bonded.
-    pub fn bonded(&self, zi: u8, zj: u8, dist_sq: f32) -> bool {
+    pub fn bonded(&self, zi: u8, zj: u8, dist_sq: f64) -> bool {
         let cutoff = self.cutoff(zi, zj);
         dist_sq > MIN_BOND_DIST * MIN_BOND_DIST && dist_sq <= cutoff * cutoff
     }
@@ -246,6 +247,8 @@ struct AtomGrid {
     atoms: Vec<u32>,
     /// The cell of each entry; not set in the border.
     cells: Vec<u32>,
+    /// How many of each cell vector (a, b, c) a border entry was moved by.
+    moves: Vec<[i8; 3]>,
 }
 
 /// Index of a cell in a bordered grid of `dims` cells; the border is at -1 and
@@ -304,6 +307,7 @@ impl AtomGrid {
         let mut entries = vec![[0f32; 4]; n_entries];
         let mut atoms = vec![0u32; n_entries];
         let mut cells = vec![0u32; n_entries];
+        let mut moves = vec![[0i8; 3]; n_entries];
         let mut next = start.clone();
         for (i, (&c, p)) in cell_of
             .iter()
@@ -322,7 +326,7 @@ impl AtomGrid {
             if from.is_empty() {
                 return;
             }
-            let shift = scan.cell.map_or([0.0; 3], |m| box_shift(m, turns));
+            let shift = scan.cell.map_or([0.0; 3], |cell| cell.shift(turns));
             for (at, from) in (start[border] as usize..).zip(from) {
                 let [x, y, z, r] = entries[from];
                 entries[at] = [
@@ -332,6 +336,7 @@ impl AtomGrid {
                     r,
                 ];
                 atoms[at] = atoms[from];
+                moves[at] = turns.map(|n| n as i8);
             }
         });
         AtomGrid {
@@ -340,18 +345,55 @@ impl AtomGrid {
             entries,
             atoms,
             cells,
+            moves,
         }
     }
 }
 
-/// `turns` times the vectors a, b and c of `cell`, added up.
-fn box_shift(cell: &[f32; 9], turns: [i64; 3]) -> [f64; 3] {
-    [0, 1, 2].map(|k| {
-        (0..3)
-            .map(|v| turns[v] as f64 * cell[v * 3 + k] as f64)
-            .sum()
-    })
+/// A cell that atoms repeat in.
+struct PeriodicCell<'a> {
+    /// The vectors a, b and c, one per row.
+    matrix: &'a [f32; 9],
+    inverse: [f32; 9],
 }
+
+impl<'a> PeriodicCell<'a> {
+    /// `None` for a cell that `n_atoms` atoms cannot repeat in: a placeholder
+    /// ("1 × 1 × 1 Å") holding more atoms than any matter packs into that volume,
+    /// or one so thin that an atom would sit on top of its own repeat. Bonds are
+    /// looked for without repeats then; with them, every atom would bond with
+    /// every other.
+    fn new(matrix: &'a [f32; 9], n_atoms: usize) -> Option<Self> {
+        let (volume, spacings) = cell_shape(matrix);
+        let fits = volume > n_atoms as f64 * MIN_ATOM_VOLUME
+            && spacings.iter().all(|&w| w > MIN_BOND_DIST);
+        let inverse = invert3x3(matrix).filter(|_| fits)?;
+        Some(PeriodicCell { matrix, inverse })
+    }
+
+    /// The vectors a, b and c added up, `n` of each.
+    fn shift(&self, n: [i64; 3]) -> [f64; 3] {
+        [0, 1, 2].map(|k| {
+            (0..3)
+                .map(|v| n[v] as f64 * self.matrix[v * 3 + k] as f64)
+                .sum()
+        })
+    }
+
+    /// The position `p` counted in cell vectors. Its integer part says how many
+    /// of them lie between the home cell and `p`.
+    fn fractional(&self, p: &[f32; 3]) -> [f64; 3] {
+        std::array::from_fn(|k| {
+            (0..3)
+                .map(|m| p[m] as f64 * self.inverse[m * 3 + k] as f64)
+                .sum()
+        })
+    }
+}
+
+/// Called with each bond a scan finds: its two atoms, and by how many of each cell
+/// vector the second one's repeat is moved.
+type FoundBond<'a> = &'a mut dyn FnMut(u32, u32, [i32; 3]);
 
 /// What a scan needs: the atoms, and when two of them are bonded.
 struct DistanceScan<'a> {
@@ -361,21 +403,23 @@ struct DistanceScan<'a> {
     criterion: &'a BondCriterion,
     plan: ScanPlan,
     /// The cell whose repeats count too.
-    cell: Option<&'a [f32; 9]>,
+    cell: Option<&'a PeriodicCell<'a>>,
 }
 
 impl DistanceScan<'_> {
-    /// Add the bonds between atoms in the same or adjacent cells of `grid`.
-    fn adjacent_cells(&self, grid: &AtomGrid, bonds: &mut Vec<(u32, u32)>) {
+    /// Pass the bonds between atoms in the same or adjacent cells of `grid` to
+    /// `found` (see [`scan_distance_bonds`]).
+    fn adjacent_cells(&self, grid: &AtomGrid, found: FoundBond) {
         let AtomGrid {
             dims,
             start,
             entries,
             atoms,
             cells,
+            moves,
         } = grid;
         let [nx, ny, nz] = *dims;
-        let scale = self.criterion.scale;
+        let scale = self.criterion.scale as f64;
         // An atom looks at the rest of its own cell and the cell above it, and at
         // three cells in each of four neighbouring columns: the next one along y
         // and the three next along x. The other neighbours look at it. These are
@@ -386,10 +430,11 @@ impl DistanceScan<'_> {
             for y in 0..ny {
                 let bottom = cell_index([x as i64, y as i64, 0], *dims);
                 for a in start[bottom] as usize..start[bottom + nz] as usize {
-                    let [x, y, z, r] = entries[a];
+                    let [x, y, z, r] = entries[a].map(f64::from);
                     let i = atoms[a];
                     let mut look_at = |from: usize, to: usize| {
                         for (b, e) in (from..to).zip(&entries[from..to]) {
+                            let e = e.map(f64::from);
                             let (dx, dy, dz) = (e[0] - x, e[1] - y, e[2] - z);
                             let dist_sq = dx * dx + dy * dy + dz * dz;
                             let cutoff = (r + e[3]) * scale;
@@ -400,7 +445,7 @@ impl DistanceScan<'_> {
                                     (self.elements[i as usize], self.elements[j as usize]);
                                 // An atom does not bond with its own repeats.
                                 if i != j && !self.criterion.keeps_apart(zi, zj) {
-                                    bonds.push((i.min(j), i.max(j)));
+                                    found(i, j, moves[b].map(i32::from));
                                 }
                             }
                         }
@@ -415,10 +460,10 @@ impl DistanceScan<'_> {
         }
     }
 
-    /// Add the bonds of `search`, atoms whose cutoffs reach past the adjacent
-    /// cells, to any atom: each looks at every cell its longest bond can end in,
+    /// Pass the bonds of `search`, atoms whose cutoffs reach past the adjacent
+    /// cells, to `found`: each looks at every cell its longest bond can end in,
     /// going round a periodic cell as often as that takes. A bond between two
-    /// searched atoms is added from the lower one.
+    /// searched atoms is found from the lower one.
     ///
     /// `to_cells` maps a position to grid coordinates counted in cells:
     /// `(x, y, z, 1) · to_cells`, a 4 × 3 matrix stored by rows.
@@ -427,7 +472,7 @@ impl DistanceScan<'_> {
         grid: &AtomGrid,
         search: &[u32],
         to_cells: &[f64; 12],
-        bonds: &mut Vec<(u32, u32)>,
+        found: FoundBond,
     ) {
         let [nx, ny, nz] = grid.dims.map(|n| n as i64);
         // Cells per Å across each pair of opposite faces.
@@ -471,9 +516,8 @@ impl DistanceScan<'_> {
                     let bottom = cell_index([x - a * nx, y - b * ny, 0], grid.dims);
                     for c in zs.start().div_euclid(nz)..=zs.end().div_euclid(nz) {
                         // Move this atom back instead of the column's atoms forward.
-                        let shift = self.cell.map_or([0.0; 3], |m| box_shift(m, [a, b, c]));
-                        let from: [f32; 3] =
-                            std::array::from_fn(|k| (p[k] as f64 - shift[k]) as f32);
+                        let shift = self.cell.map_or([0.0; 3], |cell| cell.shift([a, b, c]));
+                        let from: [f64; 3] = std::array::from_fn(|k| p[k] as f64 - shift[k]);
                         let lowest = (zs.start() - c * nz).max(0) as usize;
                         let highest = (zs.end() - c * nz).min(nz - 1) as usize;
                         let first = grid.start[bottom + lowest] as usize;
@@ -485,13 +529,13 @@ impl DistanceScan<'_> {
                             if j == i || (searched[j as usize] && j < i) {
                                 continue;
                             }
-                            let (dx, dy, dz) = (e[0] - from[0], e[1] - from[1], e[2] - from[2]);
+                            let [dx, dy, dz] = [0, 1, 2].map(|k| e[k] as f64 - from[k]);
                             let dist_sq = dx * dx + dy * dy + dz * dz;
                             if self
                                 .criterion
                                 .bonded(zi, self.elements[j as usize], dist_sq)
                             {
-                                bonds.push((i.min(j), i.max(j)));
+                                found(i, j, [a, b, c].map(|n| n as i32));
                             }
                         }
                     }
@@ -503,23 +547,26 @@ impl DistanceScan<'_> {
 
 /// Invert a row-major 3×3 matrix. Returns None if singular.
 fn invert3x3(m: &[f32; 9]) -> Option<[f32; 9]> {
-    let (a, b, c, d, e, f, g, h, i) = (m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]);
+    let [a, b, c, d, e, f, g, h, i] = m.map(f64::from);
     let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
     if det.abs() < 1e-12 {
         return None;
     }
     let inv = 1.0 / det;
-    Some([
-        (e * i - f * h) * inv,
-        (c * h - b * i) * inv,
-        (b * f - c * e) * inv,
-        (f * g - d * i) * inv,
-        (a * i - c * g) * inv,
-        (c * d - a * f) * inv,
-        (d * h - e * g) * inv,
-        (b * g - a * h) * inv,
-        (a * e - b * d) * inv,
-    ])
+    Some(
+        [
+            (e * i - f * h) * inv,
+            (c * h - b * i) * inv,
+            (b * f - c * e) * inv,
+            (f * g - d * i) * inv,
+            (a * i - c * g) * inv,
+            (c * d - a * f) * inv,
+            (d * h - e * g) * inv,
+            (b * g - a * h) * inv,
+            (a * e - b * d) * inv,
+        ]
+        .map(|v| v as f32),
+    )
 }
 
 /// Shift each bonded molecule by whole lattice vectors so that no covalent bond
@@ -583,7 +630,7 @@ pub fn unwrap_molecules(positions: &mut [f32], elements: &[u8], box_matrix: &[f3
             let cy = d0 * box_matrix[1] + d1 * box_matrix[4] + d2 * box_matrix[7];
             let cz = d0 * box_matrix[2] + d1 * box_matrix[5] + d2 * box_matrix[8];
             let dist_sq = cx * cx + cy * cy + cz * cz;
-            if criterion.bonded(elements[i], elements[j], dist_sq) {
+            if criterion.bonded(elements[i], elements[j], dist_sq as f64) {
                 // To place j's minimum image next to i, shift j by -n lattice
                 // vectors; the reverse edge shifts i by +n relative to j.
                 adj[i].push((j, [-(n0 as i32), -(n1 as i32), -(n2 as i32)]));
@@ -650,14 +697,10 @@ pub fn infer_bonds(
     n_atoms: usize,
     existing_bonds: &HashSet<(u32, u32)>,
 ) -> Vec<(u32, u32)> {
-    scan_distance_bonds(
-        positions,
-        elements,
-        n_atoms,
-        &BondCriterion::default(),
-        existing_bonds,
-        None,
-    )
+    let criterion = BondCriterion::default();
+    let mut bonds = bonded_pairs(positions, elements, n_atoms, &criterion, None);
+    bonds.retain(|bond| !existing_bonds.contains(bond));
+    bonds
 }
 
 /// Infer bonds by distance with a caller-chosen [`BondCriterion`] (the Add
@@ -669,21 +712,14 @@ pub fn infer_bonds_distance(
     n_atoms: usize,
     criterion: &BondCriterion,
 ) -> Vec<(u32, u32)> {
-    scan_distance_bonds(
-        positions,
-        elements,
-        n_atoms,
-        criterion,
-        &HashSet::new(),
-        None,
-    )
+    bonded_pairs(positions, elements, n_atoms, criterion, None)
 }
 
 /// Infer covalent bonds across the faces of a periodic cell, without moving atoms
 /// out of it: two atoms bond when any repeat of one is within bonding distance
 /// of the other. Skips the pairs in `existing_bonds`; a pair bonded through
 /// several repeats is listed once. A cell atoms cannot repeat in (see
-/// [`is_physical_cell`]) is ignored.
+/// [`PeriodicCell::new`]) is ignored.
 pub fn infer_bonds_periodic(
     positions: &[f32],
     elements: &[u8],
@@ -691,30 +727,110 @@ pub fn infer_bonds_periodic(
     existing_bonds: &HashSet<(u32, u32)>,
     box_matrix: &[f32; 9],
 ) -> Vec<(u32, u32)> {
+    let criterion = BondCriterion::default();
+    let mut bonds = bonded_pairs(positions, elements, n_atoms, &criterion, Some(box_matrix));
+    bonds.retain(|bond| !existing_bonds.contains(bond));
+    bonds
+}
+
+/// The atom pairs bonded under `criterion`, `(i, j)` with `i < j`, ordered by
+/// `i`, then `j`.
+fn bonded_pairs(
+    positions: &[f32],
+    elements: &[u8],
+    n_atoms: usize,
+    criterion: &BondCriterion,
+    box_matrix: Option<&[f32; 9]>,
+) -> Vec<(u32, u32)> {
+    let cell = box_matrix.and_then(|m| PeriodicCell::new(m, n_atoms));
+    let mut bonds = Vec::with_capacity(n_atoms);
     scan_distance_bonds(
         positions,
         elements,
         n_atoms,
-        &BondCriterion::default(),
-        existing_bonds,
-        Some(box_matrix),
-    )
+        criterion,
+        cell.as_ref(),
+        &mut |i, j, _| bonds.push((i.min(j), i.max(j))),
+    );
+    bonds.sort_unstable_by_key(|&(i, j)| (i as u64) << 32 | j as u64);
+    bonds.dedup();
+    bonds
 }
 
-/// The bonds of `criterion` between the first `n_atoms` atoms that are not in
-/// `existing_bonds`, as `(i, j)` with `i < j`, ordered by `i`, then `j`. With a
-/// `cell`, the distance is to any repeat of the second atom, wherever in space
-/// the file put the two.
+/// Bonds found by distance, each with the repeat of its second atom that it goes
+/// to (`DistanceBonds` in `src/parsers/inferBondsJS.ts`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BondTopology {
+    /// Atom pairs `[i0, j0, i1, j1, …]` with `i < j`, ordered by `i`, `j` and shift.
+    pub pairs: Vec<u32>,
+    /// Per bond, how many of each cell vector (a, b, c) to add to the second
+    /// atom's position to put it next to the first; `None` without a cell atoms
+    /// can repeat in.
+    pub shifts: Option<Vec<i32>>,
+}
+
+/// Every bond under `criterion` between two different atoms, wherever in space
+/// the file put the two: an atom within reach of several repeats of another has
+/// a bond with each. What the Add Bond node draws
+/// (`inferDistanceBonds` in `src/parsers/inferBondsJS.ts`).
+pub fn infer_bond_topology(
+    positions: &[f32],
+    elements: &[u8],
+    n_atoms: usize,
+    criterion: &BondCriterion,
+    box_matrix: Option<&[f32; 9]>,
+) -> BondTopology {
+    let Some(cell) = box_matrix.and_then(|m| PeriodicCell::new(m, n_atoms)) else {
+        let pairs = bonded_pairs(positions, elements, n_atoms, criterion, None);
+        return BondTopology {
+            pairs: flatten_pairs(&pairs),
+            shifts: None,
+        };
+    };
+    let atoms = positions.as_chunks::<3>().0;
+    let mut bonds: Vec<(u64, [i32; 3])> = Vec::with_capacity(n_atoms);
+    scan_distance_bonds(
+        positions,
+        elements,
+        n_atoms,
+        criterion,
+        Some(&cell),
+        &mut |i, j, moved| {
+            // The scan moved both atoms into the home cell first.
+            let [from, to] = [i, j].map(|i| cell.fractional(&atoms[i as usize]).map(f64::floor));
+            let shift: [i32; 3] = std::array::from_fn(|k| moved[k] + (from[k] - to[k]) as i32);
+            bonds.push(if i < j {
+                ((i as u64) << 32 | j as u64, shift)
+            } else {
+                ((j as u64) << 32 | i as u64, shift.map(|n| -n))
+            });
+        },
+    );
+    bonds.sort_unstable();
+    BondTopology {
+        pairs: bonds
+            .iter()
+            .flat_map(|&(pair, _)| [(pair >> 32) as u32, pair as u32])
+            .collect(),
+        shifts: Some(bonds.iter().flat_map(|&(_, shift)| shift).collect()),
+    }
+}
+
+/// Pass every bond under `criterion` between the first `n_atoms` atoms to
+/// `found(i, j, n)`, in no particular order. In a `cell` the distance is to any
+/// repeat of the second atom, wherever in space the file put the two: with both
+/// atoms moved into the home cell, atom `i` is bonded to the repeat of `j` that is
+/// `n` cell vectors away.
 fn scan_distance_bonds(
     positions: &[f32],
     elements: &[u8],
     n_atoms: usize,
     criterion: &BondCriterion,
-    existing_bonds: &HashSet<(u32, u32)>,
-    cell: Option<&[f32; 9]>,
-) -> Vec<(u32, u32)> {
+    cell: Option<&PeriodicCell>,
+    found: FoundBond,
+) {
     if n_atoms < 2 || !criterion.is_usable() {
-        return Vec::new();
+        return;
     }
     let positions = &positions[..n_atoms * 3];
     let elements = &elements[..n_atoms];
@@ -725,18 +841,17 @@ fn scan_distance_bonds(
         elements,
         criterion,
         plan,
-        cell: cell.filter(|m| is_physical_cell(m, n_atoms)),
+        cell,
     };
     let cell_size = scan.plan.cell_size;
-    let inverse = scan.cell.and_then(invert3x3);
 
     let (dims, cell_of, joined, to_cells);
-    if let (Some(cell), Some(inverse)) = (scan.cell, inverse) {
+    if let Some(cell) = cell {
         // Cells split each box vector evenly, so a cell's width along axis a is
         // the spacing of the lattice planes spanned by the other two vectors
         // (volume / |b × c|), not |a| — in a skewed cell |a| overstates it.
-        let (_, spacings) = cell_shape(cell);
-        let fitting = spacings.map(|w| (w / cell_size).max(1.0).floor() as f64);
+        let (_, spacings) = cell_shape(cell.matrix);
+        let fitting = spacings.map(|w| (w / cell_size as f64).max(1.0).floor());
         // A huge, mostly empty box: coarser cells (never finer than the cutoff)
         // keep the table proportional to the atoms.
         let shrink = (fitting.iter().product::<f64>() / max_cells(n_atoms) as f64)
@@ -745,18 +860,17 @@ fn scan_distance_bonds(
         dims = fitting.map(|n| ((n / shrink) as usize).max(1));
         joined = [true; 3];
         to_cells = std::array::from_fn(|m| match m {
-            0..=8 => inverse[m] as f64 * dims[m % 3] as f64,
+            0..=8 => cell.inverse[m] as f64 * dims[m % 3] as f64,
             _ => 0.0,
         });
-        let (coords, cells) = move_into_cell(positions, cell, &inverse, dims);
+        let (coords, cells) = move_into_cell(positions, cell, dims);
         scan.coords = Cow::Owned(coords);
         cell_of = cells;
         // In a cell thinner than the cutoff, bonds reach past the adjacent repeats.
-        if spacings.iter().any(|&w| w < cell_size) {
+        if spacings.iter().any(|&w| w < cell_size as f64) {
             search = (0..n_atoms as u32).collect();
         }
     } else {
-        scan.cell = None;
         let (lo, hi) = bounds(positions);
         let across: [f64; 3] = std::array::from_fn(|k| {
             // Without a single position, `hi` is below `lo`.
@@ -785,28 +899,12 @@ fn scan_distance_bonds(
     }
 
     let grid = AtomGrid::new(&scan, &cell_of, dims, joined);
-    let mut bonds = Vec::with_capacity(n_atoms);
     if search.len() < n_atoms {
-        scan.adjacent_cells(&grid, &mut bonds);
+        scan.adjacent_cells(&grid, found);
     }
     if !search.is_empty() {
-        scan.within_reach(&grid, &search, &to_cells, &mut bonds);
+        scan.within_reach(&grid, &search, &to_cells, found);
     }
-    bonds.sort_unstable_by_key(|&(i, j)| (i as u64) << 32 | j as u64);
-    bonds.dedup();
-    if !existing_bonds.is_empty() {
-        bonds.retain(|bond| !existing_bonds.contains(bond));
-    }
-    bonds
-}
-
-/// True for a cell that atoms can repeat in: not a placeholder ("1 × 1 × 1 Å")
-/// holding more atoms than any matter packs into that volume, or so thin that an
-/// atom would sit on top of its own repeat. Bonds are looked for without repeats
-/// then; with them, every atom would bond with every other.
-fn is_physical_cell(cell: &[f32; 9], n_atoms: usize) -> bool {
-    let (volume, spacings) = cell_shape(cell);
-    volume > n_atoms as f32 * MIN_ATOM_VOLUME && spacings.iter().all(|&w| w > MIN_BOND_DIST)
 }
 
 /// Positions with every atom moved by whole box vectors into the home cell, and
@@ -817,23 +915,16 @@ fn is_physical_cell(cell: &[f32; 9], n_atoms: usize) -> bool {
 /// whole molecule's atoms may not (Issue #558).
 fn move_into_cell(
     positions: &[f32],
-    cell: &[f32; 9],
-    inverse: &[f32; 9],
+    cell: &PeriodicCell,
     dims: [usize; 3],
 ) -> (Vec<f32>, Vec<u32>) {
     let mut coords = Vec::with_capacity(positions.len());
     let mut cell_of = Vec::with_capacity(positions.len() / 3);
     for p in positions.as_chunks::<3>().0 {
-        let frac: [f64; 3] = std::array::from_fn(|k| {
-            (0..3)
-                .map(|m| p[m] as f64 * inverse[m * 3 + k] as f64)
-                .sum()
-        });
+        let frac = cell.fractional(p);
         let turns = frac.map(f64::floor);
-        for k in 0..3 {
-            let shift: f64 = (0..3).map(|v| turns[v] * cell[v * 3 + k] as f64).sum();
-            coords.push((p[k] as f64 - shift) as f32);
-        }
+        let shift = cell.shift(turns.map(|n| n as i64));
+        coords.extend((0..3).map(|k| (p[k] as f64 - shift[k]) as f32));
         // `frac - floor` can round up to exactly 1; `as` puts an atom without a
         // position (NaN) in the first cell.
         let at = std::array::from_fn(|k| {
@@ -875,18 +966,15 @@ fn bounds(positions: &[f32]) -> ([f32; 3], [f32; 3]) {
 /// Volume of the cell with row vectors a, b and c, and its width along each axis:
 /// the spacing of the lattice planes parallel to the other two vectors,
 /// `volume / |b × c|` for a, and so on.
-fn cell_shape(m: &[f32; 9]) -> (f32, [f32; 3]) {
-    let (a, b, c) = ([m[0], m[1], m[2]], [m[3], m[4], m[5]], [m[6], m[7], m[8]]);
-    let cross = |u: [f32; 3], v: [f32; 3]| {
-        [
-            u[1] * v[2] - u[2] * v[1],
-            u[2] * v[0] - u[0] * v[2],
-            u[0] * v[1] - u[1] * v[0],
-        ]
+fn cell_shape(m: &[f32; 9]) -> (f64, [f64; 3]) {
+    let [ax, ay, az, bx, by, bz, cx, cy, cz] = m.map(f64::from);
+    let cross = |[ux, uy, uz]: [f64; 3], [vx, vy, vz]: [f64; 3]| {
+        [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx]
     };
-    let norm = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let norm = |[x, y, z]: [f64; 3]| (x * x + y * y + z * z).sqrt();
+    let (a, b, c) = ([ax, ay, az], [bx, by, bz], [cx, cy, cz]);
     let bc = cross(b, c);
-    let volume = (a[0] * bc[0] + a[1] * bc[1] + a[2] * bc[2]).abs();
+    let volume = (ax * bc[0] + ay * bc[1] + az * bc[2]).abs();
     let spacings = [bc, cross(c, a), cross(a, b)].map(|v| volume / norm(v));
     (volume, spacings)
 }
@@ -1473,15 +1561,18 @@ mod tests {
         assert_eq!(bonds, vec![(0, 1), (1, 2), (2, 3)]);
     }
 
+    fn distance_sq(positions: &[f32], i: usize, j: usize) -> f64 {
+        (0..3)
+            .map(|k| (positions[j * 3 + k] as f64 - positions[i * 3 + k] as f64).powi(2))
+            .sum()
+    }
+
     /// Brute-force O(n²) covalent reference, mirroring the scan predicate.
     fn brute_force_covalent(positions: &[f32], elements: &[u8], n: usize) -> HashSet<(u32, u32)> {
         let mut set = HashSet::new();
         for i in 0..n {
             for j in (i + 1)..n {
-                let dx = positions[j * 3] - positions[i * 3];
-                let dy = positions[j * 3 + 1] - positions[i * 3 + 1];
-                let dz = positions[j * 3 + 2] - positions[i * 3 + 2];
-                let d_sq = dx * dx + dy * dy + dz * dz;
+                let d_sq = distance_sq(positions, i, j);
                 if BondCriterion::default().bonded(elements[i], elements[j], d_sq) {
                     set.insert((i as u32, j as u32));
                 }
@@ -1527,48 +1618,70 @@ mod tests {
         assert_eq!(filtered.len(), reference.len() - 1);
     }
 
-    /// The reference for `infer_bonds_periodic`: every pair of atoms with every
-    /// repeat of the second that can be within the longest cutoff of the first.
-    fn periodic_all_pairs(
+    /// The reference for periodic cells: every pair of atoms with every repeat of
+    /// the second that can be within the longest cutoff of the first.
+    fn periodic_all_bonds(
         positions: &[f32],
         elements: &[u8],
-        n_atoms: usize,
-        existing_bonds: &HashSet<(u32, u32)>,
         box_matrix: &[f32; 9],
-    ) -> Vec<(u32, u32)> {
+    ) -> Vec<((u32, u32), [i32; 3])> {
+        let n_atoms = elements.len();
         let minv = invert3x3(box_matrix).expect("test cells are invertible");
         let criterion = BondCriterion::default();
         let max_radius = elements.iter().map(|&e| covalent_radius(e));
-        let longest = 2.0 * max_radius.fold(0.0, f32::max) * DEFAULT_BOND_SCALE;
+        let longest = (2.0 * max_radius.fold(0.0, f32::max) * DEFAULT_BOND_SCALE) as f64;
         let (_, spacings) = cell_shape(box_matrix);
-        let mut inferred = Vec::new();
+        let mut bonds = Vec::new();
         for i in 0..n_atoms {
             for j in (i + 1)..n_atoms {
-                let d: [f32; 3] =
-                    std::array::from_fn(|k| positions[j * 3 + k] - positions[i * 3 + k]);
+                let d: [f64; 3] = std::array::from_fn(|k| {
+                    positions[j * 3 + k] as f64 - positions[i * 3 + k] as f64
+                });
                 // Repeats that bring j's fractional distance within the cutoff.
-                let turns = [0, 1, 2].map(|k| {
-                    let f = d[0] * minv[k] + d[1] * minv[k + 3] + d[2] * minv[k + 6];
+                let [xs, ys, zs] = [0, 1, 2].map(|k| {
+                    let f: f64 = (0..3).map(|m| d[m] * minv[m * 3 + k] as f64).sum();
                     let reach = longest / spacings[k] + 1e-3;
-                    (-f - reach).ceil() as i64..=(-f + reach).floor() as i64
+                    (-f - reach).ceil() as i32..=(-f + reach).floor() as i32
                 });
-                let bonded = turns[0].clone().any(|a| {
-                    turns[1].clone().any(|b| {
-                        turns[2].clone().any(|c| {
-                            let shift = box_shift(box_matrix, [a, b, c]);
-                            let dist_sq: f64 =
-                                (0..3).map(|k| (d[k] as f64 + shift[k]).powi(2)).sum();
-                            criterion.bonded(elements[i], elements[j], dist_sq as f32)
-                        })
-                    })
-                });
-                let pair = (i as u32, j as u32);
-                if bonded && !existing_bonds.contains(&pair) {
-                    inferred.push(pair);
+                for a in xs {
+                    for b in ys.clone() {
+                        for c in zs.clone() {
+                            let shift = [a, b, c];
+                            let dist_sq: f64 = (0..3)
+                                .map(|k| {
+                                    let moved: f64 = (0..3)
+                                        .map(|v| shift[v] as f64 * box_matrix[v * 3 + k] as f64)
+                                        .sum();
+                                    (d[k] + moved).powi(2)
+                                })
+                                .sum();
+                            if criterion.bonded(elements[i], elements[j], dist_sq) {
+                                bonds.push(((i as u32, j as u32), shift));
+                            }
+                        }
+                    }
                 }
             }
         }
-        inferred
+        bonds
+    }
+
+    /// Check both periodic searches against [`periodic_all_bonds`]; returns the
+    /// bonded pairs.
+    fn assert_periodic_bonds(p: &[f32], e: &[u8], bm: &[f32; 9], label: &str) -> Vec<(u32, u32)> {
+        let bonds = periodic_all_bonds(p, e, bm);
+        assert!(!bonds.is_empty(), "{label} has bonds");
+        let topology = infer_bond_topology(p, e, e.len(), &BondCriterion::default(), Some(bm));
+        let pairs: Vec<u32> = bonds.iter().flat_map(|&((i, j), _)| [i, j]).collect();
+        assert_eq!(topology.pairs, pairs, "{label}");
+        let shifts: Vec<i32> = bonds.iter().flat_map(|&(_, shift)| shift).collect();
+        assert_eq!(topology.shifts, Some(shifts), "{label}");
+
+        let mut pairs: Vec<(u32, u32)> = bonds.iter().map(|&(pair, _)| pair).collect();
+        pairs.dedup();
+        let got = infer_bonds_periodic(p, e, e.len(), &HashSet::new(), bm);
+        assert_eq!(got, pairs, "{label}");
+        pairs
     }
 
     /// Fill one unit cell from a fixture's asymmetric unit, then tile it
@@ -1623,11 +1736,7 @@ mod tests {
         ] {
             for k in [1, 3] {
                 let (p, e, bm) = fixture_supercell(name, k);
-                let n = e.len();
-                let got = infer_bonds_periodic(&p, &e, n, &HashSet::new(), &bm);
-                let want = periodic_all_pairs(&p, &e, n, &HashSet::new(), &bm);
-                assert!(!want.is_empty(), "{name} x{k} has bonds");
-                assert_eq!(got, want, "{name} x{k}");
+                assert_periodic_bonds(&p, &e, &bm, &format!("{name} x{k}"));
             }
         }
     }
@@ -1679,15 +1788,13 @@ mod tests {
                 let volume = cell_shape(bm).0;
                 let n = (volume / 8.0).clamp(8.0, 700.0) as usize;
                 let (p, e) = random_periodic(n, bm, seed + k as u32 * 10);
-                let got = infer_bonds_periodic(&p, &e, n, &HashSet::new(), bm);
-                let want = periodic_all_pairs(&p, &e, n, &HashSet::new(), bm);
-                assert!(!want.is_empty(), "cell {k} seed {seed} has bonds");
-                assert_eq!(got, want, "cell {k} seed {seed}");
+                let pairs = assert_periodic_bonds(&p, &e, bm, &format!("cell {k} seed {seed}"));
 
                 // Pairs the file already supplies are left out, exactly.
-                let existing: HashSet<(u32, u32)> = want.iter().step_by(3).copied().collect();
-                let got = infer_bonds_periodic(&p, &e, n, &existing, bm);
-                assert_eq!(got, periodic_all_pairs(&p, &e, n, &existing, bm));
+                let existing: HashSet<(u32, u32)> = pairs.iter().step_by(3).copied().collect();
+                let mut others = pairs;
+                others.retain(|pair| !existing.contains(pair));
+                assert_eq!(infer_bonds_periodic(&p, &e, n, &existing, bm), others);
             }
         }
     }
@@ -1715,10 +1822,20 @@ mod tests {
         let h = 5.431f32 / 2.0;
         let primitive = [0.0, h, h, h, 0.0, h, h, h, 0.0];
         let p = [0.0, 0.0, 0.0, h / 2.0, h / 2.0, h / 2.0];
+        let pairs = assert_periodic_bonds(&p, &[14, 14], &primitive, "silicon");
+        assert_eq!(pairs, vec![(0, 1)]);
+        let silicon = |cell: Option<&[f32; 9]>| {
+            infer_bond_topology(&p, &[14, 14], 2, &BondCriterion::default(), cell)
+        };
         assert_eq!(
-            infer_bonds_periodic(&p, &[14, 14], 2, &HashSet::new(), &primitive),
-            vec![(0, 1)]
+            silicon(Some(&primitive)).shifts.unwrap(),
+            [-1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0]
         );
+        // Without a cell to repeat in there is one bond, and no shifts.
+        for cell in [None, Some(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.5])] {
+            let BondTopology { pairs, shifts } = silicon(cell);
+            assert_eq!((pairs, shifts), (vec![0, 1], None));
+        }
     }
 
     /// Some files give a molecule a "1 × 1 × 1 Å" cell for want of a real one.
@@ -1733,7 +1850,7 @@ mod tests {
             let bonds = infer_bonds_periodic(&p, &elements, 8, &HashSet::new(), &cell);
             assert_eq!(bonds, chain, "{cell:?}");
         }
-        assert!(is_physical_cell(&cube(5.64), 8));
+        assert!(PeriodicCell::new(&cube(5.64), 8).is_some());
     }
 
     #[test]
@@ -1761,10 +1878,7 @@ mod tests {
         let mut set = HashSet::new();
         for i in 0..n {
             for j in (i + 1)..n {
-                let d_sq: f32 = (0..3)
-                    .map(|k| positions[j * 3 + k] - positions[i * 3 + k])
-                    .map(|d| d * d)
-                    .sum();
+                let d_sq = distance_sq(positions, i, j);
                 let criterion = BondCriterion {
                     radii: radii.clone(),
                     scale,
@@ -1857,11 +1971,12 @@ mod tests {
             vec![(0, 1)]
         );
         let criterion = BondCriterion::default();
+        let cutoff = |a: f32, b: f32| (a as f64 + b as f64) * DEFAULT_BOND_SCALE as f64;
         assert_eq!(criterion.cutoff(29, 29), 0.0);
-        assert_eq!(metals.cutoff(29, 29), 1.32 * 2.0 * DEFAULT_BOND_SCALE);
+        assert_eq!(metals.cutoff(29, 29), cutoff(1.32, 1.32));
         // A metal still bonds to a non-metal, and the metalloids are no metals.
-        assert_eq!(criterion.cutoff(29, 8), (1.32 + 0.66) * DEFAULT_BOND_SCALE);
-        assert_eq!(criterion.cutoff(14, 14), 1.11 * 2.0 * DEFAULT_BOND_SCALE);
+        assert_eq!(criterion.cutoff(29, 8), cutoff(1.32, 0.66));
+        assert_eq!(criterion.cutoff(14, 14), cutoff(1.11, 1.11));
 
         // Rock salt: each Na bonds its six Cl, never another Na.
         let (positions, elements) = rock_salt(4, 0.0);
