@@ -318,6 +318,24 @@ def test_websocket_request_frame_missing_key(client):
         ws.send_text('{"type": "stop"}')
 
 
+def test_websocket_skips_a_frame_it_cannot_read(client, tmp_path, caplog):
+    """A corrupt frame is logged and left out; the frames after it still come, in order."""
+    data = bytearray((FIXTURES / "caffeine_water_vibration.xtc").read_bytes())
+    third = [i for i in range(len(data)) if data.startswith(struct.pack(">i", 1995), i)][2]
+    data[third + 84 : third + 88] = struct.pack(">i", 9999)  # an impossible packing table index
+    xtc = tmp_path / "corrupt.xtc"
+    xtc.write_bytes(data)
+    configure(str(FIXTURES / "caffeine_water.pdb"), str(xtc))
+    with client.websocket_connect(WS_URL) as ws:
+        ws.receive_bytes()  # snapshot
+        ws.receive_bytes()  # metadata
+        for frame in (1, 2, 3):
+            ws.send_json({"type": "request_frame", "frame": frame})
+        received = [struct.unpack_from("<I", ws.receive_bytes(), 8)[0] for _ in range(2)]
+    assert received == [1, 3]
+    assert "Skipping frame 2" in caplog.text
+
+
 def test_upload_path_traversal(client):
     """Upload with path traversal filename is sanitized."""
     pdb_path = FIXTURES / "1crn.pdb"
