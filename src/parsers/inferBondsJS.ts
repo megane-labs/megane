@@ -565,7 +565,6 @@ function scanWithinReach(
     const x = coords[i * 3];
     const y = coords[i * 3 + 1];
     const z = coords[i * 3 + 2];
-    if (!(Math.max(Math.abs(x), Math.abs(y), Math.abs(z)) < MAX_COORDINATE)) continue;
     const ri = radii[elements[i]];
     const longest = (ri + input.plan.maxRadius) * scale * CELL_SLACK;
     for (let k = 0; k < 3; k++) {
@@ -594,7 +593,7 @@ function scanWithinReach(
             const dz = entries[e * 4 + 2] - oz;
             const distSq = dx * dx + dy * dy + dz * dz;
             const cutoff = (ri + radii[elements[j]]) * scale;
-            if (distSq > cutoff * cutoff || distSq <= MIN_DIST_SQ) continue;
+            if (!(distSq <= cutoff * cutoff && distSq > MIN_DIST_SQ)) continue;
             if (metals[elements[i]] & metals[elements[j]]) continue;
             found.add(i, j, a, b, c);
           }
@@ -686,6 +685,7 @@ export function inferDistanceBonds(
   // Single precision in bonds.rs, so that a pair at the cutoff bonds in both or
   // in neither.
   scale = Math.fround(scale);
+  positions = measurable(positions, nAtoms);
 
   const memory = WorkMemory.current();
   const wraps = inverse && memory.take("wraps", Int32Array, nAtoms * 3);
@@ -824,14 +824,29 @@ function foldedDims(across: number[], limit: number): [number, number, number] {
   return dims;
 }
 
-/** Smallest and largest coordinate along each axis, of the atoms with a position. */
+/**
+ * `positions`, with those that no bond can be measured by replaced by NaN, which
+ * is within no distance of anything.
+ */
+function measurable(positions: Float32Array, nAtoms: number): Float32Array {
+  const isGood = (v: number): boolean => Math.abs(v) < MAX_COORDINATE;
+  let good = 0;
+  while (good < nAtoms * 3 && isGood(positions[good])) good++;
+  if (good === nAtoms * 3) return positions;
+  const measured = positions.slice(0, nAtoms * 3);
+  for (let i = 0; i < measured.length; i += 3) {
+    if (!measured.subarray(i, i + 3).every(isGood)) measured.fill(NaN, i, i + 3);
+  }
+  return measured;
+}
+
+/** Smallest and largest coordinate along each axis, leaving out NaN. */
 function bounds(positions: Float32Array, nAtoms: number): [number[], number[]] {
   const lo = [Infinity, Infinity, Infinity];
   const hi = [-Infinity, -Infinity, -Infinity];
   for (let k = 0; k < 3; k++) {
     for (let i = 0; i < nAtoms; i++) {
       const v = positions[i * 3 + k];
-      if (!(Math.abs(v) < MAX_COORDINATE)) continue;
       if (v < lo[k]) lo[k] = v;
       if (v > hi[k]) hi[k] = v;
     }

@@ -486,9 +486,6 @@ impl DistanceScan<'_> {
         }
         for &i in search {
             let p: [f32; 3] = std::array::from_fn(|k| self.coords[i as usize * 3 + k]);
-            if !p.iter().all(|v| v.abs() < MAX_COORDINATE) {
-                continue;
-            }
             let zi = self.elements[i as usize];
             let longest = (self.criterion.radii.get(zi) + self.plan.max_radius)
                 * self.criterion.scale
@@ -832,7 +829,7 @@ fn scan_distance_bonds(
     if n_atoms < 2 || !criterion.is_usable() {
         return;
     }
-    let positions = &positions[..n_atoms * 3];
+    let positions = &measurable(&positions[..n_atoms * 3])[..];
     let elements = &elements[..n_atoms];
     let plan = ScanPlan::new(elements, &criterion.radii, criterion.scale);
     let mut search = plan.wide.clone();
@@ -872,10 +869,12 @@ fn scan_distance_bonds(
         }
     } else {
         let (lo, hi) = bounds(positions);
-        let across: [f64; 3] = std::array::from_fn(|k| {
-            // Without a single position, `hi` is below `lo`.
-            (((hi[k] - lo[k]) / cell_size).floor() as f64 + 1.0).max(1.0)
-        });
+        // With `f32`, an atom far from the lowest one could land in a cell next to
+        // its own.
+        let cells_up_to = |v: f32, k: usize| (v as f64 - lo[k] as f64) / cell_size as f64;
+        // Without a single position, `hi` is below `lo`.
+        let across: [f64; 3] =
+            std::array::from_fn(|k| (cells_up_to(hi[k], k).floor() + 1.0).max(1.0));
         dims = folded_dims(across, max_cells(n_atoms));
         joined = std::array::from_fn(|k| (dims[k] as f64) < across[k]);
         cell_of = positions
@@ -884,9 +883,8 @@ fn scan_distance_bonds(
             .iter()
             .map(|p| {
                 // `as` puts an atom without a position in some cell.
-                let at = std::array::from_fn(|k| {
-                    (((p[k] - lo[k]) / cell_size) as u64 % dims[k] as u64) as i64
-                });
+                let at =
+                    std::array::from_fn(|k| (cells_up_to(p[k], k) as u64 % dims[k] as u64) as i64);
                 cell_index(at, dims) as u32
             })
             .collect();
@@ -949,15 +947,28 @@ fn folded_dims(across: [f64; 3], limit: usize) -> [usize; 3] {
     dims
 }
 
-/// Smallest and largest coordinate along each axis, of the atoms with a position.
+/// `positions`, with those that no bond can be measured by replaced by NaN, which
+/// is within no distance of anything.
+fn measurable(positions: &[f32]) -> Cow<'_, [f32]> {
+    let is_good = |v: &f32| v.abs() < MAX_COORDINATE;
+    let mut positions = Cow::Borrowed(positions);
+    if !positions.iter().all(is_good) {
+        for p in positions.to_mut().as_chunks_mut::<3>().0 {
+            if !p.iter().all(is_good) {
+                *p = [f32::NAN; 3];
+            }
+        }
+    }
+    positions
+}
+
+/// Smallest and largest coordinate along each axis, leaving out NaN.
 fn bounds(positions: &[f32]) -> ([f32; 3], [f32; 3]) {
     let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
     for p in positions.as_chunks::<3>().0 {
         for k in 0..3 {
-            if p[k].abs() < MAX_COORDINATE {
-                lo[k] = lo[k].min(p[k]);
-                hi[k] = hi[k].max(p[k]);
-            }
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
         }
     }
     (lo, hi)
@@ -1127,23 +1138,30 @@ mod tests {
         }
     }
 
+    /// 9999 Å on every axis would be ~6e10 dense cells (240 GB of table), and at
+    /// 1e7 Å an `f32` cannot say which cell the other atoms are in.
     #[test]
-    fn one_far_away_atom_does_not_blow_up_the_grid() {
-        // 9999 Å on every axis would be ~6e10 dense cells (240 GB of table).
-        let (mut positions, mut elements) = lattice(6);
+    fn one_far_away_atom_changes_no_other_bond() {
+        let (positions, mut elements) = mixed_box(4000, 30.0, 9);
         let n0 = elements.len();
-        let base = infer_bonds(&positions, &elements, n0, &HashSet::new());
-        positions.extend_from_slice(&[9999.0, 9999.0, 9999.0]);
         elements.push(8);
-        let with_outlier = infer_bonds(&positions, &elements, n0 + 1, &HashSet::new());
-        assert_eq!(with_outlier, base);
-        // The scaled variant shares the scan.
         let radii = BondRadii::with_overrides(&[(6, 0.7)]);
-        let scaled = distance(&positions, &elements, n0 + 1, 1.5, &radii);
-        assert_eq!(
-            scaled,
-            distance(&positions[..n0 * 3], &elements[..n0], n0, 1.5, &radii)
-        );
+        for far in [9999.0, -1.0e6, -9.9e6] {
+            let mut with_outlier = positions.clone();
+            with_outlier.extend([far; 3]);
+            let none = HashSet::new();
+            assert_eq!(
+                infer_bonds(&with_outlier, &elements, n0 + 1, &none),
+                infer_bonds(&positions, &elements, n0, &none),
+                "{far}"
+            );
+            // The scaled variant shares the scan.
+            assert_eq!(
+                distance(&with_outlier, &elements, n0 + 1, 1.5, &radii),
+                distance(&positions, &elements, n0, 1.5, &radii),
+                "{far}"
+            );
+        }
     }
 
     /// Caesium looks for its own bonds, so it goes through the other search.
@@ -1151,20 +1169,21 @@ mod tests {
     fn atoms_without_a_usable_position_have_no_bonds() {
         let cube = [40.0, 0.0, 0.0, 0.0, 40.0, 0.0, 0.0, 0.0, 40.0];
         let chain: Vec<(u32, u32)> = (0..10).map(|i| (i, i + 1)).collect();
-        for far in [1.0e30, -3.0e38, f32::INFINITY, f32::NAN] {
+        for far in [1.0e8, 1.0e30, -3.0e38, f32::INFINITY, f32::NAN] {
             let mut positions: Vec<f32> =
                 (0..11).flat_map(|i| [i as f32 * 1.5, 0.0, 0.0]).collect();
-            positions.extend([far; 3]);
-            for last in [6, 55] {
+            // Next to the chain and to each other, but for `x`.
+            positions.extend([far, 1.0, 0.0, far, 2.0, 0.0]);
+            for lost in [6, 55] {
                 let mut elements = vec![6u8; 11];
-                elements.push(last);
+                elements.extend([lost; 2]);
                 let none = HashSet::new();
                 assert_eq!(
-                    infer_bonds(&positions, &elements, 12, &none),
+                    infer_bonds(&positions, &elements, 13, &none),
                     chain,
                     "{far}"
                 );
-                let periodic = infer_bonds_periodic(&positions, &elements, 12, &none, &cube);
+                let periodic = infer_bonds_periodic(&positions, &elements, 13, &none, &cube);
                 assert_eq!(periodic, chain, "{far} in a cell");
             }
         }

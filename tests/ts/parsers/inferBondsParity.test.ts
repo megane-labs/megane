@@ -52,7 +52,8 @@ describe("the Rust and the JavaScript bond search", () => {
     ["a small, skewed cell", [3.9, 0, 0, 1.95, 3.4, 0, 1.95, 1.1, 3.2]],
     ["a left-handed cell", [0, 9, 0, 8, 0, 0, 0, 0, 10]],
   ];
-  it.each(cells)("find the same bonds among scattered atoms: %s", (_, cell) => {
+  /** 300 atoms of seven elements, every fifth of them outside the cell. */
+  function scattered(cell: number[] | null): Snapshot {
     const box = cell && Float32Array.from(cell);
     const spread = cell ?? [16, 0, 0, 0, 16, 0, 0, 0, 16];
     let state = 7;
@@ -63,13 +64,42 @@ describe("the Rust and the JavaScript bond search", () => {
     const nAtoms = 300;
     const positions = new Float32Array(nAtoms * 3);
     for (let i = 0; i < nAtoms; i++) {
-      // Every fifth atom lies outside the cell.
       const f = [0, 1, 2].map(() => next() + (i % 5 === 0 ? Math.floor(next() * 5) - 2 : 0));
       for (let k = 0; k < 3; k++) {
         positions[i * 3 + k] = f[0] * spread[k] + f[1] * spread[k + 3] + f[2] * spread[k + 6];
       }
     }
     const elements = Uint8Array.from({ length: nAtoms }, (_, i) => [1, 6, 8, 1, 7, 55, 29][i % 7]);
-    expect(expectSameBonds({ positions, elements, nAtoms, box } as Snapshot)).toBeGreaterThan(20);
+    return { positions, elements, nAtoms, box } as Snapshot;
+  }
+
+  it.each(cells)("find the same bonds among scattered atoms: %s", (_, cell) => {
+    expect(expectSameBonds(scattered(cell))).toBeGreaterThan(20);
+  });
+
+  // Two carbons and two caesiums a file puts next to each other, but far out (up
+  // to 1e7 Å a position is good enough to measure by) or nowhere at all.
+  it.each([
+    [-9.9e6, 5],
+    [1e8, 0],
+    [1e30, 0],
+    [Infinity, 0],
+    [NaN, 0],
+  ])("find the same bonds with four more atoms at %s Å", (far, nBonds) => {
+    for (const cell of [null, cells[1][1]]) {
+      const some = scattered(cell);
+      const alone = expectSameBonds(some);
+      const snapshot = {
+        ...some,
+        nAtoms: some.nAtoms + 4,
+        positions: Float32Array.from([
+          ...some.positions,
+          ...[far, 1, 0, far, 2.5, 0, far, 1, 2.5, far, 2.5, 2.5],
+        ]),
+        elements: Uint8Array.from([...some.elements, 6, 6, 55, 55]),
+      };
+      if (cell === null) expect(expectSameBonds(snapshot)).toBe(alone + nBonds);
+      else expect(expectSameBonds(snapshot)).toBeGreaterThanOrEqual(alone + nBonds);
+    }
   });
 });
