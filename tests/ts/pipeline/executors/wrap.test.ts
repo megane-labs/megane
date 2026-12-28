@@ -1,6 +1,12 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { executeWrap } from "@/pipeline/executors/wrap";
-import type { WrapParams, ParticleData, PipelineData, TrajectoryData } from "@/pipeline/types";
+import type {
+  FrameProvider,
+  WrapParams,
+  ParticleData,
+  PipelineData,
+  TrajectoryData,
+} from "@/pipeline/types";
 import { MemoryFrameProvider, defaultParams } from "@/pipeline/types";
 import type { Snapshot, Frame, TrajectoryMeta } from "@/types";
 
@@ -213,6 +219,26 @@ describe("executeWrap", () => {
     };
     const out = executeWrap(params("wrap"), inputs(particle, traj));
     expect((out.get("trajectory") as TrajectoryData).provider.heldBytes?.()).toBe(0);
+  });
+
+  it("passes on the late frames of the provider it wraps", () => {
+    const particle = makeParticle(makeSnapshot(CUBIC()));
+    const meta: TrajectoryMeta = { nFrames: 1, timestepPs: 1, nAtoms: 2 };
+    const unsubscribe = vi.fn();
+    const onFrameReady = vi.fn(() => unsubscribe);
+    const wrapped = (provider: FrameProvider) => {
+      const traj: TrajectoryData = { type: "trajectory", provider, meta, source: "file" };
+      const out = executeWrap(params("wrap"), inputs(particle, traj));
+      return (out.get("trajectory") as TrajectoryData).provider;
+    };
+    const listener = vi.fn();
+    const stream = wrapped({ kind: "stream", meta, getFrame: () => null, onFrameReady });
+    stream.onFrameReady?.(listener)();
+    expect(onFrameReady).toHaveBeenCalledWith(listener);
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    // A provider that always answers at once has no late frames to pass on.
+    const memory = wrapped({ kind: "memory", meta, getFrame: () => null });
+    expect(() => memory.onFrameReady?.(listener)()).not.toThrow();
   });
 
   it("wrap prefers a frame's own cell over the snapshot cell", () => {

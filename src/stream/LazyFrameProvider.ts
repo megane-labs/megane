@@ -5,9 +5,8 @@
  * index in the parse worker (which keeps the file bytes resident) and hands the
  * resulting handle to this provider. `getFrame(i)` returns a cached frame, or
  * `null` while it asks the worker to decode frame `i` in the background; the
- * decoded frame arrives later via the `onFrameReady` callback (mirroring
- * `StreamFrameProvider`, so the existing async-frame render path is reused
- * verbatim). Frame 0 and a sliding window ahead of the playhead are prefetched
+ * decoded frame arrives later through `onFrameReady` (as from
+ * `StreamFrameProvider`, so the player treats both alike). Frame 0 and a sliding window ahead of the playhead are prefetched
  * so playback rarely stalls.
  *
  * Two shapes are supported:
@@ -97,7 +96,7 @@ export class LazyFrameProvider implements FrameProvider {
   private readonly prefetchAhead: number;
   private readonly decode: (trajectoryId: number, frame: number) => Promise<DecodedLazyFrame>;
   private readonly disposeFn: (trajectoryId: number) => void;
-  private onFrameReady: ((frame: Frame) => void) | null = null;
+  private readonly frameListeners = new Set<(frame: Frame) => void>();
   private onVectors:
     | ((frameId: number, vectors: Float32Array, channelCount: number) => void)
     | null = null;
@@ -139,9 +138,10 @@ export class LazyFrameProvider implements FrameProvider {
     this.prefetchWindow(0);
   }
 
-  /** Register a callback for when a background-decoded frame becomes available. */
-  setOnFrameReady(callback: (frame: Frame) => void): void {
-    this.onFrameReady = callback;
+  /** Call `listener` with every frame decoded in the background from now on. */
+  onFrameReady(listener: (frame: Frame) => void): () => void {
+    this.frameListeners.add(listener);
+    return () => this.frameListeners.delete(listener);
   }
 
   /** Register a callback for a frame's embedded vector channels (LAMMPS velocity/force). */
@@ -227,7 +227,7 @@ export class LazyFrameProvider implements FrameProvider {
           this.decodedCountHW += 1;
           this.onProgress?.(this.decodedCountHW, this.nFrames);
         }
-        this.onFrameReady?.(frame);
+        for (const listener of this.frameListeners) listener(frame);
         if (decoded.vectors && decoded.vectors.length > 0) {
           this.onVectors?.(providerIndex, decoded.vectors, decoded.vectorChannelCount);
         }

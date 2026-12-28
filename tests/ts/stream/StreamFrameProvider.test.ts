@@ -57,7 +57,7 @@ describe("StreamFrameProvider", () => {
   it("receiveFrame caches the frame and triggers onFrameReady", () => {
     const provider = new StreamFrameProvider(client, META);
     const onReady = vi.fn();
-    provider.setOnFrameReady(onReady);
+    provider.onFrameReady(onReady);
 
     const frame = makeFrame(3);
     provider.receiveFrame(frame);
@@ -126,14 +126,16 @@ describe("StreamFrameProvider", () => {
     expect(client.send).toHaveBeenCalledTimes(2);
   });
 
-  it("setOnFrameReady can be replaced and the latest callback is used", () => {
+  it("tells every onFrameReady listener, until it unsubscribes", () => {
     const provider = new StreamFrameProvider(client, META);
     const first = vi.fn();
     const second = vi.fn();
-    provider.setOnFrameReady(first);
-    provider.setOnFrameReady(second);
+    const unsubscribe = provider.onFrameReady(first);
+    provider.onFrameReady(second);
     provider.receiveFrame(makeFrame(5));
-    expect(first).not.toHaveBeenCalled();
-    expect(second).toHaveBeenCalledTimes(1);
+    unsubscribe();
+    provider.receiveFrame(makeFrame(6));
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(2);
   });
 });

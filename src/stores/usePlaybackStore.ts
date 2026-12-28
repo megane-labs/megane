@@ -45,8 +45,10 @@ export interface PlaybackStore {
   stepForward: () => void;
   stepBackward: () => void;
 
-  // Internal: called by StreamFrameProvider when async frame arrives
+  // Internal: called with each frame the provider delivers late
   _onAsyncFrame: (frame: Frame) => void;
+  /** Internal: stop listening to the current provider's late frames. */
+  _unsubscribeFrames: (() => void) | null;
 
   // Interval management
   _intervalId: ReturnType<typeof setInterval> | null;
@@ -66,10 +68,12 @@ export const playbackStateCreator: StateCreator<PlaybackStore> = (set, get) => (
   currentFrameData: null,
   _currentFrameRef: { current: 0 },
   _intervalId: null,
+  _unsubscribeFrames: null,
 
   setProvider: (p) => {
     const state = get();
     state._stopInterval();
+    state._unsubscribeFrames?.();
     const totalFrames = p ? p.meta.nFrames : 0;
 
     // A provider swap with identical frame/atom counts is a re-mapping of the
@@ -86,6 +90,7 @@ export const playbackStateCreator: StateCreator<PlaybackStore> = (set, get) => (
     const frameIndex = isRemap ? Math.min(state._currentFrameRef.current, totalFrames - 1) : 0;
     const wasPlaying = isRemap && state.playing;
     set({
+      _unsubscribeFrames: p?.onFrameReady?.((frame) => get()._onAsyncFrame(frame)) ?? null,
       provider: p,
       totalFrames,
       currentFrame: frameIndex,
@@ -167,12 +172,12 @@ export const playbackStateCreator: StateCreator<PlaybackStore> = (set, get) => (
   _onAsyncFrame: (frame) => {
     const { currentFrame, provider } = get();
     if (frame.frameId !== currentFrame) return;
-    // The async callback is registered on the UNDERLYING decoder (the lazy
-    // XTC / stream provider), so `frame` carries raw, un-remapped positions.
-    // The store's provider may be a wrapper chain on top of that decoder
-    // (wrap node, replicate node) — re-fetch through it so the mapping is
-    // applied. The decoded frame is cached by now, so this is synchronous;
-    // fall back to the raw frame only if the chain cannot serve it.
+    // `frame` comes from the UNDERLYING decoder (the lazy XTC / stream
+    // provider), so it carries raw, un-remapped positions. The store's
+    // provider may be a wrapper chain on top of that decoder (wrap node,
+    // replicate node) — re-fetch through it so the mapping is applied. The
+    // decoded frame is cached by now, so this is synchronous; fall back to
+    // the raw frame only if the chain cannot serve it.
     const mapped = provider ? (provider.getFrame(frame.frameId) ?? frame) : frame;
     set({ currentFrameData: mapped });
   },

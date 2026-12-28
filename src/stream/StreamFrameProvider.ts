@@ -24,7 +24,7 @@ export class StreamFrameProvider implements FrameProvider {
   private cache: Map<number, Frame> = new Map();
   private cacheOrder: number[] = [];
   private maxCacheSize: number;
-  private onFrameReady: ((frame: Frame) => void) | null = null;
+  private readonly frameListeners = new Set<(frame: Frame) => void>();
 
   /**
    * `maxCacheSize` caps the cache in frames; it is capped in bytes too (see
@@ -41,9 +41,10 @@ export class StreamFrameProvider implements FrameProvider {
     this.maxCacheSize = frameCacheCapacity(meta.nAtoms, maxCacheSize, maxCacheBytes);
   }
 
-  /** Register a callback for when an async frame arrives. */
-  setOnFrameReady(callback: (frame: Frame) => void): void {
-    this.onFrameReady = callback;
+  /** Call `listener` with every frame that arrives from the server from now on. */
+  onFrameReady(listener: (frame: Frame) => void): () => void {
+    this.frameListeners.add(listener);
+    return () => this.frameListeners.delete(listener);
   }
 
   /** Get a frame by index. Returns cached frame or null (async fetch). */
@@ -59,7 +60,7 @@ export class StreamFrameProvider implements FrameProvider {
   /** Called by the owning hook when a frame is received from WebSocket. */
   receiveFrame(frame: Frame): void {
     this.cacheFrame(frame);
-    this.onFrameReady?.(frame);
+    for (const listener of this.frameListeners) listener(frame);
   }
 
   /** Bytes of the decoded frames in the cache. */

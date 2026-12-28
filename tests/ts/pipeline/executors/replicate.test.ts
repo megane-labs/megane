@@ -1,6 +1,7 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { executeReplicate } from "@/pipeline/executors/replicate";
 import type {
+  FrameProvider,
   ReplicateParams,
   ParticleData,
   CellData,
@@ -227,6 +228,28 @@ describe("executeReplicate", () => {
     );
     const traj = out.get("trajectory") as TrajectoryData;
     expect(traj.provider.heldBytes?.()).toBe(2 * 6 * 4);
+  });
+
+  it("passes on the late frames of the provider it wraps", () => {
+    const base = makeTrajectory();
+    const unsubscribe = vi.fn();
+    const onFrameReady = vi.fn(() => unsubscribe);
+    const replicated = (provider: FrameProvider) => {
+      const out = executeReplicate(
+        params(2, 1, 1),
+        inputs(makeParticle(CUBIC()), makeCell(CUBIC()), { ...base, provider }),
+      );
+      return (out.get("trajectory") as TrajectoryData).provider;
+    };
+    const listener = vi.fn();
+    const { meta } = base;
+    const stream = replicated({ kind: "stream", meta, getFrame: () => null, onFrameReady });
+    stream.onFrameReady?.(listener)();
+    expect(onFrameReady).toHaveBeenCalledWith(listener);
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    // A provider that always answers at once has no late frames to pass on.
+    const memory = replicated({ kind: "memory", meta, getFrame: () => null });
+    expect(() => memory.onFrameReady?.(listener)()).not.toThrow();
   });
 
   it("scales trajectory meta nAtoms by the image count, preserving nFrames", () => {

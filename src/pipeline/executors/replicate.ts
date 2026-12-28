@@ -329,6 +329,10 @@ class ReplicatedFrameProvider implements FrameProvider {
     return this.source.heldBytes?.() ?? 0;
   }
 
+  onFrameReady(listener: (frame: Frame) => void): () => void {
+    return this.source.onFrameReady?.(listener) ?? (() => {});
+  }
+
   getFrame(index: number): Frame | null {
     const frame = this.source.getFrame(index);
     if (!frame) return null;

@@ -93,7 +93,7 @@ describe("LazyFrameProvider", () => {
   it("caches the decoded frame and fires onFrameReady", async () => {
     const p = make({ prefetchAhead: 0 });
     const ready = vi.fn();
-    p.setOnFrameReady(ready);
+    p.onFrameReady(ready);
     p.getFrame(3);
     await decode.flush();
 

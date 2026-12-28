@@ -254,6 +254,14 @@ export interface FrameProvider {
   readonly meta: TrajectoryMeta;
   /** Bytes of frame data the provider keeps in memory (for the performance HUD). */
   heldBytes?(): number;
+  /**
+   * Call `listener` with every frame that becomes available after `getFrame`
+   * answered `null` for it. Returns the unsubscribe function. The player that
+   * shows this provider listens, so whoever creates one has nothing to wire
+   * up. The frame is as the source decoded it: a provider wrapped around the
+   * source passes it on unmapped, and `getFrame` gives the mapped one.
+   */
+  onFrameReady?(listener: (frame: Frame) => void): () => void;
 }
 
 /** Bytes of the arrays a frame carries. */

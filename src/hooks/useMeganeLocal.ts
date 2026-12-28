@@ -33,7 +33,7 @@ import { streamVectorChannels } from "../stream/vectorChannelStream";
 import type { ProgressiveFile } from "../hosts/progressiveFile";
 import { beginBackgroundLoad } from "../renderer/backgroundLoad";
 import { perfMark } from "../perf";
-import { usePipelineStoreApi, usePlaybackStoreApi } from "../stores/MeganeProvider";
+import { usePipelineStoreApi } from "../stores/MeganeProvider";
 import {
   applyStructureToPipeline,
   applyTopologyFile,
@@ -78,9 +78,8 @@ export interface MeganeLocalState {
 export function useMeganeLocal(): MeganeLocalState {
   // Resolved through the provider, so a viewer inside a <MeganeProvider> has
   // its loader write to the same store the viewer renders. With no provider
-  // these are the module-global singletons, exactly as before.
+  // this is the module-global singleton, exactly as before.
   const pipelineApi = usePipelineStoreApi();
-  const playbackApi = usePlaybackStoreApi();
 
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [frame, setFrame] = useState<Frame | null>(null);
@@ -235,7 +234,6 @@ export function useMeganeLocal(): MeganeLocalState {
         provider.dispose(); // a newer file superseded this load
         return;
       }
-      provider.setOnFrameReady((f) => playbackApi.getState()._onAsyncFrame(f));
       const store = pipelineApi.getState();
       store.setStructureProvider(provider);
       // A .traj's momenta / forces stream with its frames: offer them to the
@@ -262,7 +260,7 @@ export function useMeganeLocal(): MeganeLocalState {
       setTrajectorySourceState("structure");
       setXtcFileName("PDB models");
     },
-    [pipelineApi, playbackApi],
+    [pipelineApi],
   );
 
   // Lazy path for large multi-frame structure files (XYZ / PDB) — the target is
@@ -483,8 +481,6 @@ export function useMeganeLocal(): MeganeLocalState {
         // Frames that each carry a cell: the seeded frame 0 carries its own too.
         seedBox0: handle.index.frameCells ? handle.index.box : null,
       });
-      provider.setOnFrameReady((f) => playbackApi.getState()._onAsyncFrame(f));
-
       // Stream embedded vector channels (LAMMPS / NetCDF velocity, force) as
       // frames decode, OFFERING every one to the load_vector node UI as the
       // eager path does. The overlay renders only once the user activates a
@@ -514,7 +510,7 @@ export function useMeganeLocal(): MeganeLocalState {
         store.updateNodeParams(trajNode.id, { fileName });
       }
     },
-    [resetPlayback, pipelineApi, playbackApi],
+    [resetPlayback, pipelineApi],
   );
 
   const loadXtc = useCallback(

@@ -7,7 +7,7 @@
 
 import { useState, useEffect, useRef, useCallback } from "react";
 import { WebSocketClient } from "../stream/WebSocketClient";
-import { usePipelineStoreApi, usePlaybackStoreApi } from "../stores/MeganeProvider";
+import { usePipelineStoreApi } from "../stores/MeganeProvider";
 import { StreamFrameProvider } from "../stream/StreamFrameProvider";
 import {
   decodeSnapshot,
@@ -38,7 +38,6 @@ export interface MeganeWebSocketState {
 export function useMeganeWebSocket(url: string | null): MeganeWebSocketState {
   // See useMeganeLocal: scoped when a provider is mounted, global otherwise.
   const pipelineApi = usePipelineStoreApi();
-  const playbackApi = usePlaybackStoreApi();
 
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [frame, setFrame] = useState<Frame | null>(null);
@@ -100,10 +99,6 @@ export function useMeganeWebSocket(url: string | null): MeganeWebSocketState {
           if (!streamProvider) {
             streamProvider = new StreamFrameProvider(client, decoded);
             streamProviderRef.current = streamProvider;
-            // Wire async frame delivery to the playback store
-            streamProvider.setOnFrameReady((frame) => {
-              playbackApi.getState()._onAsyncFrame(frame);
-            });
           } else {
             streamProvider.meta = decoded;
           }
@@ -145,7 +140,7 @@ export function useMeganeWebSocket(url: string | null): MeganeWebSocketState {
         pipelineApi.getState().updateNodeParams(nodeId, { connected: false });
       }
     };
-  }, [url, getStreamingNodeId, pipelineApi, playbackApi]);
+  }, [url, getStreamingNodeId, pipelineApi]);
 
   const setTrajectorySource = useCallback((source: TrajectorySource) => {
     setTrajectorySourceState(source);

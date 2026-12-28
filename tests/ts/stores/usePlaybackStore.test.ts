@@ -367,4 +367,49 @@ describe("usePlaybackStore", () => {
       expect(usePlaybackStore.getState().currentFrameData).toBe(pushed);
     });
   });
+
+  describe("late frames of the provider", () => {
+    /** A stream whose frames arrive when the test says so. */
+    function makeStream() {
+      const listeners = new Set<(frame: Frame) => void>();
+      const arrived = new Map<number, Frame>();
+      const provider: FrameProvider = {
+        kind: "stream",
+        meta: makeMeta(10),
+        getFrame: (index) => arrived.get(index) ?? null,
+        onFrameReady: (listener) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+      };
+      const arrive = (index: number) => {
+        const frame = makeFrame(index);
+        arrived.set(index, frame);
+        for (const listener of listeners) listener(frame);
+        return frame;
+      };
+      return { provider, arrive, listeners };
+    }
+
+    it("shows the current frame when it arrives", () => {
+      const { provider, arrive } = makeStream();
+      usePlaybackStore.getState().setProvider(provider);
+      expect(usePlaybackStore.getState().currentFrameData).toBeNull();
+      const frame = arrive(0);
+      expect(usePlaybackStore.getState().currentFrameData).toBe(frame);
+    });
+
+    it("stops listening to a provider it no longer plays", () => {
+      const old = makeStream();
+      const next = makeStream();
+      usePlaybackStore.getState().setProvider(old.provider);
+      usePlaybackStore.getState().setProvider(next.provider);
+      expect(old.listeners.size).toBe(0);
+      expect(next.listeners.size).toBe(1);
+      old.arrive(0);
+      expect(usePlaybackStore.getState().currentFrameData).toBeNull();
+      usePlaybackStore.getState().setProvider(null);
+      expect(next.listeners.size).toBe(0);
+    });
+  });
 });
