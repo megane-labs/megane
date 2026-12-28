@@ -2,8 +2,8 @@
  * Every structure-open path writes the parse into the pipeline through one
  * helper, `applyStructureToPipeline`. These tests open the same file through
  * each path — `usePipelineStore.openFile` (webapp drag-drop, JupyterLab
- * `.megane.json` merges), `useMeganeLocal.applyStructureResult` (the VSCode and
- * JupyterLab single-file viewers) and the Load Structure node's own picker
+ * `.megane.json` merges), `useMeganeLocal.loadFile` (the VSCode and JupyterLab
+ * single-file viewers) and the Load Structure node's own picker
  * (`useNodeLoadHandlers`) — and assert they leave the store identical. Each
  * block pins one place the three copies used to disagree.
  */
@@ -84,7 +84,7 @@ async function openVia(path: OpenPath, result: StructureParseResult, fileName: s
   if (path === "useMeganeLocal") {
     const { result: hook, unmount } = renderHook(() => useMeganeLocal());
     await act(async () => {
-      await hook.current.applyStructureResult(result, fileName);
+      await hook.current.loadFile(file);
     });
     unmount();
     return;

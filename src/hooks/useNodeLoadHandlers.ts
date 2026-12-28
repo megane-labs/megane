@@ -91,12 +91,8 @@ export function useNodeLoadHandlers({
             // AddBond source, embedded vector channels and — for the primary
             // node — the global structure/trajectory state.
             applyStructureToPipeline(pipelineApi, nodeId, result, file.name);
-            // For the primary node, also drive the legacy load path for
-            // trajectory/label/bond source management. Pass the ALREADY-parsed
-            // result so it reuses this parse instead of reading + WASM-parsing the
-            // same file a second time (previously ~2x wall-clock per open). Doing
-            // it inside .then also removes the prior race between this parse and
-            // the legacy path's concurrent parse.
+            // The host hears of a file in the primary node. The result says
+            // that nothing is left for it to load.
             if (isPrimary) {
               onUploadStructure(file, result);
             }

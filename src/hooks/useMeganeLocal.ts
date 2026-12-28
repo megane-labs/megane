@@ -36,11 +36,6 @@ export interface MeganeLocalState {
   xtcFileName: string | null;
   loadFile: (pdb: File, topFile?: File) => Promise<void>;
   loadFileProgressive: (file: ProgressiveFile, topFile?: File) => Promise<void>;
-  applyStructureResult: (
-    result: StructureParseResult,
-    fileName: string,
-    topFile?: File,
-  ) => Promise<void>;
   loadText: (text: string, fileName?: string) => Promise<StructureParseResult>;
   loadXtc: (xtc: File) => Promise<void>;
   seekFrame: (frameIdx: number) => void;
@@ -99,22 +94,6 @@ export function useMeganeLocal(): MeganeLocalState {
     [showTrajectory],
   );
 
-  // Apply an ALREADY-parsed structure result without re-reading or re-parsing
-  // the file. Exposed so callers that have already parsed the file (e.g. the
-  // pipeline load_structure node handler) can reuse the result instead of
-  // paying a second file read + WASM parse. It is a new load: the frames of an
-  // older one must not land on top of it.
-  const applyStructureResult = useCallback(
-    async (result: StructureParseResult, fileName: string, topFile?: File) => {
-      beginStructureLoad(pipelineApi);
-      const loaderId = ensureStructureLoader(pipelineApi);
-      applyStructureToPipeline(pipelineApi, loaderId, result, fileName);
-      showStructure(result, fileName);
-      if (topFile) await applyTopologyFile(pipelineApi.getState(), loaderId, topFile);
-    },
-    [pipelineApi, showStructure],
-  );
-
   // Resolves once the structure is up; the frames of a large file follow.
   const loadFile = useCallback(
     (file: File | ProgressiveFile, topFile?: File) =>
@@ -137,10 +116,13 @@ export function useMeganeLocal(): MeganeLocalState {
     async (text: string, fileName = "caffeine_water.pdb") => {
       const isLatest = beginStructureLoad(pipelineApi);
       const result = await parseStructureText(text, fileName);
-      if (isLatest()) await applyStructureResult(result, fileName);
+      if (isLatest()) {
+        applyStructureToPipeline(pipelineApi, ensureStructureLoader(pipelineApi), result, fileName);
+        showStructure(result, fileName);
+      }
       return result;
     },
-    [pipelineApi, applyStructureResult],
+    [pipelineApi, showStructure],
   );
 
   const loadXtc = useCallback(
@@ -200,7 +182,6 @@ export function useMeganeLocal(): MeganeLocalState {
     xtcFileName,
     loadFile,
     loadFileProgressive: loadFile,
-    applyStructureResult,
     loadText,
     loadXtc,
     seekFrame,

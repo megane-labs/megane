@@ -53,16 +53,13 @@ export function useDataSource(mode: DataMode): DataSource {
     (file: File, preParsed?: StructureParseResult) => {
       if (mode === "streaming") {
         uploadFiles(file);
-      } else if (preParsed) {
-        // The pipeline load_structure node already parsed this file; reuse its
-        // result so we don't read + WASM-parse the same file a second time
-        // (previously this doubled the wall-clock parse time on every open).
-        void local.applyStructureResult(preParsed, file.name);
-      } else {
+      } else if (!preParsed) {
+        // With `preParsed`, the Load Structure node has the file in the
+        // pipeline already.
         local.loadFile(file);
       }
     },
-    [mode, local.loadFile, local.applyStructureResult],
+    [mode, local.loadFile],
   );
 
   const uploadTrajectory = useCallback(

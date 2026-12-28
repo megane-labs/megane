@@ -4,7 +4,6 @@ import type { StructureParseResult } from "@/parsers/structure";
 
 const localMock = vi.hoisted(() => ({
   loadFile: vi.fn(),
-  applyStructureResult: vi.fn().mockResolvedValue(undefined),
   loadXtc: vi.fn(),
   seekFrame: vi.fn(),
   snapshot: null,
@@ -26,22 +25,19 @@ import { useDataSource } from "@/hooks/useDataSource";
 describe("useDataSource.uploadStructure", () => {
   beforeEach(() => {
     localMock.loadFile.mockClear();
-    localMock.applyStructureResult.mockClear();
   });
 
-  it("reuses a pre-parsed result via applyStructureResult (no re-parse)", () => {
+  it("does not load a file again that the Load Structure node has parsed", () => {
     const { result } = renderHook(() => useDataSource("local"));
     const file = new File(["x"], "mol.pdb");
     const preParsed = { snapshot: { nAtoms: 1 } } as unknown as StructureParseResult;
 
     result.current.uploadStructure(file, preParsed);
 
-    expect(localMock.applyStructureResult).toHaveBeenCalledTimes(1);
-    expect(localMock.applyStructureResult).toHaveBeenCalledWith(preParsed, "mol.pdb");
     expect(localMock.loadFile).not.toHaveBeenCalled();
   });
 
-  it("falls back to loadFile (parse) when no pre-parsed result is supplied", () => {
+  it("loads a file that comes unparsed", () => {
     const { result } = renderHook(() => useDataSource("local"));
     const file = new File(["x"], "mol.pdb");
 
@@ -49,7 +45,6 @@ describe("useDataSource.uploadStructure", () => {
 
     expect(localMock.loadFile).toHaveBeenCalledTimes(1);
     expect(localMock.loadFile).toHaveBeenCalledWith(file);
-    expect(localMock.applyStructureResult).not.toHaveBeenCalled();
   });
 });
 

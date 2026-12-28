@@ -170,7 +170,7 @@ describe("useMeganeLocal — load tokens", () => {
     expect(result.current.pdbFileName).toBe("small.pdb");
   });
 
-  it("invalidates an older load on loadText and applyStructureResult", async () => {
+  it("invalidates an older load on loadText", async () => {
     const first = deferred<unknown>();
     const hook = await openBigStructure(first.promise);
     const text = structure(4);
@@ -181,20 +181,6 @@ describe("useMeganeLocal — load tokens", () => {
     first.resolve(structureIndex(5, structure(3)));
     await flushBackground();
     expect(hook.result.current.snapshot).toBe(text.snapshot);
-    expect(usePipelineStore.getState().structureProvider).toBeNull();
-
-    const second = deferred<unknown>();
-    indexMock.mockReturnValue(second.promise);
-    await act(async () => {
-      await hook.result.current.loadFile(big("big2.xyz"));
-    });
-    const parsed = structure(5);
-    await act(async () => {
-      await hook.result.current.applyStructureResult(parsed, "parsed.pdb");
-    });
-    second.resolve(structureIndex(5, structure(3)));
-    await flushBackground();
-    expect(hook.result.current.snapshot).toBe(parsed.snapshot);
     expect(usePipelineStore.getState().structureProvider).toBeNull();
   });
 

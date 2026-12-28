@@ -32,26 +32,12 @@ function makeResult(overrides: Partial<StructureParseResult> = {}): StructurePar
   } as unknown as StructureParseResult;
 }
 
-describe("useMeganeLocal.applyStructureResult", () => {
+describe("useMeganeLocal.loadFile", () => {
   beforeEach(() => {
     parseMock.mockReset();
   });
 
-  it("applies an already-parsed result WITHOUT re-parsing the file", async () => {
-    const { result } = renderHook(() => useMeganeLocal());
-    const res = makeResult();
-
-    await act(async () => {
-      await result.current.applyStructureResult(res, "test.pdb");
-    });
-
-    // The key guarantee: no second file read / WASM parse.
-    expect(parseMock).not.toHaveBeenCalled();
-    expect(result.current.snapshot).toBe(res.snapshot);
-    expect(result.current.pdbFileName).toBe("test.pdb");
-  });
-
-  it("loadFile parses exactly once and then applies the result", async () => {
+  it("parses exactly once and then applies the result", async () => {
     const res = makeResult();
     parseMock.mockResolvedValue(res);
     const { result } = renderHook(() => useMeganeLocal());
@@ -75,9 +61,10 @@ describe("useMeganeLocal.seekFrame", () => {
       { frameId: 2, nAtoms: 3, positions: new Float32Array(9).fill(2) },
     ];
     const res = makeResult({ frames: extra } as Partial<StructureParseResult>);
+    parseMock.mockResolvedValue(res);
     const { result } = renderHook(() => useMeganeLocal());
     await act(async () => {
-      await result.current.applyStructureResult(res, "multi.xyz");
+      await result.current.loadFile(new File(["dummy"], "multi.xyz"));
     });
     expect(result.current.trajectorySource).toBe("structure");
 
