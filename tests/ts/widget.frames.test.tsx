@@ -101,6 +101,15 @@ class FakeWidget {
     this.listeners.get(event)!.add(listener);
   };
 
+  off = (event: string, listener: Listener): void => {
+    this.listeners.get(event)?.delete(listener);
+  };
+
+  /** How many listeners the views have on the model. */
+  listenerCount(): number {
+    return [...this.listeners.values()].reduce((count, { size }) => count + size, 0);
+  }
+
   save_changes = (): void => {
     const changes = this.unsaved;
     this.unsaved = {};
@@ -274,6 +283,17 @@ describe("widget frames: playback from the kernel", () => {
     pass(100);
     const { currentFrame } = view.props;
     expect((widget.get("_frame_data") as DataView).getUint32(8, true)).toBe(currentFrame);
+  });
+
+  it("leaves nothing of a removed output on the model, which would keep its frames", () => {
+    const widget = new FakeWidget();
+    const removed = display(widget);
+    const other = display(widget);
+    const perView = widget.listenerCount() / 2;
+    removed.remove();
+    expect(widget.listenerCount()).toBe(perView);
+    other.remove();
+    expect(widget.listenerCount()).toBe(0);
   });
 
   it("goes on from the frame that Python code moves the playhead to", () => {

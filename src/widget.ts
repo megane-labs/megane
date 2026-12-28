@@ -32,8 +32,11 @@ interface AnyWidgetModel {
   set(key: string, value: unknown): void;
   save_changes(): void;
   send(content: unknown): void;
-  on(event: string, callback: (...args: unknown[]) => void): void;
+  on(event: string, callback: Listener): void;
+  off(event: string, callback: Listener): void;
 }
+
+type Listener = (...args: unknown[]) => void;
 
 function render({ model, el }: { model: AnyWidgetModel; el: HTMLElement }) {
   perfMark("megane:widget:start");
@@ -300,7 +303,13 @@ function render({ model, el }: { model: AnyWidgetModel; el: HTMLElement }) {
   initApp();
 
   // React to model changes
-  model.on("change:_snapshot_data", () => {
+  const listeners: [event: string, callback: Listener][] = [];
+  function onModel(event: string, callback: Listener) {
+    listeners.push([event, callback]);
+    model.on(event, callback);
+  }
+
+  onModel("change:_snapshot_data", () => {
     currentSnapshot = parseSnapshot();
     if (root) renderApp();
     else initApp();
@@ -311,47 +320,47 @@ function render({ model, el }: { model: AnyWidgetModel; el: HTMLElement }) {
   // in, whether it is called before or after the others.
   const isNewTrajectory = () => model.get("_trajectory_epoch") !== trajectoryEpoch;
 
-  model.on("change:_trajectory_epoch", () => {
+  onModel("change:_trajectory_epoch", () => {
     startOver();
     renderApp();
   });
 
-  model.on("change:_frame_data", () => {
+  onModel("change:_frame_data", () => {
     if (embeddedTrajectory || isNewTrajectory()) return;
     const frame = parseFrame();
     if (frame) showIfAwaited(frame);
   });
 
-  model.on("change:frame_index", () => {
+  onModel("change:frame_index", () => {
     if (!isNewTrajectory()) followPlayhead();
     renderApp();
   });
 
-  model.on("msg:custom", (content, buffers) => {
+  onModel("msg:custom", (content, buffers) => {
     kernelFrames?.receive(content, (buffers ?? []) as MessageBuffer[]);
   });
 
-  model.on("change:total_frames", () => {
+  onModel("change:total_frames", () => {
     renderApp();
   });
 
-  model.on("change:selected_atoms", () => {
+  onModel("change:selected_atoms", () => {
     renderApp();
   });
 
-  model.on("change:_node_snapshots_data", () => {
+  onModel("change:_node_snapshots_data", () => {
     renderApp();
   });
 
-  model.on("change:_pipeline_json", () => {
+  onModel("change:_pipeline_json", () => {
     renderApp();
   });
 
-  model.on("change:quick_style", () => {
+  onModel("change:quick_style", () => {
     renderApp();
   });
 
-  model.on("change:camera_state", () => {
+  onModel("change:camera_state", () => {
     const state = getInitialCameraState();
     if (!state) return;
     const json = JSON.stringify(state);
@@ -369,6 +378,9 @@ function render({ model, el }: { model: AnyWidgetModel; el: HTMLElement }) {
     uninstallThemeSync();
     root?.unmount();
     root = null;
+    // The model outlives its views, and with it what listens to it: this view,
+    // and every frame it holds.
+    for (const [event, callback] of listeners) model.off(event, callback);
   };
 }
 

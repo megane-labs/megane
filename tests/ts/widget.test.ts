@@ -67,6 +67,7 @@ interface MockModel {
   set: ReturnType<typeof vi.fn>;
   save_changes: ReturnType<typeof vi.fn>;
   on: ReturnType<typeof vi.fn>;
+  off: ReturnType<typeof vi.fn>;
   // expose the registered change-event callbacks for tests to invoke
   listeners: Map<string, () => void>;
   // mutable backing store for get()
@@ -87,6 +88,7 @@ function makeMockModel(initial: Record<string, unknown> = {}): MockModel {
     on: vi.fn((event: string, cb: () => void) => {
       listeners.set(event, cb);
     }),
+    off: vi.fn(),
   };
 }
 
