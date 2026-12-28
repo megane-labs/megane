@@ -30,7 +30,14 @@ import { perfMark, perfMeasure } from "../perf";
 import * as sync from "./parseClientSync";
 import { wasmHeapBytes } from "./parseCore";
 import { structureExtFromFileName } from "./fileNames";
-import { isResident, readBlobBuffer, readBlobText } from "./fileBytes";
+import {
+  cachedReader,
+  isResident,
+  rangedFile,
+  rangedSource,
+  readBlobBuffer,
+  readBlobText,
+} from "./fileBytes";
 import { isCrossOriginAsset } from "../utils/workerAssets";
 import { unpackLabels, type PackedLabels } from "./labels";
 import type {
@@ -47,6 +54,9 @@ import type {
   ParseResponse,
   DecodeFrameResult,
   IndexStructureResult,
+  RangedFileRef,
+  ReadRangeReply,
+  ReadRangeRequest,
   TrajectoryFrame0Result,
   DecodedLazyFrame,
   StructureLazyResult,
@@ -70,6 +80,7 @@ interface Pending {
   resolve: (r: unknown) => void;
   reject: (e: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  onTimeout: () => void;
 }
 const pending = new Map<number, Pending>();
 
@@ -88,6 +99,8 @@ let idleTimer: ReturnType<typeof setTimeout> | null = null;
 let workerHeapBytes = 0;
 /** Lazy decoders alive in the worker (trajectory ids not yet disposed). */
 const liveDecoders = new Set<number>();
+/** The ranged files those decoders (and the ones being built) read through this thread. */
+const rangedFiles = new Map<number, File>();
 
 function cancelIdleRelease(): void {
   if (idleTimer !== null) {
@@ -171,6 +184,7 @@ function tearDown(reason: string): void {
   workerBroken = true;
   cancelIdleRelease();
   liveDecoders.clear();
+  rangedFiles.clear();
   for (const entry of pending.values()) {
     clearTimeout(entry.timer);
     entry.reject(new Error(reason));
@@ -209,7 +223,11 @@ function getWorker(): Worker {
   // fallen back to the main thread, and a retry must not spin up another one.
   if (workerBroken) throw new Error("parse worker unavailable");
   const w = new ParseWorker();
-  w.onmessage = (e: MessageEvent<ParseResponse>) => {
+  w.onmessage = (e: MessageEvent<ParseResponse | ReadRangeRequest>) => {
+    if (e.data.op === "readRange") {
+      void serveRange(w, e.data);
+      return;
+    }
     if (e.data.wasmBytes !== undefined) workerHeapBytes = e.data.wasmBytes;
     const entry = pending.get(e.data.id);
     if (!entry) return;
@@ -229,6 +247,44 @@ function getWorker(): Worker {
   w.onmessageerror = () => tearDown("parse worker sent an unreadable message");
   worker = w;
   return w;
+}
+
+/**
+ * `file` as the worker's decoder `trajectoryId` gets it: the File itself, or,
+ * for a ranged one, its size and the frame index its holder built. Its bytes
+ * then follow as the decoder asks for them ({@link serveRange}).
+ */
+async function fileForWorker(
+  file: File,
+  kind: LazyTrajectoryKind | FileStructureKind,
+  trajectoryId: number,
+): Promise<File | RangedFileRef> {
+  const source = rangedSource(file);
+  if (!source) return file;
+  rangedFiles.set(trajectoryId, file);
+  // The other formats say in their header or offset table where the frames are.
+  const scanned = kind !== "dcd" && kind !== "netcdf" && kind !== "traj";
+  const frames = scanned && source.frames ? await source.frames(kind) : null;
+  return { size: file.size, frames };
+}
+
+/** Read a range of a ranged file for the worker, which cannot reach the file itself. */
+async function serveRange(w: Worker, req: ReadRangeRequest): Promise<void> {
+  // A worker waiting for the file is not stuck, however slow the file is.
+  for (const entry of pending.values()) {
+    clearTimeout(entry.timer);
+    entry.timer = setTimeout(entry.onTimeout, TIMEOUT_MS);
+  }
+  const { readId, trajectoryId, start, end } = req;
+  try {
+    const file = rangedFiles.get(trajectoryId);
+    if (!file) throw new Error("the file is no longer open");
+    const bytes = await readBlobBuffer(file, start, end);
+    w.postMessage({ op: "rangeBytes", readId, bytes } satisfies ReadRangeReply, [bytes]);
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    w.postMessage({ op: "rangeBytes", readId, error } satisfies ReadRangeReply);
+  }
 }
 
 /** Resolve the WASM asset URL on the main thread to pass into the worker. */
@@ -276,16 +332,18 @@ function send<T>(req: ParseRequest, transfer: Transferable[]): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     cancelIdleRelease();
     const w = getWorker();
-    const timer = setTimeout(() => {
+    const onTimeout = () => {
       pending.delete(req.id);
       scheduleIdleRelease();
       reject(new Error(`parse worker timed out after ${TIMEOUT_MS}ms`));
-    }, TIMEOUT_MS);
-    pending.set(req.id, {
+    };
+    const entry: Pending = {
       resolve: resolve as Pending["resolve"],
       reject,
-      timer,
-    });
+      timer: setTimeout(onTimeout, TIMEOUT_MS),
+      onTimeout,
+    };
+    pending.set(req.id, entry);
     const url = "wasm" in req ? req.wasm : undefined;
     if (typeof url === "string" && isCrossOriginAsset(url, globalThis.location?.href)) {
       wasmGate = compileWasm(url);
@@ -297,7 +355,7 @@ function send<T>(req: ParseRequest, transfer: Transferable[]): Promise<T> {
     wasmGate.then(
       (module) => w.postMessage("wasm" in req ? { ...req, wasm: module } : req, transfer),
       (err: unknown) => {
-        clearTimeout(timer);
+        clearTimeout(entry.timer);
         pending.delete(req.id);
         reject(err instanceof Error ? err : new Error(String(err)));
       },
@@ -317,9 +375,10 @@ export async function parseStructureFile(file: File): Promise<StructureParseResu
     const transfer: Transferable[] = [];
     // Text formats travel as bytes too and are decoded inside WASM: a JS string
     // of the file would sit on this thread and be cloned into the worker.
-    if (isResident(file)) {
+    if (isResident(file) || rangedSource(file)) {
       // The host holds the bytes: hand over a copy rather than make the
-      // worker read them back through the (slow) Blob API.
+      // worker read them back through the (slow) Blob API, or ask this thread
+      // for the whole of a ranged file.
       const buffer = await readBlobBuffer(file);
       req = { id, op: "structure", wasm: resolveWasmUrl(), ext, bytes: buffer };
       transfer.push(buffer);
@@ -419,19 +478,26 @@ export async function indexTrajectoryLazy(
   expectedNAtoms: number,
 ): Promise<TrajectoryLazyHandle | null> {
   if (workerUnavailable()) return null;
+  const trajectoryId = nextTrajId++;
   try {
-    const id = nextId++;
-    const trajectoryId = nextTrajId++;
-    const wasm = resolveWasmUrl();
     // The worker indexes the File from windows and reads each frame when it
     // is shown, so neither thread ever holds the whole trajectory.
     const index = await send<TrajectoryIndexResult>(
-      { id, op: "indexTrajectoryFile", wasm, kind, trajectoryId, file, expectedNAtoms },
+      {
+        id: nextId++,
+        op: "indexTrajectoryFile",
+        wasm: resolveWasmUrl(),
+        kind,
+        trajectoryId,
+        file: await fileForWorker(file, kind, trajectoryId),
+        expectedNAtoms,
+      },
       [],
     );
     liveDecoders.add(trajectoryId);
     return { trajectoryId, kind, index };
   } catch (err) {
+    rangedFiles.delete(trajectoryId);
     if (err instanceof WorkerReplyError) throw err;
     return null;
   }
@@ -454,7 +520,7 @@ export async function decodeTrajectoryFrame0(
   // the phase-1 partial read so loadXtc falls back to the single full-read index
   // (the pre-two-phase behaviour). Used by the perf profiler to measure the win.
   if ((globalThis as Record<string, unknown>).__MEGANE_TRAJ_FRAME0__ === false) return null;
-  return withGrowingPrefix(file, async (size) => {
+  return withGrowingPrefix(file, async (file, size) => {
     const id = nextId++;
     const buffer = await readBlobBuffer(file, 0, size);
     const { positions } = await send<TrajectoryFrame0Result>(
@@ -491,6 +557,7 @@ export async function decodeTrajectoryFrame(
 export function disposeTrajectoryLazy(trajectoryId: number): void {
   if (workerUnavailable()) return;
   liveDecoders.delete(trajectoryId);
+  rangedFiles.delete(trajectoryId);
   const id = nextId++;
   void send<undefined>({ id, op: "disposeTrajectory", trajectoryId }, []).catch(() => {
     // best-effort cleanup; worker teardown already frees everything
@@ -529,6 +596,9 @@ export function prewarmParseWorker(): void {
 // handles bigger frames, capping the critical-path read regardless of total size.
 const PREFIX_INITIAL_BYTES = 8 * 1024 * 1024;
 const PREFIX_MAX_BYTES = 256 * 1024 * 1024;
+// First prefix of a ranged file, whose bytes come over a channel (~20 MB/s in
+// code-server): enough for frame 0 of tens of thousands of atoms.
+const RANGED_PREFIX_INITIAL_BYTES = 1024 * 1024;
 // Bounded tail read that captures a multi-MODEL PDB's trailing CONECT section
 // (written once after the last ENDMDL) so frame 0 gets explicit bonds.
 const PDB_TAIL_BYTES = 4 * 1024 * 1024;
@@ -540,16 +610,22 @@ const TRAJ_TAIL_BYTES = 1024 * 1024;
  * Run `attempt` on the first {@link PREFIX_INITIAL_BYTES} of `file`, doubling
  * the prefix each time it throws (frame 0 did not fit) up to the whole file or
  * {@link PREFIX_MAX_BYTES}. Returns `null` — the caller then reads the whole
- * file — when it never succeeds, or at once when the worker has crashed.
+ * file — when it never succeeds, or at once when the worker has crashed. Each
+ * attempt gets the file to read from: a ranged one keeps what earlier attempts
+ * read, so growing the prefix fetches only what is new.
  */
 async function withGrowingPrefix<T>(
   file: File,
-  attempt: (size: number) => Promise<T>,
+  attempt: (file: File, size: number) => Promise<T>,
 ): Promise<T | null> {
-  let size = Math.min(file.size, PREFIX_INITIAL_BYTES);
+  const source = rangedSource(file);
+  const from = source
+    ? rangedFile(file.name, file.size, { read: cachedReader(file.size, source.read) })
+    : file;
+  let size = Math.min(file.size, source ? RANGED_PREFIX_INITIAL_BYTES : PREFIX_INITIAL_BYTES);
   for (;;) {
     try {
-      return await attempt(size);
+      return await attempt(from, size);
     } catch {
       if (workerUnavailable() || size >= file.size || size >= PREFIX_MAX_BYTES) return null;
       size = Math.min(file.size, size * 2);
@@ -578,7 +654,7 @@ export async function parseStructurePrefix(
   if (kind === "traj") {
     // Frame 0 follows the header; the offset table locating it is usually in
     // the last bytes (see `parseStructureHead`).
-    return withGrowingPrefix(file, async (size) => {
+    return withGrowingPrefix(file, async (file, size) => {
       const tailStart = Math.max(size, file.size - TRAJ_TAIL_BYTES);
       const [head, tail] = await Promise.all([
         readBlobBuffer(file, 0, size),
@@ -587,7 +663,7 @@ export async function parseStructurePrefix(
       return sendTrajFrame0(head, tail, file.size);
     });
   }
-  return withGrowingPrefix(file, async (size) => {
+  return withGrowingPrefix(file, async (file, size) => {
     const isWholeFile = size >= file.size;
     // Read the head (frame 0) and — for PDB — the trailing CONECT section in
     // parallel. The tail starts at/after the head so the two never overlap.
@@ -676,18 +752,25 @@ export async function indexStructureLazy(
   kind: FileStructureKind,
 ): Promise<StructureLazyResult | null> {
   if (workerUnavailable()) return null;
+  const trajectoryId = nextTrajId++;
   try {
-    const id = nextId++;
-    const trajectoryId = nextTrajId++;
     // The File itself: the worker indexes it from windows and reads frame 0
     // and each later frame from just their bytes.
     const { index, frame0 } = await send<IndexStructureResult>(
-      { id, op: "indexStructure", wasm: resolveWasmUrl(), kind, trajectoryId, file },
+      {
+        id: nextId++,
+        op: "indexStructure",
+        wasm: resolveWasmUrl(),
+        kind,
+        trajectoryId,
+        file: await fileForWorker(file, kind, trajectoryId),
+      },
       [],
     );
     liveDecoders.add(trajectoryId);
     return { handle: { trajectoryId, kind, index }, frame0 };
   } catch (err) {
+    rangedFiles.delete(trajectoryId);
     if (err instanceof WorkerReplyError) throw err;
     return null;
   }

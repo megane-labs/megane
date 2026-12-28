@@ -13,6 +13,7 @@
 
 import type { Snapshot, Frame, TrajectoryMeta, VectorChannel, ScalarChannel } from "../types";
 import { deserializeScalarChannels, deserializeVectorChannels } from "./vectorChannels";
+import { rangedSource } from "./fileBytes";
 import { labelsFromText } from "./labels";
 import { perfMark, perfMeasure } from "../perf";
 import { structureExtFromFileName, type TrajectoryKind } from "./fileNames";
@@ -1003,14 +1004,20 @@ export function indexTrajectoryCore(
   return { decoder, index };
 }
 
-/** The index of the frames of `file`. Requires `ensureInit`. */
-function frameIndexOf(
+/**
+ * The index of the frames of `file`: the one its holder built, for a ranged
+ * file that came with one, else a scan of the file. Requires `ensureInit`.
+ */
+async function frameIndexOf(
   file: Blob,
   kind: ScannedKind,
   read: BlobRangeReader,
   window?: number,
 ): Promise<FrameIndex> {
-  return scanFrames(wasmModule!, kind, file.size, (start, end) => read(file, start, end), window);
+  const held = await rangedSource(file)?.frames?.(kind);
+  return (
+    held ?? scanFrames(wasmModule!, kind, file.size, (start, end) => read(file, start, end), window)
+  );
 }
 
 /** What the viewer needs of a trajectory's frame index; rejects one of another structure. */
@@ -1092,11 +1099,13 @@ interface ReadSpan {
  * A range reader over `file` that reads {@link FRAME_READ_AHEAD} at a time
  * and keeps the last two spans, so frames read in order (and the decodes a
  * playback prefetch fires at once) share one read. Holds at most two spans.
+ * A ranged file's reads are joined and kept by its source, so they pass
+ * through as they are: reading ahead would only delay the frame asked for.
  */
 export function readAheadReader(
   file: Blob,
   read: BlobRangeReader,
-  span = FRAME_READ_AHEAD,
+  span = rangedSource(file) ? 0 : FRAME_READ_AHEAD,
 ): (start: number, end: number) => Promise<Uint8Array> {
   let spans: ReadSpan[] = [];
   return async (start, end) => {
@@ -1246,7 +1255,7 @@ export async function indexTrajFileCore(
   const indexer = new wasmModule!.TrajFileIndexer(head, file.size);
   try {
     indexer.set_table(new Uint8Array(await read(file, indexer.table_start, indexer.table_end)));
-    const readSpan = readAheadReader(file, read);
+    const readSpan = readAheadReader(file, read, FRAME_READ_AHEAD);
     const nItems = indexer.n_items;
     for (let item = 0; item < nItems; item++) {
       const start = indexer.next_start;

@@ -28,8 +28,16 @@ import {
   wasmHeapBytes,
   type LazyFrameDecoder,
 } from "./parseCore";
+import { cachedReader, rangedFile } from "./fileBytes";
 import { packLabels } from "./labels";
-import type { ParseRequest, ParseResponse, WasmSource } from "./parseMessages";
+import type {
+  ParseRequest,
+  ParseResponse,
+  RangedFileRef,
+  ReadRangeReply,
+  ReadRangeRequest,
+  WasmSource,
+} from "./parseMessages";
 
 interface WorkerSelf {
   onmessage: ((e: MessageEvent) => void) | null;
@@ -49,6 +57,44 @@ function respond(response: ParseResponse, transfer?: Transferable[]): void {
 // dump via `indexStructure` with a file) reads each frame from the file; one
 // built from bytes holds the whole file in WASM memory for its lifetime.
 const decoders = new Map<number, LazyFrameDecoder>();
+
+/** Ranges asked of the page and not answered yet, by read id. */
+const pendingReads = new Map<
+  number,
+  { resolve: (bytes: ArrayBuffer) => void; reject: (err: Error) => void }
+>();
+let nextReadId = 0;
+
+function readFromPage(trajectoryId: number, start: number, end: number): Promise<ArrayBuffer> {
+  return new Promise((resolve, reject) => {
+    const readId = nextReadId++;
+    pendingReads.set(readId, { resolve, reject });
+    ctx.postMessage({
+      op: "readRange",
+      readId,
+      trajectoryId,
+      start,
+      end,
+    } satisfies ReadRangeRequest);
+  });
+}
+
+function settleRead({ readId, bytes, error }: ReadRangeReply): void {
+  const read = pendingReads.get(readId);
+  pendingReads.delete(readId);
+  if (bytes) read?.resolve(bytes);
+  else read?.reject(new Error(error));
+}
+
+/** The file a decoder reads: the one posted, or one read through the page and kept in part. */
+function fileOf(file: Blob | RangedFileRef, trajectoryId: number): Blob {
+  if (!("frames" in file)) return file;
+  const { size, frames } = file;
+  return rangedFile("", size, {
+    read: cachedReader(size, (start, end) => readFromPage(trajectoryId, start, end)),
+    frames: async () => frames,
+  });
+}
 
 /** The WASM module would not start: no request can succeed in this worker. */
 class WorkerInitError extends Error {}
@@ -70,8 +116,12 @@ function isFatal(err: unknown): boolean {
   return err instanceof WorkerInitError || err instanceof WebAssembly.RuntimeError;
 }
 
-ctx.onmessage = async (e: MessageEvent<ParseRequest>) => {
+ctx.onmessage = async (e: MessageEvent<ParseRequest | ReadRangeReply>) => {
   const req = e.data;
+  if (req.op === "rangeBytes") {
+    settleRead(req);
+    return;
+  }
   try {
     if (req.op === "structure") {
       await init(req.wasm);
@@ -153,7 +203,8 @@ ctx.onmessage = async (e: MessageEvent<ParseRequest>) => {
     } else if (req.op === "indexStructure") {
       await init(req.wasm);
       // One request: build the persistent decoder (index) AND parse frame 0.
-      const { kind, file } = req;
+      const { kind } = req;
+      const file = req.file && fileOf(req.file, req.trajectoryId);
       if ((kind === "traj" || kind === "lammpstrj") && !file) {
         throw new Error("an ASE .traj or a LAMMPS dump is indexed from its File");
       }
@@ -195,12 +246,13 @@ ctx.onmessage = async (e: MessageEvent<ParseRequest>) => {
       );
     } else if (req.op === "indexTrajectoryFile") {
       await init(req.wasm);
+      const file = fileOf(req.file, req.trajectoryId);
       const { decoder, index } =
         req.kind === "lammpstrj"
-          ? await indexDumpFileCore(req.file, req.expectedNAtoms)
+          ? await indexDumpFileCore(file, req.expectedNAtoms)
           : req.kind === "dcd" || req.kind === "netcdf"
-            ? await indexBinaryTrajectoryFileCore(req.file, req.kind, req.expectedNAtoms)
-            : await indexXtcFileCore(req.file, req.expectedNAtoms);
+            ? await indexBinaryTrajectoryFileCore(file, req.kind, req.expectedNAtoms)
+            : await indexXtcFileCore(file, req.expectedNAtoms);
       decoders.set(req.trajectoryId, decoder);
       const transfer: Transferable[] = [index.times.buffer];
       if (index.box) transfer.push(index.box.buffer);

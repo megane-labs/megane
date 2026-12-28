@@ -13,6 +13,7 @@ import type {
   TextFrameKind,
   StructureIndexResult,
 } from "./parseCore";
+import type { FrameIndex } from "./frameIndex";
 
 /**
  * The WASM module a request initialises the worker with: the `.wasm` URL, the
@@ -20,6 +21,34 @@ import type {
  * `parseClient.ts`), or undefined for the worker's default.
  */
 export type WasmSource = string | WebAssembly.Module | undefined;
+
+/**
+ * What the worker gets of a file whose holder is not the browser (a
+ * `rangedFile`, which cannot be posted): it reads the bytes through the page,
+ * with {@link ReadRangeRequest}.
+ */
+export interface RangedFileRef {
+  size: number;
+  /** The file's frame index, when its holder built one. */
+  frames: FrameIndex | null;
+}
+
+/** Worker → page: read `[start, end)` of the ranged file `trajectoryId` decodes from. */
+export interface ReadRangeRequest {
+  op: "readRange";
+  readId: number;
+  trajectoryId: number;
+  start: number;
+  end: number;
+}
+
+/** Page → worker: the answer to a {@link ReadRangeRequest}: the bytes, or why there are none. */
+export interface ReadRangeReply {
+  op: "rangeBytes";
+  readId: number;
+  bytes?: ArrayBuffer;
+  error?: string;
+}
 
 /** Request: parse a structure file's already-read contents. */
 export interface StructureParseRequest {
@@ -68,7 +97,7 @@ export interface IndexTrajectoryFileRequest {
   /** XTC unless given. */
   kind?: LazyTrajectoryKind;
   trajectoryId: number;
-  file: Blob;
+  file: Blob | RangedFileRef;
   expectedNAtoms: number;
 }
 
@@ -88,7 +117,7 @@ export interface IndexStructureRequest {
   /** The file's bytes, held in the worker for its decoder's lifetime… */
   bytes?: ArrayBuffer;
   /** …or the file itself, indexed from windows and read per frame. */
-  file?: Blob;
+  file?: Blob | RangedFileRef;
 }
 
 /** Response for `indexStructure`: the extra-frame index plus frame 0's snapshot. */
