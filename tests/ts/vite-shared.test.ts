@@ -83,7 +83,13 @@ describe("vite.shared helpers", () => {
     const store = readFileSync(path.join(ROOT, "src/pipeline/store.ts"), "utf8");
     const imported = /import \{([^}]+)\} from "@xyflow\/react"/.exec(store)![1];
     expect(Object.keys(standIn).sort()).toEqual(imported.match(/\w+/g)!.sort());
-    for (const fn of Object.values(standIn)) expect(fn).toThrow(/no graph editor/);
+    const { addEdge, ...editing } = standIn;
+    for (const fn of Object.values(editing)) expect(fn).toThrow(/no graph editor/);
+    const [first, second] = [
+      { id: "e1", source: "a", target: "b" },
+      { id: "e2", source: "b", target: "c" },
+    ];
+    expect(addEdge(second, [first])).toEqual([first, second]);
   });
 
   it("minifyWhitespace leaves neither whitespace nor characters outside ASCII", async () => {
