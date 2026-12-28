@@ -265,6 +265,20 @@ describe("ensureStructureLoader", () => {
   });
 });
 
+describe("applyStructureToPipeline — cost", () => {
+  it("runs the pipeline once however much a structure open writes", () => {
+    const loaderId = ensureStructureLoader(usePipelineStore, { mode: "replace" });
+    let executes = 0;
+    const unsubscribe = usePipelineStore.subscribe((state, prev) => {
+      if (state.viewportState !== prev.viewportState) executes++;
+    });
+    applyStructureToPipeline(usePipelineStore, loaderId, multiFrameResult(), "traj.xyz");
+    unsubscribe();
+    expect(executes).toBe(1);
+    expect(usePipelineStore.getState().viewportState.particles).toHaveLength(1);
+  });
+});
+
 describe("applyStructureToPipeline — secondary loader", () => {
   function addSecondLoader() {
     const state = usePipelineStore.getState();

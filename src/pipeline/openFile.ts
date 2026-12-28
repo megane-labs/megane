@@ -305,6 +305,15 @@ export function applyStructureToPipeline(
   result: AppliedStructure,
   fileName: string,
 ): void {
+  api.getState().batch(() => writeStructure(api, loaderId, result, fileName));
+}
+
+function writeStructure(
+  api: StoreApi<PipelineStore>,
+  loaderId: string,
+  result: AppliedStructure,
+  fileName: string,
+): void {
   const state = api.getState();
   const isPrimary = findNodeId(api, "load_structure") === loaderId;
   const prevSnapshot = state.nodeSnapshots[loaderId]?.snapshot ?? null;
@@ -458,12 +467,13 @@ async function openTrajectory(
   if (!parsed || api.getState().nodeSnapshots[loaderId]?.snapshot !== loaderSnapshot) return;
   const { frames, meta } = parsed;
 
-  state.setFileFrames(frames, meta ?? null);
-
-  const trajId = opts.targetNodeId ?? findNodeId(api, "load_trajectory");
-  if (trajId) {
-    state.updateNodeParams(trajId, { fileName: file.name, source: "file" });
-  }
+  state.batch(() => {
+    state.setFileFrames(frames, meta ?? null);
+    const trajId = opts.targetNodeId ?? findNodeId(api, "load_trajectory");
+    if (trajId) {
+      state.updateNodeParams(trajId, { fileName: file.name, source: "file" });
+    }
+  });
 }
 
 async function openPipeline(
@@ -497,16 +507,18 @@ async function openPipeline(
     if (!f) continue;
     const result = await parseStructureFile(f);
     const state = api.getState();
-    state.setNodeSnapshot(node.id, {
-      snapshot: result.snapshot,
-      frames: result.frames.length > 0 ? result.frames : null,
-      meta: result.meta,
-      labels: result.labels,
-    });
-    state.updateNodeParams(node.id, {
-      fileName: name,
-      hasTrajectory: result.frames.length > 0,
-      hasCell: !!result.snapshot.box,
+    state.batch(() => {
+      state.setNodeSnapshot(node.id, {
+        snapshot: result.snapshot,
+        frames: result.frames.length > 0 ? result.frames : null,
+        meta: result.meta,
+        labels: result.labels,
+      });
+      state.updateNodeParams(node.id, {
+        fileName: name,
+        hasTrajectory: result.frames.length > 0,
+        hasCell: !!result.snapshot.box,
+      });
     });
     if (!firstSnapshot) firstSnapshot = result.snapshot;
   }
@@ -527,8 +539,10 @@ async function openPipeline(
       firstSnapshot.elements,
     );
     const state = api.getState();
-    state.setFileFrames(frames, meta ?? null);
-    state.updateNodeParams(node.id, { fileName: name });
+    state.batch(() => {
+      state.setFileFrames(frames, meta ?? null);
+      state.updateNodeParams(node.id, { fileName: name });
+    });
     break;
   }
 
@@ -625,8 +639,10 @@ async function attachAuxiliaryCompanion(
       if (nAtoms === null) return;
       try {
         const { vectors } = await loadVectorFileData(file, nAtoms);
-        state.setFileVectors(vectors);
-        state.updateNodeParams(nodeId, { fileName: name });
+        state.batch(() => {
+          state.setFileVectors(vectors);
+          state.updateNodeParams(nodeId, { fileName: name });
+        });
       } catch (err) {
         console.error(`Failed to load vector file ${name}:`, err);
       }

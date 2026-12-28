@@ -141,6 +141,16 @@ export interface PipelineStore {
 
   // Pipeline execution
   execute: () => void;
+  /**
+   * Run several updates as one: the pipeline executes once, after `update`
+   * returns, however many setters it calls. Opening a file writes the
+   * snapshot, the loader's params, the bond source and the trajectory
+   * channels, and each of those executes the whole graph on its own. While
+   * `update` runs, `viewportState` and `nodeErrors` keep their old values.
+   */
+  batch: <T>(update: () => T) => T;
+  /** Internal: how deep `batch` calls are nested, and whether one needs an execute. */
+  _batch: { depth: number; executePending: boolean };
 
   // Single canonical file ingestion entry. Classifies by extension and
   // configures the pipeline accordingly. See openFile.ts for details.
@@ -314,6 +324,7 @@ export const pipelineStateCreator: StateCreator<PipelineStore> = (set, get, api)
   nodeParseErrors: {},
   nodeStreamingData: {},
   generatedUndoStack: [],
+  _batch: { depth: 0, executePending: false },
 
   setSnapshot: (s) => {
     set({ snapshot: s, ...NO_GENERATED_UNDO });
@@ -619,7 +630,26 @@ export const pipelineStateCreator: StateCreator<PipelineStore> = (set, get, api)
     }));
   },
 
+  batch: (update) => {
+    const { _batch } = get();
+    _batch.depth++;
+    try {
+      return update();
+    } finally {
+      _batch.depth--;
+      if (_batch.depth === 0 && _batch.executePending) {
+        _batch.executePending = false;
+        get().execute();
+      }
+    }
+  },
+
   execute: () => {
+    const { _batch } = get();
+    if (_batch.depth > 0) {
+      _batch.executePending = true;
+      return;
+    }
     const {
       nodes,
       edges,

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { usePipelineStore } from "@/pipeline/store";
+import { createPipelineStore, usePipelineStore } from "@/pipeline/store";
 import type { PipelineNodeType } from "@/pipeline/types";
 
 describe("usePipelineStore", () => {
@@ -503,6 +503,78 @@ describe("usePipelineStore", () => {
       });
       const finalSnapshots = usePipelineStore.getState().nodeSnapshots;
       expect(Object.keys(finalSnapshots).sort()).toEqual(["loader-1"]);
+    });
+  });
+});
+
+describe("batch", () => {
+  /** How many times the pipeline executed since `watch` started (each run installs a new state). */
+  function watchExecutes(store: ReturnType<typeof createPipelineStore>) {
+    const seen = { count: 0 };
+    store.subscribe((state, prev) => {
+      if (state.viewportState !== prev.viewportState) seen.count++;
+    });
+    return seen;
+  }
+  const loaderId = (store: ReturnType<typeof createPipelineStore>) =>
+    store.getState().nodes.find((n) => n.type === "load_structure")!.id;
+
+  it("executes once, after the last update, with every update applied", () => {
+    const store = createPipelineStore();
+    const seen = watchExecutes(store);
+    const id = loaderId(store);
+    const returned = store.getState().batch(() => {
+      store.getState().setFileVectors([]);
+      store.getState().updateNodeParams(id, { fileName: "a.pdb" });
+      store.getState().updateNodeParams(id, { hasCell: true });
+      expect(seen.count).toBe(0);
+      return "done";
+    });
+    expect(returned).toBe("done");
+    expect(seen.count).toBe(1);
+    const params = store.getState().nodes.find((n) => n.id === id)!.data.params;
+    expect(params).toMatchObject({ fileName: "a.pdb", hasCell: true });
+  });
+
+  it("waits for the outermost batch when batches nest", () => {
+    const store = createPipelineStore();
+    const seen = watchExecutes(store);
+    store.getState().batch(() => {
+      store.getState().batch(() => store.getState().setFileVectors([]));
+      expect(seen.count).toBe(0);
+      store.getState().setFileVectors(null);
+    });
+    expect(seen.count).toBe(1);
+  });
+
+  it("does not execute when nothing in it asked for one", () => {
+    const store = createPipelineStore();
+    const seen = watchExecutes(store);
+    store.getState().batch(() => store.getState().selectNode(null));
+    expect(seen.count).toBe(0);
+  });
+
+  it("still executes what was applied when an update throws, and closes the batch", () => {
+    const store = createPipelineStore();
+    const seen = watchExecutes(store);
+    expect(() =>
+      store.getState().batch(() => {
+        store.getState().setFileVectors([]);
+        throw new Error("boom");
+      }),
+    ).toThrow("boom");
+    expect(seen.count).toBe(1);
+    store.getState().setFileVectors(null);
+    expect(seen.count).toBe(2);
+  });
+
+  it("belongs to one store: another viewer's store executes meanwhile", () => {
+    const a = createPipelineStore();
+    const b = createPipelineStore();
+    const seenB = watchExecutes(b);
+    a.getState().batch(() => {
+      b.getState().setFileVectors([]);
+      expect(seenB.count).toBe(1);
     });
   });
 });
