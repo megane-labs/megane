@@ -26,6 +26,7 @@ pub mod parser;
 pub mod pdb;
 pub mod phonon;
 pub mod psf;
+mod reader;
 pub mod structure;
 pub mod top;
 pub mod traj;

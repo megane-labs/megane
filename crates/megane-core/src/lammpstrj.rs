@@ -20,6 +20,7 @@
 /// lane additionally surfaces every remaining numeric per-atom column
 /// (q, mol, c_*/f_*/v_* computes, …) as a scalar channel.
 use crate::bonds;
+use crate::reader::TextReader;
 use crate::structure::{FrameChange, HeteroFramesBuilder, ParsedStructure};
 use crate::trajectory::{ScalarChannel, ScalarFrame, TrajectoryData, VectorChannel, VectorFrame};
 use std::collections::HashSet;
@@ -234,46 +235,48 @@ struct FrameHeader {
     /// vectors start from (for a triclinic box, not the `*_bound` values).
     origin: [f32; 3],
     layout: ColumnLayout,
-    /// Line index of the first atom line (line after "ITEM: ATOMS ...").
-    atoms_start: usize,
 }
 
-/// Read one frame's header block starting at `lines[i]` which must be
-/// "ITEM: TIMESTEP". Returns the parsed header and the atom-block start index.
-/// Shared by the eager parser, the index scan, and the single-frame decoder so
-/// their header handling is byte-identical.
-fn read_frame_header(lines: &[&str], i: usize) -> Result<FrameHeader, String> {
-    let n_lines = lines.len();
-    // lines[i] == "ITEM: TIMESTEP"
-    let mut i = i + 1;
-    if i >= n_lines {
-        return Err("Unexpected end of file after TIMESTEP".to_string());
-    }
-    let timestep: f64 = lines[i]
+/// Read a frame's time step and atom count, the four lines after its
+/// "ITEM: TIMESTEP" line.
+fn read_frame_counts(reader: &mut TextReader) -> Result<(f64, usize), String> {
+    let line = reader
+        .next_line()
+        .ok_or("Unexpected end of file after TIMESTEP")?;
+    let timestep: f64 = line
         .trim()
         .parse()
-        .map_err(|_| format!("Cannot parse timestep at line {}", i + 1))?;
+        .map_err(|_| format!("Cannot parse timestep at line {}", reader.lines_read))?;
 
-    i += 1;
-    if i >= n_lines || lines[i].trim() != "ITEM: NUMBER OF ATOMS" {
-        return Err(format!("Expected ITEM: NUMBER OF ATOMS at line {}", i + 1));
+    let line_no = reader.lines_read + 1;
+    if reader.next_line().map(str::trim) != Some("ITEM: NUMBER OF ATOMS") {
+        return Err(format!("Expected ITEM: NUMBER OF ATOMS at line {line_no}"));
     }
-    i += 1;
-    if i >= n_lines {
-        return Err("Unexpected end of file after NUMBER OF ATOMS".to_string());
-    }
-    let n_atoms: usize = lines[i]
+    let line = reader
+        .next_line()
+        .ok_or("Unexpected end of file after NUMBER OF ATOMS")?;
+    let n_atoms: usize = line
         .trim()
         .parse()
-        .map_err(|_| format!("Cannot parse number of atoms at line {}", i + 1))?;
+        .map_err(|_| format!("Cannot parse number of atoms at line {}", reader.lines_read))?;
+    Ok((timestep, n_atoms))
+}
 
-    i += 1;
-    if i >= n_lines {
-        return Err("Unexpected end of file before BOX BOUNDS".to_string());
-    }
-    let box_header = lines[i].trim();
+/// Read the header block of the frame whose "ITEM: TIMESTEP" line has just been
+/// read; its atom lines follow. Shared by the eager parsers, the index scan, and
+/// the single-frame decoder so their header handling is byte-identical.
+fn read_frame_header(reader: &mut TextReader) -> Result<FrameHeader, String> {
+    let (timestep, n_atoms) = read_frame_counts(reader)?;
+
+    let line = reader
+        .next_line()
+        .ok_or("Unexpected end of file before BOX BOUNDS")?;
+    let box_header = line.trim();
     if !box_header.starts_with("ITEM: BOX BOUNDS") {
-        return Err(format!("Expected ITEM: BOX BOUNDS at line {}", i + 1));
+        return Err(format!(
+            "Expected ITEM: BOX BOUNDS at line {}",
+            reader.lines_read
+        ));
     }
     let is_triclinic = box_header.contains("xy xz yz");
 
@@ -281,11 +284,10 @@ fn read_frame_header(lines: &[&str], i: usize) -> Result<FrameHeader, String> {
     let mut hi = [0.0f64; 3];
     let mut tilt = [0.0f64; 3];
     for dim in 0..3 {
-        i += 1;
-        if i >= n_lines {
-            return Err("Unexpected end of file in BOX BOUNDS".to_string());
-        }
-        let parts: Vec<f64> = lines[i]
+        let line = reader
+            .next_line()
+            .ok_or("Unexpected end of file in BOX BOUNDS")?;
+        let parts: Vec<f64> = line
             .split_whitespace()
             .filter_map(|s| s.parse().ok())
             .collect();
@@ -293,7 +295,7 @@ fn read_frame_header(lines: &[&str], i: usize) -> Result<FrameHeader, String> {
             if parts.len() < 3 {
                 return Err(format!(
                     "Expected 3 values for triclinic box at line {}",
-                    i + 1
+                    reader.lines_read
                 ));
             }
             lo[dim] = parts[0];
@@ -303,7 +305,7 @@ fn read_frame_header(lines: &[&str], i: usize) -> Result<FrameHeader, String> {
             if parts.len() < 2 {
                 return Err(format!(
                     "Expected 2 values for box bounds at line {}",
-                    i + 1
+                    reader.lines_read
                 ));
             }
             lo[dim] = parts[0];
@@ -313,11 +315,10 @@ fn read_frame_header(lines: &[&str], i: usize) -> Result<FrameHeader, String> {
 
     let (box_matrix, origin) = cell_from_bounds(lo, hi, is_triclinic.then_some(tilt));
 
-    i += 1;
-    if i >= n_lines {
-        return Err("Unexpected end of file before ATOMS header".to_string());
-    }
-    let layout = parse_column_layout(lines[i])?;
+    let line = reader
+        .next_line()
+        .ok_or("Unexpected end of file before ATOMS header")?;
+    let layout = parse_column_layout(line)?;
 
     Ok(FrameHeader {
         n_atoms,
@@ -325,235 +326,247 @@ fn read_frame_header(lines: &[&str], i: usize) -> Result<FrameHeader, String> {
         box_matrix,
         origin,
         layout,
-        atoms_start: i + 1,
     })
 }
 
-/// One decoded atom block: flat positions, per-atom type ids (empty when the
-/// dump has no `type` column or the caller does not need them), per-group
-/// vectors (in `header.layout.vector_groups` order), per-column scalars (in
-/// `header.layout.scalar_cols` order; a column that failed to parse for any
-/// atom yields an empty entry), and the index of the line after it.
-type AtomBlock = (Vec<f32>, Vec<u8>, Vec<Vec<f32>>, Vec<Vec<f32>>, usize);
+/// Whether the text ends inside the atom lines of the frame whose
+/// "ITEM: TIMESTEP" line has just been read.
+fn ends_in_atom_lines(mut reader: TextReader) -> bool {
+    // Between the atom count and the atoms: BOX BOUNDS + 3 rows + ATOMS.
+    const LINES_BETWEEN: usize = 5;
+    read_frame_counts(&mut reader).is_ok_and(|(_, n_atoms)| {
+        reader.has_lines(LINES_BETWEEN) && !reader.has_lines(n_atoms.saturating_add(LINES_BETWEEN))
+    })
+}
 
-/// Read one frame's atom block into flat positions, per-group vectors (in
-/// `header.layout.vector_groups` order), and per-column scalars. Returns
-/// `(positions, types, group_vectors, scalars, next_line_index)`. Shared by
-/// the eager parser and the single-frame decoder.
+/// One decoded atom block, in atom id order: flat positions, per-atom type ids
+/// (empty when the dump has no `type` column or the caller does not need them),
+/// per-group vectors (in `header.layout.vector_groups` order) and per-column
+/// scalars (in `header.layout.scalar_cols` order). A vector group or scalar
+/// column that has no value for some atom yields an empty entry.
+type AtomBlock = (Vec<f32>, Vec<u8>, Vec<Vec<f32>>, Vec<Vec<f32>>);
+
+/// What a column of the atom lines is read for.
+#[derive(Clone, Copy)]
+enum ColumnUse {
+    Unused,
+    Id,
+    Type,
+    /// The value at this place of the row read from each line.
+    Value(usize),
+}
+
+/// Read one frame's atom block, right after its header. Shared by the eager
+/// parsers and the single-frame decoder.
 ///
-/// `expected_n_atoms` is a hint for capacity only; the frame's own
-/// `header.n_atoms` governs how many lines are read, so a dump whose atom count
-/// changes between frames (GCMC / deposition) is parsed instead of rejected.
-/// `want_types` captures the `type` column into the returned type vector (used
-/// only for heterogeneous dumps); `want_scalars` captures the extra numeric
-/// columns (used by the structure lane).
+/// `want_types` captures the `type` column into the returned type vector;
+/// `want_scalars` captures the extra numeric columns (used by the structure
+/// lane).
 fn read_atom_block(
-    lines: &[&str],
+    reader: &mut TextReader,
     header: &FrameHeader,
-    expected_n_atoms: usize,
     want_types: bool,
     want_scalars: bool,
 ) -> Result<AtomBlock, String> {
     let layout = &header.layout;
     let n_atoms = header.n_atoms;
-    let _ = expected_n_atoms; // capacity hint only; frames may differ in count.
-    let n_lines = lines.len();
-    let capture_types = want_types && layout.type_col.is_some();
-    let capture_scalars = want_scalars && !layout.scalar_cols.is_empty();
+    let type_col = layout.type_col.filter(|_| want_types);
+    let scalar_cols = match want_scalars {
+        true => layout.scalar_cols.as_slice(),
+        false => &[],
+    };
     // Image flags only apply to wrapped/scaled coordinates; xu/yu/zu is
     // already absolute.
     let image_cols = match layout.coord_type {
         CoordType::Unwrapped => None,
         _ => layout.image_cols,
     };
-    let mut max_col = [layout.id_col, layout.x_col, layout.y_col, layout.z_col]
+
+    // The columns whose values make up a row: x/y/z and the image flags, which
+    // every atom needs, then the vector groups and the scalar columns.
+    let mut row_cols = vec![layout.x_col, layout.y_col, layout.z_col];
+    row_cols.extend(image_cols.into_iter().flatten());
+    let first_vector = row_cols.len();
+    let needed_cols = row_cols
         .iter()
         .copied()
+        .chain([layout.id_col])
+        .chain(type_col)
         .max()
-        .unwrap();
-    if capture_types {
-        max_col = max_col.max(layout.type_col.unwrap());
+        .map_or(0, |col| col + 1);
+    for group in &layout.vector_groups {
+        row_cols.extend([group.x_col, group.y_col, group.z_col]);
     }
-    if let Some(ic) = &image_cols {
-        max_col = max_col.max(ic[0]).max(ic[1]).max(ic[2]);
+    let first_scalar = row_cols.len();
+    row_cols.extend(scalar_cols.iter().map(|sc| sc.col));
+
+    let n_cols = row_cols.iter().fold(needed_cols, |n, col| n.max(col + 1));
+    let mut uses = vec![ColumnUse::Unused; n_cols];
+    uses[layout.id_col] = ColumnUse::Id;
+    if let Some(col) = type_col {
+        uses[col] = ColumnUse::Type;
+    }
+    for (place, &col) in row_cols.iter().enumerate() {
+        uses[col] = ColumnUse::Value(place);
     }
 
-    // `NUMBER OF ATOMS` is a header claim: reserve no more atoms than the
-    // lines left can hold (one atom per line), so a huge count fails on the
-    // missing lines below instead of on the allocation.
-    let cap = n_atoms.min(n_lines.saturating_sub(header.atoms_start));
-    // (id, x, y, z, type) — type is 0 when not captured.
-    let mut atoms: Vec<(usize, f32, f32, f32, u8)> = Vec::with_capacity(cap);
-    let mut atoms_sorted = true;
-    let mut prev_id: usize = 0;
-    let mut frame_vec_atoms: Vec<Vec<(usize, f32, f32, f32)>> = layout
-        .vector_groups
-        .iter()
-        .map(|_| Vec::with_capacity(cap))
-        .collect();
-    // Per-column unsorted scalar buffer (empty when scalars aren't wanted).
-    let mut frame_scalar_atoms: Vec<Vec<(usize, f32)>> = if capture_scalars {
-        layout
-            .scalar_cols
+    // Why the line of an atom has no value for something every atom needs.
+    let first = *reader;
+    let bad_line = |atom: usize| {
+        let Some(line) = first.rest().lines().nth(atom) else {
+            return "Unexpected end of file in atom data".to_string();
+        };
+        let line_no = first.lines_read + atom + 1;
+        let columns: Vec<&str> = line.split_whitespace().collect();
+        if columns.len() < needed_cols {
+            return format!(
+                "Not enough columns at line {line_no} (expected at least {needed_cols}, got {})",
+                columns.len()
+            );
+        }
+        let bad_value = row_cols[..first_vector]
             .iter()
-            .map(|_| Vec::with_capacity(cap))
-            .collect()
-    } else {
-        Vec::new()
+            .position(|&col| columns[col].parse::<f32>().is_err());
+        let what = match (columns[layout.id_col].parse::<usize>(), bad_value) {
+            (Err(_), _) => "atom id",
+            (_, Some(0)) => "x",
+            (_, Some(1)) => "y",
+            (_, Some(2)) => "z",
+            _ => "image flag",
+        };
+        format!("Cannot parse {what} at line {line_no}")
     };
 
-    let mut parts: Vec<&str> = Vec::new();
-    let mut i = header.atoms_start;
-    for _ in 0..n_atoms {
-        if i >= n_lines {
-            return Err("Unexpected end of file in atom data".to_string());
-        }
-        parts.clear();
-        parts.extend(lines[i].split_whitespace());
-        if parts.len() <= max_col {
-            return Err(format!(
-                "Not enough columns at line {} (expected at least {}, got {})",
-                i + 1,
-                max_col + 1,
-                parts.len()
-            ));
-        }
+    // `NUMBER OF ATOMS` is a header claim: reserve for no more atoms than there
+    // can be in the rest of the text, so a huge count fails on the missing lines
+    // below instead of on the allocation. An atom takes at least seven bytes: an
+    // id, three coordinates, and what parts them.
+    let cap = n_atoms.min(first.rest().len() / 7);
+    let channel = |width: usize| Vec::with_capacity(cap * width);
+    let mut ids: Vec<usize> = Vec::with_capacity(cap);
+    let mut positions: Vec<f32> = channel(3);
+    let mut types: Vec<u8> = Vec::with_capacity(if type_col.is_some() { cap } else { 0 });
+    let mut vectors: Vec<Vec<f32>> = layout.vector_groups.iter().map(|_| channel(3)).collect();
+    let mut scalars: Vec<Vec<f32>> = scalar_cols.iter().map(|_| channel(1)).collect();
 
-        let id: usize = parts[layout.id_col]
-            .parse()
-            .map_err(|_| format!("Cannot parse atom id at line {}", i + 1))?;
-        let mut x: f32 = parts[layout.x_col]
-            .parse()
-            .map_err(|_| format!("Cannot parse x at line {}", i + 1))?;
-        let mut y: f32 = parts[layout.y_col]
-            .parse()
-            .map_err(|_| format!("Cannot parse y at line {}", i + 1))?;
-        let mut z: f32 = parts[layout.z_col]
-            .parse()
-            .map_err(|_| format!("Cannot parse z at line {}", i + 1))?;
+    let mut row: Vec<Option<f32>> = vec![None; row_cols.len()];
+    for atom in 0..n_atoms {
+        let mut id: Option<usize> = None;
+        let mut type_id: Option<u8> = None;
+        for column_use in &uses {
+            match *column_use {
+                ColumnUse::Unused => {
+                    reader.next_column();
+                }
+                ColumnUse::Id => {
+                    id = reader.next_column().and_then(|column| column.parse().ok());
+                }
+                // LAMMPS type ids are small positive integers; clamp to the u8
+                // element proxy (systems with >255 types are unheard of for
+                // visualization).
+                ColumnUse::Type => {
+                    type_id = reader
+                        .next_column()
+                        .map(|column| column.parse::<u32>().map_or(0, |t| t.min(255) as u8))
+                }
+                ColumnUse::Value(place) => row[place] = reader.next_number(),
+            }
+        }
+        reader.end_line();
 
+        let (Some(id), &[Some(x), Some(y), Some(z), ..]) = (id, row.as_slice()) else {
+            return Err(bad_line(atom));
+        };
+        ids.push(id);
+        if type_col.is_some() {
+            types.push(type_id.ok_or_else(|| bad_line(atom))?);
+        }
+        let mut position = [x, y, z];
         if let CoordType::Scaled = layout.coord_type {
-            [x, y, z] = scaled_to_cartesian([x, y, z], &header.box_matrix, &header.origin);
+            position = scaled_to_cartesian(position, &header.box_matrix, &header.origin);
         }
-
         // Decode the absolute position the file encodes as wrapped coordinate
         // + image flags, using this frame's cell.
-        if let Some(ic) = &image_cols {
-            let img_x: f32 = parts[ic[0]]
-                .parse()
-                .map_err(|_| format!("Cannot parse image flag at line {}", i + 1))?;
-            let img_y: f32 = parts[ic[1]]
-                .parse()
-                .map_err(|_| format!("Cannot parse image flag at line {}", i + 1))?;
-            let img_z: f32 = parts[ic[2]]
-                .parse()
-                .map_err(|_| format!("Cannot parse image flag at line {}", i + 1))?;
-            let shift = image_shift([img_x, img_y, img_z], &header.box_matrix);
-            x += shift[0];
-            y += shift[1];
-            z += shift[2];
+        if image_cols.is_some() {
+            let &[Some(ix), Some(iy), Some(iz)] = &row[3..first_vector] else {
+                return Err(bad_line(atom));
+            };
+            let shift = image_shift([ix, iy, iz], &header.box_matrix);
+            position = [
+                position[0] + shift[0],
+                position[1] + shift[1],
+                position[2] + shift[2],
+            ];
         }
+        positions.extend_from_slice(&position);
 
-        // LAMMPS type ids are small positive integers; clamp to the u8 element
-        // proxy (systems with >255 types are unheard of for visualization).
-        let type_id: u8 = if capture_types {
-            parts[layout.type_col.unwrap()]
-                .parse::<u32>()
-                .map(|t| t.min(255) as u8)
-                .unwrap_or(0)
-        } else {
-            0
-        };
-
-        if id < prev_id {
-            atoms_sorted = false;
-        }
-        prev_id = id;
-        atoms.push((id, x, y, z, type_id));
-
-        for (gi, group) in layout.vector_groups.iter().enumerate() {
-            let max_vcol = group.x_col.max(group.y_col).max(group.z_col);
-            if parts.len() > max_vcol {
-                let vx: f32 = match parts[group.x_col].parse() {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                let vy: f32 = match parts[group.y_col].parse() {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                let vz: f32 = match parts[group.z_col].parse() {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                frame_vec_atoms[gi].push((id, vx, vy, vz));
+        for (vector, values) in row[first_vector..first_scalar].chunks(3).zip(&mut vectors) {
+            if let &[Some(x), Some(y), Some(z)] = vector {
+                values.extend_from_slice(&[x, y, z]);
             }
         }
-
-        if capture_scalars {
-            for (si, sc) in layout.scalar_cols.iter().enumerate() {
-                if parts.len() > sc.col {
-                    if let Ok(v) = parts[sc.col].parse::<f32>() {
-                        frame_scalar_atoms[si].push((id, v));
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-
-    if !atoms_sorted {
-        atoms.sort_by_key(|a| a.0);
-    }
-
-    let mut positions = Vec::with_capacity(n_atoms * 3);
-    let mut types = if capture_types {
-        Vec::with_capacity(n_atoms)
-    } else {
-        Vec::new()
-    };
-    for (_, x, y, z, t) in &atoms {
-        positions.push(*x);
-        positions.push(*y);
-        positions.push(*z);
-        if capture_types {
-            types.push(*t);
+        for (value, values) in row[first_scalar..].iter().zip(&mut scalars) {
+            values.extend(value);
         }
     }
 
-    let mut group_vectors: Vec<Vec<f32>> = Vec::with_capacity(layout.vector_groups.len());
-    for mut vatoms in frame_vec_atoms.into_iter() {
-        if vatoms.len() == n_atoms {
-            if !atoms_sorted {
-                vatoms.sort_by_key(|a| a.0);
-            }
-            let mut flat = Vec::with_capacity(n_atoms * 3);
-            for (_, vx, vy, vz) in &vatoms {
-                flat.push(*vx);
-                flat.push(*vy);
-                flat.push(*vz);
-            }
-            group_vectors.push(flat);
-        } else {
-            group_vectors.push(Vec::new());
+    // A column that has no value for some atom is left out of the frame.
+    vectors
+        .iter_mut()
+        .filter(|values| values.len() != n_atoms * 3)
+        .for_each(Vec::clear);
+    scalars
+        .iter_mut()
+        .filter(|values| values.len() != n_atoms)
+        .for_each(Vec::clear);
+
+    if !ids.is_sorted() {
+        let order = order_by_id(&ids);
+        reorder_atoms(&mut positions, 3, &order);
+        reorder_atoms(&mut types, 1, &order);
+        for values in &mut vectors {
+            reorder_atoms(values, 3, &order);
+        }
+        for values in &mut scalars {
+            reorder_atoms(values, 1, &order);
         }
     }
 
-    // Only a column that parsed for every atom becomes a full value list;
-    // otherwise an empty entry so the caller can skip (and warn about) it.
-    let mut scalars: Vec<Vec<f32>> = Vec::with_capacity(frame_scalar_atoms.len());
-    for mut satoms in frame_scalar_atoms.into_iter() {
-        if satoms.len() == n_atoms {
-            if !atoms_sorted {
-                satoms.sort_by_key(|a| a.0);
+    Ok((positions, types, vectors, scalars))
+}
+
+/// The atoms of a frame in the order of their `ids`; those with the same id stay
+/// in the order of the file.
+fn order_by_id(ids: &[usize]) -> Vec<usize> {
+    const FREE: usize = usize::MAX;
+    // LAMMPS writes the atoms in the order its processors hold them, but numbers
+    // them without gaps, so that an id as a rule tells the place of its atom.
+    let first = ids.iter().copied().min().unwrap_or(0);
+    let mut order = vec![FREE; ids.len()];
+    for (atom, id) in ids.iter().enumerate() {
+        match order.get_mut(id - first) {
+            Some(place) if *place == FREE => *place = atom,
+            _ => {
+                order = (0..ids.len()).collect();
+                order.sort_by_key(|&atom| ids[atom]);
+                break;
             }
-            scalars.push(satoms.into_iter().map(|(_, v)| v).collect());
-        } else {
-            scalars.push(Vec::new());
         }
     }
+    order
+}
 
-    Ok((positions, types, group_vectors, scalars, i))
+/// Put the per-atom `values`, `width` for each atom, in the given `order`; a
+/// channel left empty stays so.
+fn reorder_atoms<T: Copy>(values: &mut Vec<T>, width: usize, order: &[usize]) {
+    if values.is_empty() {
+        return;
+    }
+    let mut ordered = Vec::with_capacity(values.len());
+    for &atom in order {
+        ordered.extend_from_slice(&values[atom * width..][..width]);
+    }
+    *values = ordered;
 }
 
 /// Lightweight index over a LAMMPS dump: per-frame byte offsets + channel names,
@@ -608,7 +621,7 @@ enum LammpstrjScan {
     #[default]
     Seek,
     /// Collecting the header of a frame starting at `start`.
-    Header { start: u64, lines: Vec<String> },
+    Header { start: u64, text: String },
     /// Skipping `remaining` atom lines.
     Atoms { remaining: usize },
 }
@@ -636,37 +649,41 @@ pub struct LammpstrjIndexBuilder {
 impl LammpstrjIndexBuilder {
     /// Take the next line (without its line break), starting at byte `start`.
     pub fn push_line(&mut self, line: &str, start: u64) -> Result<(), String> {
+        // Most lines of the file: counted down without moving the scan state.
+        if let LammpstrjScan::Atoms { remaining } = &mut self.scan {
+            if *remaining > 1 {
+                *remaining -= 1;
+                return Ok(());
+            }
+        }
         match std::mem::take(&mut self.scan) {
             LammpstrjScan::Seek => {
                 if line.trim() == "ITEM: TIMESTEP" {
                     self.scan = LammpstrjScan::Header {
                         start,
-                        lines: vec![line.to_string()],
+                        text: format!("{line}\n"),
                     };
                 }
             }
-            LammpstrjScan::Header { start, mut lines } => {
-                lines.push(line.to_string());
-                if lines.len() < FRAME_HEADER_LINES {
-                    self.scan = LammpstrjScan::Header { start, lines };
+            LammpstrjScan::Header { start, mut text } => {
+                text.push_str(line);
+                text.push('\n');
+                if text.lines().count() < FRAME_HEADER_LINES {
+                    self.scan = LammpstrjScan::Header { start, text };
                 } else {
-                    self.add_frame(start, &lines)?;
+                    self.add_frame(start, &text)?;
                 }
             }
-            LammpstrjScan::Atoms { remaining } => {
-                if remaining > 1 {
-                    self.scan = LammpstrjScan::Atoms {
-                        remaining: remaining - 1,
-                    };
-                }
-            }
+            // The frame's last atom line.
+            LammpstrjScan::Atoms { .. } => {}
         }
         Ok(())
     }
 
-    fn add_frame(&mut self, start: u64, lines: &[String]) -> Result<(), String> {
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let header = read_frame_header(&refs, 0)?;
+    fn add_frame(&mut self, start: u64, text: &str) -> Result<(), String> {
+        let mut reader = TextReader::new(text);
+        reader.next_line();
+        let header = read_frame_header(&mut reader)?;
         if self.offsets.is_empty() {
             self.n_atoms = header.n_atoms;
             self.box_matrix = Some(header.box_matrix);
@@ -716,11 +733,12 @@ impl LammpstrjIndexBuilder {
 
     /// The index of everything pushed so far.
     pub fn finish(mut self) -> Result<LammpstrjIndex, String> {
-        if let LammpstrjScan::Header { lines, .. } = &self.scan {
+        if let LammpstrjScan::Header { text, .. } = &self.scan {
             // A header cut off by the end of the file fails exactly as the
             // whole-text reader does.
-            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-            read_frame_header(&refs, 0)?;
+            let mut reader = TextReader::new(text);
+            reader.next_line();
+            read_frame_header(&mut reader)?;
         }
         if self.last_frame_incomplete() {
             // The file ends inside the last frame's atom lines (a dump cut
@@ -783,30 +801,25 @@ pub fn decode_frame_at(
     if byte_offset > text.len() {
         return Err("frame offset past end of data".to_string());
     }
-    let slice = &text[byte_offset..];
-    // Only this frame is needed, so stop after its header + atom lines instead of
-    // collecting every line to EOF (which made streaming all frames O(n_frames²)).
-    // A LAMMPS dump header is a fixed ~9 lines (TIMESTEP, NUMBER OF ATOMS, BOX
-    // BOUNDS + 3 rows, ATOMS); 16 is a generous upper bound covering triclinic.
-    const HEADER_MARGIN: usize = 16;
-    let lines: Vec<&str> = slice
-        .lines()
-        .take(expected_n_atoms.saturating_add(HEADER_MARGIN))
-        .collect();
-    if lines.is_empty() || lines[0].trim() != "ITEM: TIMESTEP" {
+    let mut reader = TextReader::new(&text[byte_offset..]);
+    if reader.next_line().map(str::trim) != Some("ITEM: TIMESTEP") {
         return Err("frame offset is not at an ITEM: TIMESTEP boundary".to_string());
     }
-    let header = read_frame_header(&lines, 0)?;
-    let (positions, _types, vectors, _scalars, _next) =
-        read_atom_block(&lines, &header, expected_n_atoms, false, false)?;
+    let header = read_frame_header(&mut reader)?;
+    if header.n_atoms != expected_n_atoms {
+        return Err(format!(
+            "frame atom count {} != expected {expected_n_atoms}",
+            header.n_atoms
+        ));
+    }
+    let (positions, _types, vectors, _scalars) =
+        read_atom_block(&mut reader, &header, false, false)?;
     Ok(DecodedLammpstrjFrame { positions, vectors })
 }
 
 /// Parse a LAMMPS dump trajectory text.
 pub fn parse_lammpstrj(text: &str) -> Result<LammpstrjData, String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let n_lines = lines.len();
-    if n_lines == 0 {
+    if text.is_empty() {
         return Err("Empty file".to_string());
     }
 
@@ -817,10 +830,9 @@ pub fn parse_lammpstrj(text: &str) -> Result<LammpstrjData, String> {
     let mut n_atoms: usize = 0; // frame-0 atom count (the base topology)
     let mut box_matrix: Option<[f32; 9]> = None; // frame-0 box (representative)
     let mut box_origin: Option<[f32; 3]> = None; // frame-0 box origin (lower corner)
-    let mut i = 0;
-    // Heterogeneous-frame tracking (variable atom count / cell / type). Nothing
-    // is recorded until a channel is seen to vary, so a uniform dump keeps the
-    // fixed-stride fast path and allocates no side table.
+                                                 // Heterogeneous-frame tracking (variable atom count / cell / type). Nothing
+                                                 // is recorded until a channel is seen to vary, so a uniform dump keeps the
+                                                 // fixed-stride fast path and allocates no side table.
     let mut atom_offsets: Vec<u32> = vec![0];
     let mut per_frame_boxes: Vec<[f32; 9]> = Vec::new();
     let mut per_frame_types: Vec<Vec<u8>> = Vec::new();
@@ -831,8 +843,6 @@ pub fn parse_lammpstrj(text: &str) -> Result<LammpstrjData, String> {
     let mut recording_cell = false;
     let mut max_atoms = 0usize;
     let mut frame0_types: Vec<u8> = Vec::new();
-    // Reused across every atom line so each line's split does not allocate a Vec.
-    let mut parts: Vec<&str> = Vec::new();
     // Accumulated vector frames keyed by channel name from the first frame's layout.
     // Outer Vec = one entry per named group; inner Vec<VectorFrame> = one entry per frame.
     let mut vec_group_names: Vec<&'static str> = Vec::new();
@@ -840,53 +850,39 @@ pub fn parse_lammpstrj(text: &str) -> Result<LammpstrjData, String> {
     // A frame the reader drops, reported rather than silently lost (rule #11).
     let mut warnings: Vec<String> = Vec::new();
 
-    while i < n_lines {
-        let line = lines[i].trim();
-
-        if line != "ITEM: TIMESTEP" {
-            i += 1;
+    let mut reader = TextReader::new(text);
+    while let Some(line) = reader.next_line() {
+        if line.trim() != "ITEM: TIMESTEP" {
             continue;
         }
-
-        // Read timestep value
-        i += 1;
-        if i >= n_lines {
+        if reader.rest().is_empty() {
             break;
         }
-        let ts: f64 = lines[i]
-            .trim()
-            .parse()
-            .map_err(|_| format!("Cannot parse timestep at line {}", i + 1))?;
-        timesteps.push(ts);
 
-        // ITEM: NUMBER OF ATOMS
-        i += 1;
-        if i >= n_lines || lines[i].trim() != "ITEM: NUMBER OF ATOMS" {
-            return Err(format!("Expected ITEM: NUMBER OF ATOMS at line {}", i + 1));
-        }
-        i += 1;
-        if i >= n_lines {
-            return Err("Unexpected end of file after NUMBER OF ATOMS".to_string());
-        }
-        let frame_n_atoms: usize = lines[i]
-            .trim()
-            .parse()
-            .map_err(|_| format!("Cannot parse number of atoms at line {}", i + 1))?;
-
-        // A later frame whose header is whole but whose atom lines run past
-        // the end of the file (a dump cut off mid-write) is dropped, as the
-        // index scan drops it. Its header is BOX BOUNDS + 3 rows + ATOMS.
-        let atoms_header = i + 5;
-        if n_frames > 0
-            && atoms_header < n_lines
-            && atoms_header.saturating_add(frame_n_atoms) >= n_lines
-        {
-            timesteps.pop();
-            warnings.push(format!(
-                "Dropped the last frame (frame {n_frames}): the file ends inside its atom lines"
-            ));
-            break;
-        }
+        // Whether to capture the per-atom `type` column this frame: frame 0
+        // (always, to seed the backfill) or any frame once the atom count has
+        // diverged (GCMC/deposition) — its new atoms need per-frame elements.
+        let frame = reader;
+        let read = read_frame_header(&mut reader).and_then(|header| {
+            let want_types = n_frames == 0 || varies_atoms || header.n_atoms != n_atoms;
+            let atoms = read_atom_block(&mut reader, &header, want_types, false)?;
+            Ok((header, atoms))
+        });
+        let (header, (positions, types, vectors, _scalars)) = match read {
+            // A later frame whose header is whole but whose atom lines run past
+            // the end of the file (a dump cut off mid-write) is dropped, as the
+            // index scan drops it.
+            Err(_) if n_frames > 0 && ends_in_atom_lines(frame) => {
+                warnings.push(format!(
+                    "Dropped the last frame (frame {n_frames}): the file ends inside its atom lines"
+                ));
+                break;
+            }
+            read => read?,
+        };
+        timesteps.push(header.timestep);
+        let frame_n_atoms = header.n_atoms;
+        let frame_box = header.box_matrix;
 
         if n_frames == 0 {
             n_atoms = frame_n_atoms;
@@ -898,58 +894,11 @@ pub fn parse_lammpstrj(text: &str) -> Result<LammpstrjData, String> {
             }
         }
 
-        // ITEM: BOX BOUNDS
-        i += 1;
-        if i >= n_lines {
-            return Err("Unexpected end of file before BOX BOUNDS".to_string());
-        }
-        let box_header = lines[i].trim();
-        if !box_header.starts_with("ITEM: BOX BOUNDS") {
-            return Err(format!("Expected ITEM: BOX BOUNDS at line {}", i + 1));
-        }
-        let is_triclinic = box_header.contains("xy xz yz");
-
-        // Read 3 lines of box bounds
-        let mut lo = [0.0f64; 3];
-        let mut hi = [0.0f64; 3];
-        let mut tilt = [0.0f64; 3]; // xy, xz, yz
-        for dim in 0..3 {
-            i += 1;
-            if i >= n_lines {
-                return Err("Unexpected end of file in BOX BOUNDS".to_string());
-            }
-            let parts: Vec<f64> = lines[i]
-                .split_whitespace()
-                .filter_map(|s| s.parse().ok())
-                .collect();
-            if is_triclinic {
-                if parts.len() < 3 {
-                    return Err(format!(
-                        "Expected 3 values for triclinic box at line {}",
-                        i + 1
-                    ));
-                }
-                lo[dim] = parts[0];
-                hi[dim] = parts[1];
-                tilt[dim] = parts[2];
-            } else {
-                if parts.len() < 2 {
-                    return Err(format!(
-                        "Expected 2 values for box bounds at line {}",
-                        i + 1
-                    ));
-                }
-                lo[dim] = parts[0];
-                hi[dim] = parts[1];
-            }
-        }
-
-        // Build this frame's box matrix. Frame 0 becomes the representative
-        // `box_matrix`; a per-frame side table is recorded only when it varies.
-        let (frame_box, frame_origin) = cell_from_bounds(lo, hi, is_triclinic.then_some(tilt));
+        // Frame 0's box becomes the representative `box_matrix`; a per-frame
+        // side table is recorded only when it varies.
         if box_matrix.is_none() {
             box_matrix = Some(frame_box);
-            box_origin = Some(frame_origin);
+            box_origin = Some(header.origin);
         }
         // Detect a per-frame cell change; backfill earlier frames with frame 0's
         // box the first time it diverges.
@@ -964,183 +913,17 @@ pub fn parse_lammpstrj(text: &str) -> Result<LammpstrjData, String> {
             per_frame_boxes.push(frame_box);
         }
 
-        // ITEM: ATOMS header
-        i += 1;
-        if i >= n_lines {
-            return Err("Unexpected end of file before ATOMS header".to_string());
-        }
-        let layout = parse_column_layout(lines[i])?;
-
         // On the first frame, initialise vector group tracking from the layout.
         if n_frames == 0 {
-            vec_group_names = layout.vector_groups.iter().map(|g| g.name).collect();
-            vec_group_frames = layout.vector_groups.iter().map(|_| Vec::new()).collect();
+            let groups = &header.layout.vector_groups;
+            vec_group_names = groups.iter().map(|g| g.name).collect();
+            vec_group_frames = groups.iter().map(|_| Vec::new()).collect();
         }
 
-        // Whether to capture the per-atom `type` column this frame: frame 0
-        // (always, to seed the backfill) or any frame once the atom count has
-        // diverged (GCMC/deposition) — its new atoms need per-frame elements.
-        let capture_types =
-            layout.type_col.is_some() && (n_frames == 0 || varies_atoms || varies_topology);
-
-        // Image flags only apply to wrapped/scaled coordinates; xu/yu/zu is
-        // already absolute.
-        let image_cols = match layout.coord_type {
-            CoordType::Unwrapped => None,
-            _ => layout.image_cols,
-        };
-
-        // Minimum column count for the mandatory id/x/y/z fields — constant for the
-        // whole frame, so compute it once instead of per atom line.
-        let mut max_col = [layout.id_col, layout.x_col, layout.y_col, layout.z_col]
-            .iter()
-            .copied()
-            .max()
-            .unwrap();
-        if capture_types {
-            max_col = max_col.max(layout.type_col.unwrap());
-        }
-        if let Some(ic) = &image_cols {
-            max_col = max_col.max(ic[0]).max(ic[1]).max(ic[2]);
-        }
-
-        // Resolve each layout vector group to its accumulation slot once per frame
-        // (was a linear name scan per atom per group).
-        let group_slots: Vec<Option<usize>> = layout
-            .vector_groups
-            .iter()
-            .map(|g| vec_group_names.iter().position(|&n| n == g.name))
-            .collect();
-
-        // Read atom lines — accumulate both positions and per-group vector data.
-        // The header's count is reserved only as far as the lines left can
-        // hold it (one atom per line); a larger count fails on the missing lines.
-        let cap = frame_n_atoms.min(n_lines.saturating_sub(i + 1));
-        // (id, x, y, z, type) — type is 0 when not captured this frame.
-        let mut atoms: Vec<(usize, f32, f32, f32, u8)> = Vec::with_capacity(cap);
-        // Track whether atom ids arrive already ascending so we can skip the sort.
-        let mut atoms_sorted = true;
-        let mut prev_id: usize = 0;
-        // Per-group unsorted vector buffer for this frame.
-        let mut frame_vec_atoms: Vec<Vec<(usize, f32, f32, f32)>> = layout
-            .vector_groups
-            .iter()
-            .map(|_| Vec::with_capacity(cap))
-            .collect();
-
-        for _ in 0..frame_n_atoms {
-            i += 1;
-            if i >= n_lines {
-                return Err("Unexpected end of file in atom data".to_string());
-            }
-            parts.clear();
-            parts.extend(lines[i].split_whitespace());
-            if parts.len() <= max_col {
-                return Err(format!(
-                    "Not enough columns at line {} (expected at least {}, got {})",
-                    i + 1,
-                    max_col + 1,
-                    parts.len()
-                ));
-            }
-
-            let id: usize = parts[layout.id_col]
-                .parse()
-                .map_err(|_| format!("Cannot parse atom id at line {}", i + 1))?;
-            let mut x: f32 = parts[layout.x_col]
-                .parse()
-                .map_err(|_| format!("Cannot parse x at line {}", i + 1))?;
-            let mut y: f32 = parts[layout.y_col]
-                .parse()
-                .map_err(|_| format!("Cannot parse y at line {}", i + 1))?;
-            let mut z: f32 = parts[layout.z_col]
-                .parse()
-                .map_err(|_| format!("Cannot parse z at line {}", i + 1))?;
-
-            // Convert scaled coordinates to Cartesian
-            if let CoordType::Scaled = layout.coord_type {
-                [x, y, z] = scaled_to_cartesian([x, y, z], &frame_box, &frame_origin);
-            }
-
-            // Decode the absolute position the file encodes as wrapped
-            // coordinate + image flags, using this frame's cell.
-            if let Some(ic) = &image_cols {
-                let img_x: f32 = parts[ic[0]]
-                    .parse()
-                    .map_err(|_| format!("Cannot parse image flag at line {}", i + 1))?;
-                let img_y: f32 = parts[ic[1]]
-                    .parse()
-                    .map_err(|_| format!("Cannot parse image flag at line {}", i + 1))?;
-                let img_z: f32 = parts[ic[2]]
-                    .parse()
-                    .map_err(|_| format!("Cannot parse image flag at line {}", i + 1))?;
-                let shift = image_shift([img_x, img_y, img_z], &frame_box);
-                x += shift[0];
-                y += shift[1];
-                z += shift[2];
-            }
-
-            let type_id: u8 = if capture_types {
-                parts[layout.type_col.unwrap()]
-                    .parse::<u32>()
-                    .map(|t| t.min(255) as u8)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-
-            if id < prev_id {
-                atoms_sorted = false;
-            }
-            prev_id = id;
-            atoms.push((id, x, y, z, type_id));
-
-            // Collect per-group vector values for this atom.
-            // Groups are indexed by their slot in frame_vec_atoms, which mirrors
-            // vec_group_names (initialised from the first frame). The slot was
-            // resolved once per frame (group_slots) to guard against column
-            // reordering in later frames without a per-atom name scan.
-            for (gi, group) in layout.vector_groups.iter().enumerate() {
-                if let Some(slot) = group_slots[gi] {
-                    let max_vcol = group.x_col.max(group.y_col).max(group.z_col);
-                    if parts.len() > max_vcol {
-                        let vx: f32 = match parts[group.x_col].parse() {
-                            Ok(v) => v,
-                            Err(_) => continue,
-                        };
-                        let vy: f32 = match parts[group.y_col].parse() {
-                            Ok(v) => v,
-                            Err(_) => continue,
-                        };
-                        let vz: f32 = match parts[group.z_col].parse() {
-                            Ok(v) => v,
-                            Err(_) => continue,
-                        };
-                        frame_vec_atoms[slot].push((id, vx, vy, vz));
-                    }
-                }
-            }
-        }
-
-        // Sort by atom id for consistent ordering (skip when already ascending).
-        // Stable-sort over unique ids, so skipping when sorted is behavior-identical.
-        if !atoms_sorted {
-            atoms.sort_by_key(|a| a.0);
-        }
-
-        // Flatten to [x0, y0, z0, x1, y1, z1, ...] straight into the flat buffer.
-        for (_, x, y, z, _) in &atoms {
-            frame_positions_flat.push(*x);
-            frame_positions_flat.push(*y);
-            frame_positions_flat.push(*z);
-        }
+        frame_positions_flat.extend_from_slice(&positions);
         let last_off = *atom_offsets.last().unwrap();
         atom_offsets.push(last_off + frame_n_atoms as u32);
 
-        // Frame 0's types seed the backfill; capture them once.
-        if n_frames == 0 && capture_types {
-            frame0_types = atoms.iter().map(|a| a.4).collect();
-        }
         // Record per-frame types once the topology (atom count) varies, backfilling
         // earlier frames with frame 0's types (same composition up to that point).
         if varies_atoms && !recording_types {
@@ -1148,9 +931,12 @@ pub fn parse_lammpstrj(text: &str) -> Result<LammpstrjData, String> {
             recording_types = true;
             varies_topology = true;
         }
-        if recording_types {
-            if capture_types {
-                per_frame_types.push(atoms.iter().map(|a| a.4).collect());
+        if n_frames == 0 {
+            // Frame 0's types seed the backfill.
+            frame0_types = types;
+        } else if recording_types {
+            if header.layout.type_col.is_some() {
+                per_frame_types.push(types);
             } else {
                 // Defensive: a later frame with no type column reuses frame 0's.
                 per_frame_types.push(frame0_types.clone());
@@ -1160,28 +946,18 @@ pub fn parse_lammpstrj(text: &str) -> Result<LammpstrjData, String> {
         let frame_idx = n_frames;
         n_frames += 1;
 
-        // Build a sorted, flat vector array for each group and append as a VectorFrame.
-        // Only emit a frame entry when all n_atoms parsed successfully. Vector atoms
-        // are collected in the same id order as `atoms`, so they share its sortedness.
-        for (slot, mut vatoms) in frame_vec_atoms.into_iter().enumerate() {
-            if vatoms.len() == frame_n_atoms {
-                if !atoms_sorted {
-                    vatoms.sort_by_key(|a| a.0);
-                }
-                let mut flat = Vec::with_capacity(frame_n_atoms * 3);
-                for (_, vx, vy, vz) in &vatoms {
-                    flat.push(*vx);
-                    flat.push(*vy);
-                    flat.push(*vz);
-                }
+        // Append each group's vectors as a VectorFrame of the first frame's group
+        // of that name, as a later frame may order its columns differently. Only
+        // emitted when all n_atoms have one.
+        for (group, vectors) in header.layout.vector_groups.iter().zip(vectors) {
+            let slot = vec_group_names.iter().position(|&n| n == group.name);
+            if let (Some(slot), true) = (slot, vectors.len() == frame_n_atoms * 3) {
                 vec_group_frames[slot].push(VectorFrame {
                     frame: frame_idx,
-                    vectors: flat,
+                    vectors,
                 });
             }
         }
-
-        i += 1;
     }
 
     if n_frames == 0 {
@@ -1272,9 +1048,7 @@ pub fn parse_lammpstrj(text: &str) -> Result<LammpstrjData, String> {
 /// parsers do; a uniform dump keeps `hetero: None`. Extra numeric per-atom dump
 /// columns (q, mol, computes, …) surface as frame-synced `scalar_channels`.
 pub fn parse_lammpstrj_structure(text: &str) -> Result<ParsedStructure, String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let n_lines = lines.len();
-    if n_lines == 0 {
+    if text.is_empty() {
         return Err("Empty file".to_string());
     }
 
@@ -1300,15 +1074,21 @@ pub fn parse_lammpstrj_structure(text: &str) -> Result<ParsedStructure, String> 
     let mut scalar_frames: Vec<Vec<ScalarFrame>> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    let mut i = 0usize;
-    while i < n_lines {
-        if lines[i].trim() != "ITEM: TIMESTEP" {
-            i += 1;
+    let mut reader = TextReader::new(text);
+    while let Some(line) = reader.next_line() {
+        if line.trim() != "ITEM: TIMESTEP" {
             continue;
         }
-        let header = read_frame_header(&lines, i)?;
+        let header = read_frame_header(&mut reader)?;
         let frame_atoms = header.n_atoms;
-        if frame_idx > 0 && header.atoms_start.saturating_add(frame_atoms) > n_lines {
+        let frame_box = header.box_matrix;
+        let atom_lines = reader;
+        // want_types=true so the `type` column (when present) becomes the
+        // per-atom element proxy; want_scalars=true so extra numeric columns
+        // become scalar channels. read_atom_block already applies scaled-coord
+        // conversion, image-flag decoding, and id-sorting.
+        let block = read_atom_block(&mut reader, &header, true, true);
+        if frame_idx > 0 && block.is_err() && !atom_lines.has_lines(frame_atoms) {
             // A later frame cut off inside its atom lines: drop it (as the
             // trajectory lane and the index do) and say so.
             warnings.push(format!(
@@ -1316,13 +1096,7 @@ pub fn parse_lammpstrj_structure(text: &str) -> Result<ParsedStructure, String> 
             ));
             break;
         }
-        let frame_box = header.box_matrix;
-        // want_types=true so the `type` column (when present) becomes the
-        // per-atom element proxy; want_scalars=true so extra numeric columns
-        // become scalar channels. read_atom_block already applies scaled-coord
-        // conversion, image-flag decoding, and id-sorting.
-        let (frame_positions, frame_types, _vectors, frame_scalars, next) =
-            read_atom_block(&lines, &header, frame_atoms, true, true)?;
+        let (frame_positions, frame_types, _vectors, frame_scalars) = block?;
         // A dump without a `type` column yields empty types → all element 0.
         let frame_elements: Vec<u8> = if frame_types.len() == frame_atoms {
             frame_types
@@ -1375,7 +1149,6 @@ pub fn parse_lammpstrj_structure(text: &str) -> Result<ParsedStructure, String> 
         }
 
         frame_idx += 1;
-        i = next;
     }
 
     if frame_idx == 0 {
@@ -1771,6 +1544,108 @@ mod tests {
         assert!((ch.frames[0].vectors[2] - 0.3).abs() < 1e-4);
         // Frame 1, atom 1
         assert!((ch.frames[1].vectors[0] - 0.11).abs() < 1e-4);
+    }
+
+    /// One dump frame with a 10 Å box and the given columns and atom lines.
+    fn frame(columns: &str, atoms: &[&str]) -> String {
+        let mut text = format!(
+            "ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n{}\n",
+            atoms.len()
+        );
+        text += "ITEM: BOX BOUNDS pp pp pp\n0 10\n0 10\n0 10\n";
+        text += &format!("ITEM: ATOMS {columns}\n{}\n", atoms.join("\n"));
+        text
+    }
+
+    #[test]
+    fn every_channel_is_sorted_by_atom_id() {
+        let columns = "id type q x y z vx vy vz";
+        let text = frame(
+            columns,
+            &[
+                "3 7 .3 3 3 3 .1 .2 .3",
+                "1 5 .1 1 1 1 .4 .5 .6",
+                "2 6 .2 2 2 2 .7 .8 .9",
+            ],
+        );
+        let velocities = [0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.1, 0.2, 0.3];
+        let s = parse_lammpstrj_structure(&text).unwrap();
+        assert_eq!(s.positions, [1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0]);
+        assert_eq!(s.elements, [5, 6, 7]);
+        assert_eq!(s.scalar_channels[0].frames[0].values, [0.1, 0.2, 0.3]);
+        let t = parse_lammpstrj(&text).unwrap();
+        assert_eq!(t.frame_positions_flat, s.positions);
+        assert_eq!(t.vector_channels[0].frames[0].vectors, velocities);
+        let f = decode_frame_at(&text, 0, 3).unwrap();
+        assert_eq!(
+            (f.positions, &f.vectors[0][..]),
+            (s.positions, &velocities[..])
+        );
+    }
+
+    #[test]
+    fn atoms_are_ordered_by_id_with_or_without_gaps() {
+        let shuffled: Vec<usize> = (0..1000).map(|i| 5 + i * 387 % 1000).collect();
+        let missing: Vec<usize> = shuffled.iter().map(|id| id * 2).collect();
+        let repeated: Vec<usize> = shuffled.iter().map(|id| id / 2).collect();
+        for ids in [shuffled, missing, repeated, vec![usize::MAX, 0], vec![]] {
+            let mut want: Vec<usize> = (0..ids.len()).collect();
+            want.sort_by_key(|&atom| ids[atom]);
+            assert_eq!(order_by_id(&ids), want);
+        }
+    }
+
+    #[test]
+    fn a_bad_atom_line_is_named_with_what_is_wrong() {
+        let columns = "id type x y z ix iy iz vx vy vz q";
+        let good = "1 1 1 1 1 0 0 0 1 1 1 1";
+        for (bad, want) in [
+            (
+                "2 1 1 1 1 0 0",
+                "Not enough columns at line 11 (expected at least 8, got 7)",
+            ),
+            ("a 1 b 1 1 0 0 0", "Cannot parse atom id at line 11"),
+            ("2 1 b c 1 0 0 0", "Cannot parse x at line 11"),
+            ("2 1 1 b c 0 0 0", "Cannot parse y at line 11"),
+            ("2 1 1 1 b c 0 0", "Cannot parse z at line 11"),
+            ("2 1 1 1 1 0 b 0", "Cannot parse image flag at line 11"),
+        ] {
+            let text = frame(columns, &[good, bad]);
+            assert_eq!(parse_lammpstrj(&text).err().unwrap(), want, "{bad}");
+            assert_eq!(
+                parse_lammpstrj_structure(&text).err().unwrap(),
+                want,
+                "{bad}"
+            );
+            assert_eq!(decode_frame_at(&text, 0, 2).err().unwrap(), want, "{bad}");
+        }
+        // The columns no atom needs may be missing or hold no number: the frame
+        // then goes without them.
+        for bad in ["2 1 1 1 1 0 0 0 1 1", "2 a 1 1 1 0 0 0 1 1 b c"] {
+            let text = frame(columns, &[good, bad]);
+            assert!(parse_lammpstrj(&text).unwrap().vector_channels.is_empty());
+            let s = parse_lammpstrj_structure(&text).unwrap();
+            assert_eq!(s.n_atoms, 2);
+            assert!(s.scalar_channels.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_later_frame_may_have_other_vector_columns() {
+        let both = frame("id x y z vx vy vz fx fy fz", &["1 1 1 1 1 2 3 4 5 6"]);
+        let swapped = frame("id x y z fx fy fz vx vy vz", &["1 1 1 1 7 8 9 1 2 3"]);
+        let force_only = frame("id x y z fx fy fz", &["1 1 1 1 4 5 6"]);
+        let vectors = |data: &LammpstrjData, k: usize, frame: usize| {
+            data.vector_channels[k].frames[frame].vectors.clone()
+        };
+        let data = parse_lammpstrj(&[&both[..], &swapped].concat()).unwrap();
+        assert_eq!(vectors(&data, 0, 1), [1.0, 2.0, 3.0]);
+        assert_eq!(vectors(&data, 1, 1), [7.0, 8.0, 9.0]);
+        // The velocities, which the second frame lacks, are left out.
+        let data = parse_lammpstrj(&[&both[..], &force_only].concat()).unwrap();
+        assert_eq!(data.vector_channels.len(), 1);
+        assert_eq!(data.vector_channels[0].name, "force");
+        assert_eq!(vectors(&data, 0, 1), [4.0, 5.0, 6.0]);
     }
 
     #[test]
