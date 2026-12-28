@@ -1,6 +1,8 @@
 /**
  * Custom hook for WebSocket connection to the megane backend.
- * Handles connection lifecycle, message routing, and frame tracking.
+ * Handles connection lifecycle and message routing. Frames go to the streaming
+ * node's frame provider, from which the playback store takes them; the hook
+ * keeps none of them in its state, since most arrive ahead of the playhead.
  * Bonds, labels and vectors are configured by the pipeline's nodes, which read
  * the streamed snapshot through the streaming node's data.
  */
@@ -18,17 +20,12 @@ import {
   MSG_FRAME,
   MSG_METADATA,
 } from "../protocol/protocol";
-import type { Snapshot, Frame, TrajectoryMeta, TrajectorySource } from "../types";
+import type { Snapshot, TrajectoryMeta, TrajectorySource } from "../types";
 
 export interface MeganeWebSocketState {
   snapshot: Snapshot | null;
-  frame: Frame | null;
   meta: TrajectoryMeta | null;
   connected: boolean;
-  currentFrame: number;
-  setCurrentFrame: (frame: number) => void;
-  currentFrameRef: React.MutableRefObject<number>;
-  clientRef: React.MutableRefObject<WebSocketClient | null>;
   trajectorySource: TrajectorySource;
   setTrajectorySource: (source: TrajectorySource) => void;
   hasStructureFrames: boolean;
@@ -40,14 +37,10 @@ export function useMeganeWebSocket(url: string | null): MeganeWebSocketState {
   const pipelineApi = usePipelineStoreApi();
 
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
-  const [frame, setFrame] = useState<Frame | null>(null);
   const [meta, setMeta] = useState<TrajectoryMeta | null>(null);
   const [connected, setConnected] = useState(false);
-  const [currentFrame, setCurrentFrame] = useState(0);
   const [trajectorySource, setTrajectorySourceState] = useState<TrajectorySource>("file");
 
-  const clientRef = useRef<WebSocketClient | null>(null);
-  const currentFrameRef = useRef(0);
   const baseSnapshotRef = useRef<Snapshot | null>(null);
 
   const streamProviderRef = useRef<StreamFrameProvider | null>(null);
@@ -86,12 +79,7 @@ export function useMeganeWebSocket(url: string | null): MeganeWebSocketState {
             });
           }
         } else if (msgType === MSG_FRAME) {
-          const decoded = decodeFrame(data);
-          setFrame(decoded);
-          setCurrentFrame(decoded.frameId);
-          currentFrameRef.current = decoded.frameId;
-          // Forward frame to stream provider for caching + playback store
-          streamProvider?.receiveFrame(decoded);
+          streamProvider?.receiveFrame(decodeFrame(data));
         } else if (msgType === MSG_METADATA) {
           const decoded = decodeMetadata(data);
           setMeta(decoded);
@@ -126,7 +114,6 @@ export function useMeganeWebSocket(url: string | null): MeganeWebSocketState {
     );
 
     client.connect();
-    clientRef.current = client;
 
     return () => {
       client.disconnect();
@@ -150,13 +137,8 @@ export function useMeganeWebSocket(url: string | null): MeganeWebSocketState {
 
   return {
     snapshot,
-    frame,
     meta,
     connected,
-    currentFrame,
-    setCurrentFrame,
-    currentFrameRef,
-    clientRef,
     trajectorySource,
     setTrajectorySource,
     hasStructureFrames: false,

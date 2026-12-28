@@ -18,14 +18,7 @@ vi.mock("@/hooks/useMeganeLocal", () => ({
   useMeganeLocal: () => localMock,
 }));
 vi.mock("@/hooks/useMeganeWebSocket", () => ({
-  useMeganeWebSocket: () => ({
-    snapshot: null,
-    frame: null,
-    meta: null,
-    currentFrame: 0,
-    currentFrameRef: { current: 0 },
-    clientRef: { current: null },
-  }),
+  useMeganeWebSocket: () => ({ snapshot: null, meta: null }),
 }));
 
 import { useDataSource } from "@/hooks/useDataSource";
@@ -57,5 +50,16 @@ describe("useDataSource.uploadStructure", () => {
     expect(localMock.loadFile).toHaveBeenCalledTimes(1);
     expect(localMock.loadFile).toHaveBeenCalledWith(file);
     expect(localMock.applyStructureResult).not.toHaveBeenCalled();
+  });
+});
+
+describe("useDataSource.seekFrame", () => {
+  it("moves the local source, and leaves a streamed frame to the playback store", () => {
+    localMock.seekFrame.mockClear();
+    renderHook(() => useDataSource("local")).result.current.seekFrame(3);
+    expect(localMock.seekFrame).toHaveBeenCalledExactlyOnceWith(3);
+    localMock.seekFrame.mockClear();
+    renderHook(() => useDataSource("streaming")).result.current.seekFrame(3);
+    expect(localMock.seekFrame).not.toHaveBeenCalled();
   });
 });

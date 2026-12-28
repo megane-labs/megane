@@ -7,15 +7,12 @@
 import { useCallback } from "react";
 import { useMeganeWebSocket } from "./useMeganeWebSocket";
 import { useMeganeLocal, type MeganeLocalState } from "./useMeganeLocal";
-import type { DataMode, Snapshot, Frame, TrajectoryMeta } from "../types";
+import type { DataMode, Snapshot, TrajectoryMeta } from "../types";
 import type { StructureParseResult } from "../parsers/structure";
 
 export interface DataSource {
   snapshot: Snapshot | null;
-  frame: Frame | null;
   meta: TrajectoryMeta | null;
-  currentFrame: number;
-  currentFrameRef: React.MutableRefObject<number>;
 
   seekFrame: (frameIdx: number) => void;
   uploadStructure: (file: File, preParsed?: StructureParseResult) => void;
@@ -40,21 +37,16 @@ export function useDataSource(mode: DataMode): DataSource {
   const local = useMeganeLocal();
 
   const snapshot = mode === "streaming" ? ws.snapshot : local.snapshot;
-  const frame = mode === "streaming" ? ws.frame : local.frame;
   const meta = mode === "streaming" ? ws.meta : local.meta;
-  const currentFrame = mode === "streaming" ? ws.currentFrame : local.currentFrame;
-  const currentFrameRef = mode === "streaming" ? ws.currentFrameRef : local.currentFrameRef;
 
   const seekFrame = useCallback(
     (frameIdx: number) => {
-      if (mode === "streaming") {
-        ws.currentFrameRef.current = frameIdx;
-        ws.clientRef.current?.send({ type: "request_frame", frame: frameIdx });
-      } else {
+      // A streamed frame is asked for by the playback store's frame provider.
+      if (mode === "local") {
         local.seekFrame(frameIdx);
       }
     },
-    [mode, ws.currentFrameRef, ws.clientRef, local.seekFrame],
+    [mode, local.seekFrame],
   );
 
   const uploadStructure = useCallback(
@@ -84,10 +76,7 @@ export function useDataSource(mode: DataMode): DataSource {
 
   return {
     snapshot,
-    frame,
     meta,
-    currentFrame,
-    currentFrameRef,
     seekFrame,
     uploadStructure,
     uploadTrajectory,
