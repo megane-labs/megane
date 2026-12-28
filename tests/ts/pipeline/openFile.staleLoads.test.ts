@@ -130,13 +130,38 @@ describe("structure loads finishing out of order", () => {
 
     await expect(openBig).resolves.toBeUndefined();
     expect(fileNameOf(store, loaderIds(store)[0])).toBe("small.xyz");
+    expect(store.getState().nodeParseErrors).toEqual({});
   });
 
-  it("still reports the failure of the latest load", async () => {
+  it("still reports the failure of the latest load, on its node too", async () => {
     mockParseStructureFile.mockRejectedValueOnce(new Error("malformed"));
     await expect(store.getState().openFile(new File(["x"], "bad.pdb"))).rejects.toThrow(
       "malformed",
     );
+    const [loader] = loaderIds(store);
+    expect(store.getState().nodeErrors[loader]).toEqual([
+      { message: "Failed to parse file: malformed", severity: "error" },
+    ]);
+
+    mockParseStructureFile.mockResolvedValueOnce(structure(5));
+    await store.getState().openFile(new File(["x"], "good.pdb"));
+    expect(store.getState().nodeErrors[loader]).toBeUndefined();
+  });
+
+  it("reports a failure on the node that was to hold the file, if it is still there", async () => {
+    const second = store.getState().addNode("load_structure");
+    const open = () =>
+      store.getState().openFile(new File(["x"], "bad.pdb"), { targetNodeId: second });
+    mockParseStructureFile.mockRejectedValue("malformed");
+    await expect(open()).rejects.toBe("malformed");
+    expect(store.getState().nodeParseErrors).toEqual({
+      [second]: "Failed to parse file: malformed",
+    });
+
+    const opening = open();
+    store.getState().removeNode(second);
+    await expect(opening).rejects.toBe("malformed");
+    expect(store.getState().nodeParseErrors).toEqual({});
   });
 
   it("lets loads into different loader nodes both land", async () => {
@@ -200,5 +225,6 @@ describe("trajectory loads finishing out of order", () => {
 
     await expect(openSlow).resolves.toBeUndefined();
     expect(trajectoryFileName(store)).toBe("short.xtc");
+    expect(store.getState().nodeParseErrors).toEqual({});
   });
 });

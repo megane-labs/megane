@@ -459,19 +459,37 @@ export interface FileLoad {
   done: Promise<void>;
 }
 
+/** Say on the loader `nodeId`, if it is still there, why its file cannot be read. */
+export function showLoadError(
+  api: StoreApi<PipelineStore>,
+  nodeId: string | null,
+  err: unknown,
+): void {
+  const state = api.getState();
+  const node = state.nodes.find((n) => n.id === nodeId);
+  const message = err instanceof Error ? err.message : String(err);
+  if (node) state.setNodeParseError(node.id, `Failed to parse file: ${message}`);
+}
+
 /**
  * Start `load`, which calls the function it is given once the first frame is
- * up. A load that something newer replaced just ends, even if it failed: what
- * counts is then the newer one's result.
+ * up. If it fails, the node that `loaderId` then gives says why. A load that
+ * something newer replaced just ends, even if it failed: what counts is then
+ * the newer one's result.
  */
 function startLoad(
+  api: StoreApi<PipelineStore>,
+  loaderId: () => string | null,
   isCurrent: () => boolean,
   load: (onShown: () => void) => Promise<void>,
 ): FileLoad {
+  api.getState().clearNodeParseError(loaderId() ?? "");
   let onShown!: () => void;
   const firstFrame = new Promise<void>((resolve) => (onShown = resolve));
   const done = load(onShown).catch((err: unknown) => {
-    if (isCurrent()) throw err;
+    if (!isCurrent()) return;
+    showLoadError(api, loaderId(), err);
+    throw err;
   });
   const shown = Promise.race([firstFrame, done]);
   // A caller that waits for one of them leaves the other's failure unhandled.
@@ -508,8 +526,9 @@ export function loadStructure(
   let shown: Snapshot | null = null;
   let playing: unknown = null;
   const isCurrent = () => isLatest() && (shown === null || firstStructure(api) === shown);
+  const target = () => (shown ? null : opts.targetNodeId) ?? findNodeId(api, "load_structure");
 
-  return startLoad(isCurrent, (onShown) =>
+  return startLoad(api, target, isCurrent, (onShown) =>
     loadStructureFile(source, {
       isCurrent,
       bondParams: distanceBondParams(api.getState().nodes),
@@ -571,8 +590,8 @@ export function loadTrajectory(
       `Cannot open ${file.name}: load a structure file first. Trajectory files require a structure to know the atom count and identities.`,
     );
   }
-  const nodeId = opts.targetNodeId ?? findNodeId(api, "load_trajectory");
-  const isLatest = beginLoad(api, `trajectory:${nodeId ?? ""}`);
+  const target = () => opts.targetNodeId ?? findNodeId(api, "load_trajectory");
+  const isLatest = beginLoad(api, `trajectory:${target() ?? ""}`);
   let frame0: Frame[] | null = null;
   // The frames are read against `structure`; one opened meanwhile may have
   // other atoms. Once frame 0 is attached, the pipeline drops it with the
@@ -581,7 +600,7 @@ export function loadTrajectory(
     isLatest() &&
     (frame0 ? api.getState().fileFrames === frame0 : firstStructure(api) === structure);
 
-  return startLoad(isCurrent, (onShown) => {
+  return startLoad(api, target, isCurrent, (onShown) => {
     const attach = (
       setFrames: (state: PipelineStore) => void,
       meta: TrajectoryMeta | null,
@@ -590,7 +609,7 @@ export function loadTrajectory(
       const state = api.getState();
       state.batch(() => {
         setFrames(state);
-        const trajNodeId = opts.targetNodeId ?? findNodeId(api, "load_trajectory");
+        const trajNodeId = target();
         if (trajNodeId) {
           state.updateNodeParams(trajNodeId, {
             fileName: file.name,

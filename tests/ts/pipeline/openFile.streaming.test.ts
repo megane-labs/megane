@@ -376,7 +376,7 @@ describe("openFile with a large structure file", () => {
     expect(params("load_structure").hasTrajectory).toBe(true);
   });
 
-  it("tells a host when the first frame is up, and swallows a failure nobody waits for", async () => {
+  it("tells a host when the first frame is up, and the node of a failure after it", async () => {
     const seen: string[] = [];
     parsers.parseStructurePrefix.mockResolvedValue(structure(3));
     const index = deferred<unknown>();
@@ -391,12 +391,16 @@ describe("openFile with a large structure file", () => {
     expect(seen).toEqual(["shown 3 in true"]);
     index.reject(new Error("cannot parse atom count at line 9"));
     await expect(load.done).rejects.toThrow("line 9");
+    expect(state().nodeParseErrors).toEqual({
+      [node("load_structure").id]: "Failed to parse file: cannot parse atom count at line 9",
+    });
 
     parsers.indexStructureLazy.mockResolvedValue(structureIndex(2, 4));
     await loadStructure(store, large("run.xyz"), {
       onStreaming: (meta) => seen.push(`streaming ${meta.nFrames}`),
     }).done;
     expect(seen.at(-1)).toBe("streaming 5");
+    expect(state().nodeParseErrors).toEqual({});
   });
 });
 
@@ -496,6 +500,9 @@ describe("openFile with a large trajectory", () => {
     parsers.indexTrajectoryLazy.mockRejectedValue(new Error("XTC atom count (5) does not match"));
     await expect(state().openFile(large("run.xtc"))).rejects.toThrow("XTC atom count (5)");
     expect(parsers.parseTrajectoryByName).not.toHaveBeenCalled();
+    expect(state().nodeParseErrors).toEqual({
+      [node("load_trajectory").id]: "Failed to parse file: XTC atom count (5) does not match",
+    });
   });
 
   it("goes with the structure it does not fit, and stays with one it does", async () => {

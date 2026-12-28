@@ -14,7 +14,7 @@ import { loadVectorFileData } from "../logic/vectorSourceLogic";
 import { parseStructureFile } from "../parsers/structure";
 import { mayHaveMoreFrames } from "../parsers/frameSniff";
 import type { StructureParseResult } from "../parsers/structure";
-import { applyStructureToPipeline, beginStructureLoad } from "../pipeline/openFile";
+import { applyStructureToPipeline, beginStructureLoad, showLoadError } from "../pipeline/openFile";
 import { lazyStructureKind } from "../pipeline/streamingLoad";
 import type { Snapshot } from "../types";
 import type {
@@ -38,7 +38,6 @@ export function useNodeLoadHandlers({
   onUploadStructure,
   onUploadTrajectory,
 }: UseNodeLoadHandlersOptions): MutableRefObject<string | null> {
-  const setNodeParseError = useScopedPipelineStore((s) => s.setNodeParseError);
   const clearNodeParseError = useScopedPipelineStore((s) => s.clearNodeParseError);
   const setFileVectors = useScopedPipelineStore((s) => s.setFileVectors);
   const pipelineNodes = useScopedPipelineStore((s) => s.nodes);
@@ -64,8 +63,7 @@ export function useNodeLoadHandlers({
 
       // A large multi-frame file whose frames can stream: the host loads it,
       // through the same `loadStructure` that `openFile` uses, which streams
-      // only into the primary node. Any other file is parsed here, where a
-      // failure is shown on the node, as is an unreadable file's.
+      // only into the primary node. Any other file is parsed here.
       const lazyKind = isPrimary ? lazyStructureKind(file.name, file.size) : null;
       if (lazyKind) {
         mayHaveMoreFrames(file, lazyKind).then(
@@ -77,9 +75,7 @@ export function useNodeLoadHandlers({
       }
 
       function streamIt() {
-        if (!isLatest()) return;
-        clearNodeParseError(nodeId);
-        onUploadStructure(file);
+        if (isLatest()) onUploadStructure(file);
       }
 
       function parseEagerly() {
@@ -98,9 +94,7 @@ export function useNodeLoadHandlers({
             }
           })
           .catch((err: unknown) => {
-            if (!isLatest()) return;
-            const message = err instanceof Error ? err.message : String(err);
-            setNodeParseError(nodeId, `Failed to parse file: ${message}`);
+            if (isLatest()) showLoadError(pipelineApi, nodeId, err);
           });
       }
     };
@@ -110,14 +104,7 @@ export function useNodeLoadHandlers({
       // otherwise has the first cleanup clear the second registration.
       if (loadHandlers.structure === handler) loadHandlers.setStructure(null);
     };
-  }, [
-    onUploadStructure,
-    setNodeParseError,
-    clearNodeParseError,
-    setFileVectors,
-    pipelineApi,
-    loadHandlers,
-  ]);
+  }, [onUploadStructure, clearNodeParseError, setFileVectors, pipelineApi, loadHandlers]);
 
   // Wire up trajectory load handler
   useEffect(() => {
