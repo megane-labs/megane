@@ -94,10 +94,11 @@
  */
 
 import { createServer } from "http";
-import { createReadStream, existsSync, readFileSync, readdirSync, statSync } from "fs";
+import { createReadStream, existsSync, readFileSync, statSync } from "fs";
 import { basename, dirname, extname, join, normalize, resolve } from "path";
 import { gzipSync } from "zlib";
 import { REPO_ROOT, getChromium } from "../tests/e2e/utils/playwright.mjs";
+import { pssKb, readProcTree } from "../tests/e2e/utils/processMemory.mjs";
 
 // ---- CLI ----
 
@@ -225,35 +226,6 @@ function startStaticServer(dir, counter) {
 }
 
 // ---- /proc process-tree memory (Linux) ----
-
-function readProcTree(rootPid) {
-  const parent = new Map();
-  for (const name of readdirSync("/proc")) {
-    if (!/^\d+$/.test(name)) continue;
-    try {
-      const stat = readFileSync(`/proc/${name}/stat`, "utf8");
-      // Field 4 (ppid) follows the parenthesised command name, which may hold spaces.
-      const after = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      parent.set(Number(name), Number(after[1]));
-    } catch {
-      /* process exited */
-    }
-  }
-  const tree = [rootPid];
-  for (let i = 0; i < tree.length; i++) {
-    for (const [pid, ppid] of parent) if (ppid === tree[i]) tree.push(pid);
-  }
-  return tree;
-}
-
-function pssKb(pid) {
-  try {
-    const m = /^Pss:\s+(\d+) kB/m.exec(readFileSync(`/proc/${pid}/smaps_rollup`, "utf8"));
-    return m ? Number(m[1]) : 0;
-  } catch {
-    return 0;
-  }
-}
 
 function processType(pid) {
   try {
@@ -404,7 +376,12 @@ async function measureOnce(build) {
     });
     if (!opts.draw) {
       await context.addInitScript(() => {
-        const calls = ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced"];
+        const calls = [
+          "drawArrays",
+          "drawElements",
+          "drawArraysInstanced",
+          "drawElementsInstanced",
+        ];
         for (const call of calls) WebGL2RenderingContext.prototype[call] = () => {};
       });
     }

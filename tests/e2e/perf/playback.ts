@@ -3,7 +3,7 @@
  * `serve-playback.perf.ts`) share: a proxy that adds network latency, a page
  * whose draw calls cost nothing, and the measurement of one play.
  */
-import type { BrowserContext, Page } from "playwright/test";
+import type { BrowserContext, Frame, Page } from "playwright/test";
 import { writeFileSync } from "fs";
 import { connect, createServer, type Server, type Socket } from "net";
 
@@ -29,29 +29,40 @@ export function startDelayProxy(port: number, target: number, delayMs: number): 
 }
 
 /**
- * Record when each frame is drawn, and turn the draw calls into no-ops
- * (uploads still happen): headless Chromium draws WebGL in software, which a
- * real GPU would take off the CPU, so the numbers show what megane and its
- * host cost.
+ * Turn the draw calls of a page into no-ops (uploads still happen): headless
+ * Chromium draws WebGL in software, which a real GPU would take off the CPU, so
+ * the numbers show what megane and its host cost. Runs in the page.
  */
-export function measureWithoutDrawing(context: BrowserContext): Promise<void> {
-  return context.addInitScript(() => {
-    (globalThis as { __MEGANE_PERF__?: boolean }).__MEGANE_PERF__ = true;
-    const gl = WebGL2RenderingContext.prototype as unknown as Record<string, () => void>;
-    for (const call of [
-      "drawArrays",
-      "drawElements",
-      "drawArraysInstanced",
-      "drawElementsInstanced",
-    ]) {
-      gl[call] = () => {};
-    }
-  });
+export function stopDrawing(): void {
+  const gl = WebGL2RenderingContext.prototype as unknown as Record<string, () => void>;
+  for (const call of [
+    "drawArrays",
+    "drawElements",
+    "drawArraysInstanced",
+    "drawElementsInstanced",
+  ]) {
+    gl[call] = () => {};
+  }
 }
 
-/** Choose the playback rate, and let the page settle before it is measured. */
-export async function selectFps(page: Page, fps: number): Promise<void> {
-  await page.getByTestId("playback-fps").first().selectOption(String(fps));
+/** Record when each frame is drawn, without drawing them (see `stopDrawing`). */
+export async function measureWithoutDrawing(context: BrowserContext): Promise<void> {
+  await context.addInitScript(() => {
+    (globalThis as { __MEGANE_PERF__?: boolean }).__MEGANE_PERF__ = true;
+  });
+  await context.addInitScript(stopDrawing);
+}
+
+/**
+ * Choose the playback rate, and let the page settle before it is measured.
+ * `scope` is the frame the viewer is in, if it is not the page itself.
+ */
+export async function selectFps(
+  page: Page,
+  fps: number,
+  scope: Page | Frame = page,
+): Promise<void> {
+  await scope.getByTestId("playback-fps").first().selectOption(String(fps));
   await page.waitForTimeout(1000);
 }
 
@@ -71,14 +82,15 @@ export async function measurePlay(
   page: Page,
   playMs: number,
   profile = "",
+  scope: Page | Frame = page,
 ): Promise<PlaybackSample> {
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("Performance.enable");
   const taskSeconds = async () =>
     (await cdp.send("Performance.getMetrics")).metrics.find((m) => m.name === "TaskDuration")
       ?.value ?? 0;
-  const toggle = page.getByTestId("playback-toggle").first();
-  const t0 = await page.evaluate(() => performance.now());
+  const toggle = scope.getByTestId("playback-toggle").first();
+  const t0 = await scope.evaluate(() => performance.now());
   const task0 = await taskSeconds();
   if (profile) {
     await cdp.send("Profiler.enable");
@@ -90,9 +102,9 @@ export async function measurePlay(
     writeFileSync(profile, JSON.stringify((await cdp.send("Profiler.stop")).profile));
   }
   await toggle.click();
-  const t1 = await page.evaluate(() => performance.now());
+  const t1 = await scope.evaluate(() => performance.now());
   const task1 = await taskSeconds();
-  const drawn = await page.evaluate(
+  const drawn = await scope.evaluate(
     () => (window as { __meganeFrameTimes?: number[] }).__meganeFrameTimes ?? [],
   );
   await cdp.detach();
