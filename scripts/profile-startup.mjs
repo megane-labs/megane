@@ -44,10 +44,16 @@
  * and the longest single main-thread task; the memory figures are then taken
  * with that file loaded.
  *
- * While a `--file` or `--traj` is being opened, the renderer and whole-tree PSS
- * are also sampled every 50 ms (Linux only) and the peaks reported: a parse
- * holds transient copies of the file that are gone by the time the settled
- * memory is read.
+ * With `--open <path>` in place of `--file`, the file goes to the pipeline
+ * store's `openFile`, as one dropped on the page does: a `.megane.json` takes
+ * the files its nodes name along, from its own folder, and any structure file
+ * can be opened that way too. The run then also records when all of it is in
+ * place (fileFramesMs).
+ *
+ * While a `--file`, `--open` or `--traj` is being opened, the renderer and
+ * whole-tree PSS are also sampled every 50 ms (Linux only) and the peaks
+ * reported: a parse holds transient copies of the file that are gone by the
+ * time the settled memory is read.
  *
  * Runs are interleaved across the labelled builds (A, B, A, B, ...) so drift in
  * the machine's load affects every build equally, and the medians are printed
@@ -65,9 +71,10 @@
  *   --no-gzip       serve uncompressed (default gzips text + wasm, like a CDN)
  *   --path P        page path to open (default "/?test=1")
  *   --file F        after startup, open F via the Load Structure node
+ *   --open F        after startup, open F via the store's openFile
  *   --traj F        then open trajectory F via the Load Trajectory node
  *   --scrub N       then show every trajectory frame in order, N passes (with
- *                   --file and no --traj: the frames of a multi-frame file,
+ *                   --file / --open and no --traj: the frames of that file,
  *                   after timing how long they take to become playable)
  *   --play FPS      then play the trajectory at FPS frames per second
  *   --play-ms MS    how long to play it (default 5000)
@@ -88,7 +95,7 @@
 
 import { createServer } from "http";
 import { createReadStream, existsSync, readFileSync, readdirSync, statSync } from "fs";
-import { extname, join, normalize, resolve } from "path";
+import { basename, dirname, extname, join, normalize, resolve } from "path";
 import { gzipSync } from "zlib";
 import { REPO_ROOT, getChromium } from "../tests/e2e/utils/playwright.mjs";
 
@@ -102,6 +109,7 @@ const opts = {
   gzip: true,
   path: "/?test=1",
   file: null,
+  open: null,
   dpr: 1,
   settle: 1500,
   idle: 0,
@@ -120,6 +128,7 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === "--no-gzip") opts.gzip = false;
   else if (a === "--path") opts.path = argv[++i];
   else if (a === "--file") opts.file = resolve(argv[++i]);
+  else if (a === "--open") opts.open = resolve(argv[++i]);
   else if (a === "--dpr") opts.dpr = Number(argv[++i]);
   else if (a === "--settle") opts.settle = Number(argv[++i]);
   else if (a === "--idle") opts.idle = Number(argv[++i]);
@@ -438,7 +447,7 @@ async function measureOnce(build) {
       .then((h) => h.jsonValue())
       .catch(() => null);
 
-    const file = opts.file ? await openFile(page) : null;
+    const file = opts.file || opts.open ? await openFile(page) : null;
     const traj = opts.traj ? await openTrajectory(page) : null;
     const play = opts.play > 0 ? await measurePlayback(page, cdp) : null;
 
@@ -480,31 +489,59 @@ async function measureOnce(build) {
   }
 }
 
+/** The files beside a `.megane.json` that its nodes name. */
+function companionPaths(path) {
+  if (!path.endsWith(".megane.json")) return [];
+  const params = JSON.parse(readFileSync(path, "utf8")).nodes.flatMap((n) => Object.values(n));
+  const names = new Set(params.filter((v) => typeof v === "string" && v).map((v) => basename(v)));
+  return [...names].map((name) => join(dirname(path), name)).filter((file) => existsSync(file));
+}
+
+/** A file input whose files go to the pipeline store's `openFile`. */
+async function addOpenInput(page) {
+  await page.evaluate(() => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = true;
+    input.id = "profile-open-input";
+    input.addEventListener("change", () => {
+      const [file, ...companions] = input.files;
+      const { openFile } = window.__megane_test_pipeline_store.getState();
+      window.__opened = openFile(file, { companions }).then(() => performance.now());
+    });
+    document.body.append(input);
+  });
+  return page.locator("#profile-open-input");
+}
+
 /**
- * Open `opts.file` through the Load Structure node and time it: until the
- * loader node's snapshot changes (the file is on screen), plus the main-thread
- * long tasks from the upload until two seconds after it is shown.
+ * Open `opts.file` through the Load Structure node, or `opts.open` through the
+ * store, and time it: until the first loader has the file's structure (it is on
+ * screen), plus the main-thread long tasks from the upload until two seconds
+ * after it is shown (`--open`: after all of it is in place).
  */
 async function openFile(page) {
   await page.waitForTimeout(1000);
   const ready = await page.evaluate(() => {
     const store = window.__megane_test_pipeline_store;
-    const loader = store?.getState().nodes.find((n) => n.type === "load_structure");
-    if (!loader) return false;
-    window.__loaderId = loader.id;
-    window.__baseSnap = store.getState().nodeSnapshots[loader.id]?.snapshot ?? null;
-    return true;
+    window.__firstSnapshot = () => {
+      const { nodes, nodeSnapshots } = store.getState();
+      return nodeSnapshots[nodes.find((n) => n.type === "load_structure")?.id]?.snapshot ?? null;
+    };
+    window.__baseSnap = store ? window.__firstSnapshot() : null;
+    return !!store;
   });
-  if (!ready) throw new Error("no load_structure node / test store on the page");
-  const input = page.locator('[data-testid="load-structure-input"]').first();
+  if (!ready) throw new Error("no test store on the page");
+  const input = opts.open
+    ? await addOpenInput(page)
+    : page.locator('[data-testid="load-structure-input"]').first();
   const t0 = await page.evaluate(() => performance.now());
   const stopPeak = startPeakSampler();
-  await input.setInputFiles(opts.file);
+  await input.setInputFiles(opts.open ? [opts.open, ...companionPaths(opts.open)] : opts.file);
   const shownAt = await page
     .waitForFunction(
       () => {
-        const snap =
-          window.__megane_test_pipeline_store.getState().nodeSnapshots[window.__loaderId]?.snapshot;
+        const snap = window.__firstSnapshot();
         return snap && snap !== window.__baseSnap ? performance.now() : false;
       },
       null,
@@ -513,7 +550,9 @@ async function openFile(page) {
     .then((h) => h.jsonValue());
   // A multi-frame file streams its other frames in after frame 0 is shown.
   let fileFramesMs = null;
-  if (opts.scrub > 0 && !opts.traj) {
+  if (opts.open) {
+    fileFramesMs = (await page.evaluate(() => window.__opened)) - t0;
+  } else if (opts.scrub > 0 && !opts.traj) {
     fileFramesMs =
       (await page
         .waitForFunction(
@@ -532,7 +571,7 @@ async function openFile(page) {
     (from) => window.__longTasks.filter((t) => t.start >= from),
     t0,
   );
-  const fileScrubMs = fileFramesMs === null ? [] : await scrubPasses(page);
+  const fileScrubMs = opts.traj ? [] : await scrubPasses(page);
   return {
     fileFramesMs,
     fileScrubMs,
@@ -703,7 +742,7 @@ for (let run = 0; run < opts.runs; run++) {
         `bytes=${(r.bytes.total / 1024).toFixed(0)}KB heap=${r.heapMB.toFixed(1)}MB ` +
         `renderer=${r.rendererMB?.toFixed(1)}MB gpu=${r.gpuMB?.toFixed(1)}MB ` +
         `total=${r.totalMB?.toFixed(1)}MB` +
-        (opts.file
+        (opts.file || opts.open
           ? ` file=${r.fileLoadMs?.toFixed(0)}ms blocking=${r.fileBlockingMs?.toFixed(0)}ms ` +
             `longest=${r.fileLongestTaskMs?.toFixed(0)}ms peak=${r.filePeakRendererMB?.toFixed(1)}MB` +
             (r.fileFramesMs != null
@@ -732,21 +771,19 @@ for (let run = 0; run < opts.runs; run++) {
 const rows = [
   ["Time to structure visible (ms)", (r) => r.visibleMs, 0],
   ["Time to trajectory loaded (ms)", (r) => r.settledMs, 0],
-  ...(opts.file
+  ...(opts.file || opts.open
     ? [
         ["File: time until shown (ms)", (r) => r.fileLoadMs, 0],
+        ...(opts.open || (opts.scrub > 0 && !opts.traj)
+          ? [["File: time until its frames play (ms)", (r) => r.fileFramesMs, 0]]
+          : []),
         ["File: main-thread blocking (ms)", (r) => r.fileBlockingMs, 0],
         ["File: longest main-thread task (ms)", (r) => r.fileLongestTaskMs, 0],
-        ...(opts.scrub > 0 && !opts.traj
-          ? [
-              ["File: time until its frames play (ms)", (r) => r.fileFramesMs, 0],
-              ...Array.from({ length: opts.scrub }, (_, pass) => [
-                `File: show every frame, pass ${pass + 1} (ms)`,
-                (r) => r.fileScrubMs[pass],
-                0,
-              ]),
-            ]
-          : []),
+        ...Array.from({ length: opts.traj ? 0 : opts.scrub }, (_, pass) => [
+          `File: show every frame, pass ${pass + 1} (ms)`,
+          (r) => r.fileScrubMs[pass],
+          0,
+        ]),
         ["File: peak renderer PSS while opening (MB)", (r) => r.filePeakRendererMB, 1],
         ["File: peak browser tree PSS while opening (MB)", (r) => r.filePeakTotalMB, 1],
       ]
