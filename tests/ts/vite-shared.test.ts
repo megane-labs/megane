@@ -3,6 +3,7 @@
  * Guards the settings shared by megane's Vite configs (vite.shared.ts) and
  * that every config which used to repeat them still picks them up.
  */
+import { readFileSync } from "fs";
 import path from "path";
 import { describe, expect, it } from "vitest";
 import type { Alias, Plugin, PluginOption } from "vite";
@@ -12,6 +13,9 @@ import {
   inlineEmbedWorkerAlias,
   inlineParseWorkerAlias,
   inlineWasmWorker,
+  minifyWhitespace,
+  noGraphEditorAlias,
+  noWasmAlias,
   prodDefine,
   repoRoot,
   selfContainedKetcherAlias,
@@ -58,6 +62,43 @@ describe("vite.shared helpers", () => {
     expect(find.test("../parseClient")).toBe(true);
     expect(find.test("./parseClientSync")).toBe(false);
     expect(alias.replacement).toBe(path.join(ROOT, "src/parsers/parseClientSync.ts"));
+  });
+
+  it("noWasmAlias swaps the WASM parsers for a stand-in that says so", async () => {
+    const alias = noWasmAlias();
+    const find = alias.find as RegExp;
+    expect(find.test("../../crates/megane-wasm/pkg")).toBe(true);
+    expect(find.test("../../crates/megane-wasm/pkg/megane_wasm_bg.wasm?url")).toBe(false);
+    expect(alias.replacement).toBe(path.join(ROOT, "src/parsers/wasmUnavailable.ts"));
+    const { default: init } = await import("../../src/parsers/wasmUnavailable");
+    expect(init).toThrow(/opens no files/);
+  });
+
+  it("noGraphEditorAlias swaps React Flow for a stand-in that has what the store imports", async () => {
+    const { find, replacement } = noGraphEditorAlias();
+    expect((find as RegExp).test("@xyflow/react")).toBe(true);
+    expect((find as RegExp).test("@xyflow/react/dist/style.css")).toBe(false);
+    expect(replacement).toBe(path.join(ROOT, "src/pipeline/graphEditorUnavailable.ts"));
+    const standIn = await import("../../src/pipeline/graphEditorUnavailable");
+    const store = readFileSync(path.join(ROOT, "src/pipeline/store.ts"), "utf8");
+    const imported = /import \{([^}]+)\} from "@xyflow\/react"/.exec(store)![1];
+    expect(Object.keys(standIn).sort()).toEqual(imported.match(/\w+/g)!.sort());
+    for (const fn of Object.values(standIn)) expect(fn).toThrow(/no graph editor/);
+  });
+
+  it("minifyWhitespace leaves neither whitespace nor characters outside ASCII", async () => {
+    const plugin = minifyWhitespace();
+    expect(plugin.apply).toBe("build");
+    // After Vite's own minification, which keeps the whitespace.
+    const { order, handler } = plugin.renderChunk as {
+      order: string;
+      handler: (code: string, chunk: { fileName: string }) => Promise<{ code: string }>;
+    };
+    expect(order).toBe("post");
+    const { code } = await handler('export const angle = "90° → 1";\n\nfoo ( angle );\n', {
+      fileName: "widget.js",
+    });
+    expect(code).toBe('export const angle="90\\xB0 \\u2192 1";foo(angle);\n');
   });
 
   it("inlineParseWorkerAlias builds the parse worker inline", () => {
@@ -266,6 +307,16 @@ describe("Vite configs use the shared settings", () => {
 
   it("the Builder widget inlines the RDKit worker too", () => {
     expect(aliases(builderWidgetConfig)).toContainEqual(inlineEmbedWorkerAlias());
+  });
+
+  it("the widgets are minified all the way, and the viewer's has only what it uses", () => {
+    for (const config of [widgetConfig, builderWidgetConfig]) {
+      expect(pluginNames(config.plugins!)).toContain("megane-minify-whitespace");
+    }
+    for (const alias of [noWasmAlias(), noGraphEditorAlias()]) {
+      expect(aliases(widgetConfig)).toContainEqual(alias);
+      expect(aliases(builderWidgetConfig)).not.toContainEqual(alias);
+    }
   });
 
   it.each([

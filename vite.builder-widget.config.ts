@@ -6,6 +6,7 @@ import path from "path";
 import {
   forbidWorkerFiles,
   inlineEmbedWorkerAlias,
+  minifyWhitespace,
   prodDefine,
   srcAlias,
   syncParseAlias,
@@ -38,10 +39,10 @@ function copyRdkitWasm(): Plugin {
  * The RDKit worker itself is inlined.
  */
 export default defineConfig({
-  plugins: [wasm(), rdkitNoDefaultWasm(), copyRdkitWasm(), forbidWorkerFiles()],
+  plugins: [wasm(), rdkitNoDefaultWasm(), copyRdkitWasm(), forbidWorkerFiles(), minifyWhitespace()],
   resolve: {
     alias: [
-      // Single-file bundle: parse on the main thread (see vite.widget.config.ts).
+      // Single-file bundle: parse on the main thread, without a parse worker.
       syncParseAlias(),
       {
         find: /^\.\/KetcherEditor$/,
