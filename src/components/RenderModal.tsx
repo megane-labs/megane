@@ -326,6 +326,10 @@ export function RenderModal({
         }
       } else {
         const shownFrame = currentFrame ?? playbackApi.getState().currentFrame;
+        const framePending = (frame: number) => {
+          const { provider } = playbackApi.getState();
+          return provider?.getFrame(frame) === null && provider.pending?.(frame) === true;
+        };
         if (animationFormat === "gif") {
           const blob = await captureGif(renderer, {
             width: finalW,
@@ -335,6 +339,7 @@ export function RenderModal({
             endFrame,
             fps: animFps,
             seekFrame: onSeek,
+            framePending,
             onProgress: setProgress,
           });
           downloadBlob(blob, "megane-render.gif");
@@ -347,6 +352,7 @@ export function RenderModal({
             endFrame,
             fps: animFps,
             seekFrame: onSeek,
+            framePending,
             onProgress: setProgress,
           });
           downloadBlob(blob, "megane-render.webm");

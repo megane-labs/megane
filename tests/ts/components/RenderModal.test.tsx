@@ -45,6 +45,8 @@ import { captureGif, captureSnapshot, DEFAULT_STUDIO_SAMPLES } from "@/renderer/
 import { STUDIO_STYLES } from "@/renderer/studio/presets";
 import type { MoleculeRenderer } from "@/renderer/MoleculeRenderer";
 import { usePlaybackStore } from "@/stores/usePlaybackStore";
+import type { FrameProvider } from "@/pipeline/types";
+import type { Frame } from "@/types";
 
 function makeCanvas(w = 800, h = 600): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
@@ -477,6 +479,45 @@ describe("RenderModal: after an animation export", () => {
 
   it("goes back to the frame its host gives", async () => {
     expect(await seeksOfExport(2)).toEqual([0, 1, 2]);
+  });
+});
+
+describe("RenderModal: an animation export of frames that take time to come", () => {
+  it("waits for the ones on their way, and not for the ones that will not come", async () => {
+    const held = new Map<number, Frame>();
+    const pending = new Set([1]);
+    const provider = {
+      kind: "stream",
+      meta: { nFrames: 4, timestepPs: 0, nAtoms: 1 },
+      getFrame: (index: number) => held.get(index) ?? null,
+      pending: (index: number) => pending.has(index),
+    } satisfies FrameProvider;
+    held.set(0, { frameId: 0, nAtoms: 1, positions: new Float32Array(3) });
+    const answers: boolean[] = [];
+    vi.mocked(captureGif).mockImplementationOnce(async (_renderer, { framePending }) => {
+      const ask = (index: number) => answers.push(framePending!(index));
+      [0, 1, 2].forEach(ask);
+      held.set(1, { frameId: 1, nAtoms: 1, positions: new Float32Array(3) });
+      ask(1);
+      usePlaybackStore.setState({ provider: null });
+      ask(1);
+      return new Blob();
+    });
+    usePlaybackStore.setState({ provider });
+    render(
+      <RenderModal
+        open
+        onClose={() => {}}
+        rendererRef={makeRendererRef()}
+        totalFrames={4}
+        onSeek={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("render-modal-tab-animation"));
+    const button = screen.getByTestId("render-modal-export") as HTMLButtonElement;
+    fireEvent.click(button);
+    await waitFor(() => expect(button.disabled).toBe(false));
+    expect(answers).toEqual([false, true, false, false, false]);
   });
 });
 
