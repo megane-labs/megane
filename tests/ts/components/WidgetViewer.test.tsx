@@ -16,36 +16,20 @@ vi.mock("@/components/MeasurementPanel", () => ({
 // Spy on bond inference so we can assert the per-frame effect fires.
 vi.mock("@/parsers/inferBondsJS", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/parsers/inferBondsJS")>()),
-  inferBondsDistanceJS: vi.fn(() => new Uint32Array(0)),
+  inferDistanceBonds: vi.fn(() => ({ pairs: new Uint32Array(0), shifts: null })),
 }));
-// Stub PBC post-processing only — preserve other exports (executeAddBond etc.)
-// that the pipeline store's execute() depends on.
-vi.mock("@/pipeline/executors/addBond", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/pipeline/executors/addBond")>();
-  return {
-    ...actual,
-    processPbcBonds: vi.fn((bondIndices: Uint32Array, bondOrders: Uint8Array | null) => ({
-      bondIndices,
-      bondOrders,
-      nBonds: bondIndices.length / 2,
-      positions: null,
-      elements: null,
-      nAtoms: 0,
-    })),
-  };
-});
 
 import { WidgetViewer, QUICK_STYLE_SYNC_DELAY_MS } from "@/components/WidgetViewer";
 import { Viewport } from "@/components/Viewport";
 import { Tooltip } from "@/components/Tooltip";
 import { MeasurementPanel } from "@/components/MeasurementPanel";
-import { inferBondsDistanceJS } from "@/parsers/inferBondsJS";
+import { inferDistanceBonds } from "@/parsers/inferBondsJS";
 import { createPipelineStore } from "@/pipeline/store";
 
 const mockViewport = vi.mocked(Viewport);
 const mockTooltip = vi.mocked(Tooltip);
 const mockMeasurementPanel = vi.mocked(MeasurementPanel);
-const mockInferBondsDistanceJS = vi.mocked(inferBondsDistanceJS);
+const mockInferDistanceBonds = vi.mocked(inferDistanceBonds);
 
 const defaultProps = {
   snapshot: null,
@@ -231,7 +215,7 @@ describe("WidgetViewer — per-frame bond recalc", () => {
   }
 
   beforeEach(() => {
-    mockInferBondsDistanceJS.mockClear();
+    mockInferDistanceBonds.mockClear();
   });
 
   afterEach(() => {
@@ -296,9 +280,9 @@ describe("WidgetViewer — per-frame bond recalc", () => {
       );
     });
 
-    // The effect must reach inferBondsDistanceJS (not early-return on null prop).
-    expect(mockInferBondsDistanceJS).toHaveBeenCalled();
-    const calls = mockInferBondsDistanceJS.mock.calls;
+    // The effect must reach inferDistanceBonds (not early-return on null prop).
+    expect(mockInferDistanceBonds).toHaveBeenCalled();
+    const calls = mockInferDistanceBonds.mock.calls;
     // The most recent call must use the advanced frame positions and the
     // store snapshot's elements (not the null prop).
     const last = calls[calls.length - 1];
@@ -444,7 +428,7 @@ describe("WidgetViewer — per-frame bond recalc", () => {
     expect(state.snapshot?.nAtoms).toBe(snapshot.nAtoms);
   });
 
-  it("does not call inferBondsDistanceJS when both prop and store snapshot are null", () => {
+  it("does not call inferDistanceBonds when both prop and store snapshot are null", () => {
     // Guards must still work: no snapshot from either source → no bond recalc.
     const store = createPipelineStore();
     seedDistanceBondPipeline(store, null);
@@ -489,7 +473,7 @@ describe("WidgetViewer — per-frame bond recalc", () => {
       );
     });
 
-    expect(mockInferBondsDistanceJS).not.toHaveBeenCalled();
+    expect(mockInferDistanceBonds).not.toHaveBeenCalled();
   });
 
   it("steps with ←/→ only the widget the user clicked into, not every viewer in the notebook", () => {

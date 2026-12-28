@@ -17,14 +17,14 @@
  * fits every element; but they also put the cation–cation contacts of ionic
  * solids and the neighbours of a bulk metal in range, hence the metal rule.
  *
- * Uses a cell-list spatial data structure for O(N) performance.
- * Supports periodic boundary conditions (PBC) via minimum-image convention.
- *
- * Hot-path notes:
- * - CSR cell list (two Uint32Arrays) instead of `number[][]` — no per-cell heap allocation.
- * - Per-atom radius precomputed into a Float32Array — no Record lookups in the inner loop.
- * - Pair-check body inlined; PBC / non-PBC paths specialized into separate loops.
- * - Bond pairs written to a growable Uint32Array — no intermediate `number[]` + `push`.
+ * The search is a cell list, O(N) in the atoms. It runs once per drawn frame
+ * while a trajectory with distance bonds plays, so it is written for speed:
+ * - Atoms are copied into cell order with the radius next to the position: the
+ *   scan reads memory front to back and looks nothing up per pair.
+ * - A periodic cell's repeats are laid out as extra atoms around the grid
+ *   (`AtomGrid`), so the scan is one loop with no periodic arithmetic in it.
+ * - Bonds are ordered by atom number at the end. The order is then the same in
+ *   every frame, however the atoms move between cells.
  */
 
 import {
@@ -38,7 +38,7 @@ import {
 import { invert3x3 } from "../pipeline/executors/mathUtils";
 
 /**
- * Default scale on the covalent-radius sum (bonds.rs `BOND_TOLERANCE`, the
+ * Default scale on the covalent-radius sum (bonds.rs `DEFAULT_BOND_SCALE`, the
  * criterion every parser's own bond inference uses too).
  */
 export const DEFAULT_BOND_SCALE = 1.3;
@@ -65,11 +65,24 @@ export const DEFAULT_VDW_BOND_SCALE = 0.6;
 export const VDW_BOND_SCALE_MIN = 0.3;
 export const VDW_BOND_SCALE_MAX = 1.2;
 const MIN_BOND_DIST = 0.4;
+const MIN_DIST_SQ = MIN_BOND_DIST * MIN_BOND_DIST;
+/** Å³ an atom takes at least; the densest matter, compressed hydrogen, is near 1. */
+const MIN_ATOM_VOLUME = 0.5;
 /**
- * Smallest cell edge; `planDistanceScan` widens it when the cutoffs need it.
- * It only affects speed, never which bonds are found (C–C at the default
- * scale, 1.98 Å, fits in one cell).
+ * An atom this many Å out has no position to measure a bond by: float32 steps
+ * are 1 Å there (bonds.rs `MAX_COORDINATE`).
  */
+const MAX_COORDINATE = 1e7;
+/** `METALS[z] === 1` for every metal (`isMetal`), the elements the metal rule keeps apart. */
+const METALS = Uint8Array.from({ length: 256 }, (_, z) => (isMetal(z) ? 1 : 0));
+const NO_METALS = new Uint8Array(256);
+/**
+ * Range of the cell edge for ordinary atoms: the widest cutoff that fits, 1.72 Å
+ * for water and 1.98 Å with carbon. `planDistanceScan` goes past it only when
+ * the cutoffs of many atoms need it. It only affects speed, never which bonds
+ * are found.
+ */
+const MIN_CELL_SIZE = 1.5;
 const BASE_CELL_SIZE = 2.0;
 /** Relative slack on a cutoff-sized cell (bonds.rs `CELL_SLACK`). */
 const CELL_SLACK = 1.001;
@@ -155,20 +168,20 @@ export function bondRadiusTable(
  * How the cell-list scan finds every pair within
  * `(r_i + r_j) * scale` (bonds.rs `ScanPlan`).
  *
- * The half-shell scan only pairs atoms in the same or adjacent cells, so it is
- * exact only when every cutoff fits in one cell. Heavy atoms (K–K 5.3 Å, Cs–Cs
- * 6.3 Å) and a loosened scale need wider cells than organic matter, so the
- * cell is sized for all but a small minority of *wide* atoms, which instead
- * search `reach` cells along each axis.
+ * The scan only pairs atoms in the same or adjacent cells, so it is exact only
+ * when every cutoff fits in one cell. Heavy atoms (K–K 5.3 Å, Cs–Cs 6.3 Å) and
+ * a loosened scale need wider cells than organic matter, so the cell is sized
+ * for all but a small minority of *wide* atoms, which instead search as many
+ * cells as their longest bond can cross.
  */
 export interface DistanceScanPlan {
   cellSize: number;
   /** Indices of the wide atoms, ascending. */
   wide: Uint32Array;
-  /** `isWide[i] === 1` for every wide atom (empty when there are none). */
-  isWide: Uint8Array;
-  /** Cells a wide atom searches along each axis. */
-  reach: number;
+  /** Bonding radius per element, NaN for the wide ones: no pair passes with it. */
+  scanRadii: Float32Array;
+  /** Widest radius present. */
+  maxRadius: number;
 }
 
 /**
@@ -189,89 +202,586 @@ export function planDistanceScan(
   for (let z = 0; z < 256; z++) if (counts[z] > 0) present.push([radii[z], counts[z]]);
   present.sort((a, b) => b[0] - a[0]);
 
-  // Grow the cell until the atoms it does not fit are a small minority.
+  // The widest cutoff that fits in a base cell, or in a larger one when more
+  // than a small minority of the atoms would not.
   const budget = Math.floor(nAtoms / WIDE_ATOM_SHARE);
-  let cellSize = BASE_CELL_SIZE;
+  let cellSize = MIN_CELL_SIZE;
   let outside = 0;
   for (const [r, count] of present) {
-    if (cutoff(r) <= BASE_CELL_SIZE) break;
     outside += count;
-    if (outside > budget) {
-      cellSize = cutoff(r);
+    if (cutoff(r) <= BASE_CELL_SIZE || outside > budget) {
+      cellSize = Math.max(MIN_CELL_SIZE, cutoff(r));
       break;
     }
   }
 
-  const wideElement = new Uint8Array(256);
-  for (let z = 0; z < 256; z++) wideElement[z] = cutoff(radii[z]) > cellSize ? 1 : 0;
+  const isWide = Uint8Array.from(radii, (r) => (cutoff(r) > cellSize ? 1 : 0));
   let nWide = 0;
-  for (let i = 0; i < nAtoms; i++) nWide += wideElement[elements[i]];
+  for (let z = 0; z < 256; z++) nWide += isWide[z] * counts[z];
   const wide = new Uint32Array(nWide);
-  const isWide = new Uint8Array(nWide > 0 ? nAtoms : 0);
-  for (let i = 0, k = 0; i < nAtoms; i++) {
-    if (wideElement[elements[i]] === 1) {
-      wide[k++] = i;
-      isWide[i] = 1;
-    }
-  }
-  const maxCutoff = present.length > 0 ? cutoff(present[0][0]) : 0;
-  return { cellSize, wide, isWide, reach: Math.ceil(maxCutoff / cellSize) };
+  for (let i = 0, k = 0; k < nWide; i++) if (isWide[elements[i]] === 1) wide[k++] = i;
+  return {
+    cellSize,
+    wide,
+    scanRadii: radii.map((r, z) => (isWide[z] === 1 ? NaN : r)),
+    maxRadius: present.length > 0 ? present[0][0] : 0,
+  };
 }
 
 /**
- * Cell offsets within `reach` that the half-shell scan does not visit (some
- * axis two or more cells away), flattened as (dx, dy, dz) triples. Wide atoms
- * search all of them, so a pair of two wide atoms is seen from both ends and
- * kept only from the lower index.
+ * Cells a grid has at most: a few per atom plus a floor for small systems
+ * (bonds.rs `max_cells`). A grid spans the bounding box, so without a limit one
+ * atom far from the rest (a 9999 Å placeholder) would ask for billions of cells.
  */
-function farOffsets(reach: number): Int32Array {
-  const out: number[] = [];
-  for (let x = -reach; x <= reach; x++)
-    for (let y = -reach; y <= reach; y++)
-      for (let z = -reach; z <= reach; z++)
-        if (Math.max(Math.abs(x), Math.abs(y), Math.abs(z)) >= 2) out.push(x, y, z);
-  return new Int32Array(out);
-}
-
-// 13 half-shell neighbor offsets (flattened to avoid per-iteration array destructure).
-// prettier-ignore
-const OFFSETS = new Int8Array([
-  0, 0, 1,
-  0, 1, -1,
-  0, 1, 0,
-  0, 1, 1,
-  1, -1, -1,
-  1, -1, 0,
-  1, -1, 1,
-  1, 0, -1,
-  1, 0, 0,
-  1, 0, 1,
-  1, 1, -1,
-  1, 1, 0,
-  1, 1, 1,
-]);
-const N_OFFSETS = 13;
-
-/**
- * Largest cell grid kept dense: a few cells per atom plus a floor for small
- * systems (crates/megane-core/src/bonds.rs `max_dense_cells` uses the same).
- * A dense grid spans the bounding box, so one atom far from the rest (a
- * 9999 Å placeholder) would otherwise ask for billions of cells.
- */
-export function maxDenseCells(nAtoms: number): number {
+export function maxCells(nAtoms: number): number {
   return nAtoms * 8 + 4096;
 }
 
+/** Bonds found by distance (see {@link inferDistanceBonds}). */
+export interface DistanceBonds {
+  /** Atom pairs `[i0, j0, i1, j1, …]` with `i < j`, ordered by `i`, `j` and shift. */
+  pairs: Uint32Array;
+  /**
+   * Per bond, how many of each box vector (a, b, c) to add to the second
+   * atom's position to put it next to the first; null without a periodic cell.
+   */
+  shifts: Int32Array | null;
+}
+
+/** Bonds as the scans find them, in no particular order. */
+class FoundBonds {
+  count = 0;
+  /** Per bond: its two atoms and the box vectors (a, b, c) the second one was moved by. */
+  data: Int32Array;
+
+  constructor(nAtoms: number) {
+    this.data = new Int32Array(Math.max(64, nAtoms) * 5);
+  }
+
+  add(i: number, j: number, a: number, b: number, c: number): void {
+    const at = this.count++ * 5;
+    if (at === this.data.length) {
+      const data = new Int32Array(at * 2);
+      data.set(this.data);
+      this.data = data;
+    }
+    const { data } = this;
+    data[at] = i;
+    data[at + 1] = j;
+    data[at + 2] = a;
+    data[at + 3] = b;
+    data[at + 4] = c;
+  }
+}
+
+/** What every scan needs: the atoms, and when two of them are bonded. */
+interface ScanInput {
+  nAtoms: number;
+  /** Atom positions; inside the cell when there is one. */
+  coords: Float32Array;
+  elements: Uint8Array;
+  /** Bonding radius per element. */
+  radii: Float32Array;
+  scale: number;
+  /** 1 for the elements no two atoms of which bond with each other. */
+  metals: Uint8Array;
+  plan: DistanceScanPlan;
+  /** The cell whose repeats count too, or null. */
+  box: Float32Array | null;
+}
+
 /**
- * Infer bonds from interatomic distances. Two atoms are bonded if:
+ * Atoms sorted into `nx × ny × nz` cells inside a border one cell thick, so a
+ * scan can look at every neighbour without asking whether it exists. Along an
+ * axis where the first cell comes after the last (`joined`), the border repeats
+ * the cells at the opposite face, in a periodic cell moved by whole box
+ * vectors; otherwise it is empty. No scan looks down the x axis, so there is no
+ * border on that side.
+ */
+interface AtomGrid {
+  /** Cells along each axis, without the border. */
+  dims: readonly [number, number, number];
+  /** Per axis, whether the first cell also comes after the last. */
+  joined: readonly [boolean, boolean, boolean];
+  /** `start[c]..start[c + 1]` are the entries in cell `c` (see {@link cellIndex}). */
+  start: Uint32Array;
+  /** Four numbers per entry: x, y, z and the bonding radius (NaN for a wide atom). */
+  entries: Float32Array;
+  /** The atom of each entry. */
+  atoms: Uint32Array;
+  /** The cell of each entry; not set in the border. */
+  cells: Uint32Array;
+  /** Three numbers per entry: the box vectors it was moved by. */
+  moves: Int8Array;
+}
+
+/** Index of cell (x, y, z) in a bordered grid; the border is at -1 and at the cell count. */
+function cellIndex(x: number, y: number, z: number, ny: number, nz: number): number {
+  return (x * (ny + 2) + y + 1) * (nz + 2) + z + 1;
+}
+
+/**
+ * Call `visit` for every border cell that repeats another cell, with that cell
+ * and the number of times each axis was gone round to get from one to the other.
+ */
+function eachBorderCell(
+  { dims: [nx, ny, nz], joined }: Pick<AtomGrid, "dims" | "joined">,
+  visit: (border: number, inner: number, a: number, b: number, c: number) => void,
+): void {
+  for (let x = 0; x < nx + (joined[0] ? 1 : 0); x++) {
+    const a = x === nx ? 1 : 0;
+    for (let y = joined[1] ? -1 : 0; y < ny + (joined[1] ? 1 : 0); y++) {
+      const b = y < 0 ? -1 : y === ny ? 1 : 0;
+      for (let z = joined[2] ? -1 : 0; z < nz + (joined[2] ? 1 : 0); z++) {
+        const c = z < 0 ? -1 : z === nz ? 1 : 0;
+        if (a === 0 && b === 0 && c === 0) {
+          z = nz - 1; // the column's inner cells are no border
+          continue;
+        }
+        const inner = cellIndex(x - a * nx, y - b * ny, z - c * nz, ny, nz);
+        visit(cellIndex(x, y, z, ny, nz), inner, a, b, c);
+      }
+    }
+  }
+}
+
+/** Sort the atoms into a bordered grid; `cellOf[i]` is the cell of atom `i`. */
+function fillGrid(
+  input: ScanInput,
+  cellOf: Uint32Array,
+  dims: AtomGrid["dims"],
+  joined: AtomGrid["joined"],
+): AtomGrid {
+  const { nAtoms, coords, elements, box } = input;
+  const { scanRadii } = input.plan;
+  // Counting sort: a border cell holds as many entries as the cell it repeats.
+  const start = new Uint32Array(cellIndex(dims[0], dims[1], dims[2], dims[1], dims[2]) + 2);
+  for (let i = 0; i < nAtoms; i++) start[cellOf[i] + 1]++;
+  eachBorderCell({ dims, joined }, (border, inner) => {
+    start[border + 1] = start[inner + 1];
+  });
+  for (let c = 1; c < start.length; c++) start[c] += start[c - 1];
+  const nEntries = start[start.length - 1];
+  const entries = new Float32Array(nEntries * 4);
+  const atoms = new Uint32Array(nEntries);
+  const cells = new Uint32Array(nEntries);
+  const moves = new Int8Array(nEntries * 3);
+  const next = start.slice();
+  for (let i = 0; i < nAtoms; i++) {
+    const c = cellOf[i];
+    const at = next[c]++;
+    entries[at * 4] = coords[i * 3];
+    entries[at * 4 + 1] = coords[i * 3 + 1];
+    entries[at * 4 + 2] = coords[i * 3 + 2];
+    entries[at * 4 + 3] = scanRadii[elements[i]];
+    atoms[at] = i;
+    cells[at] = c;
+  }
+  eachBorderCell({ dims, joined }, (border, inner, a, b, c) => {
+    let at = start[border];
+    if (at === start[border + 1]) return;
+    const sx = box ? a * box[0] + b * box[3] + c * box[6] : 0;
+    const sy = box ? a * box[1] + b * box[4] + c * box[7] : 0;
+    const sz = box ? a * box[2] + b * box[5] + c * box[8] : 0;
+    for (let from = start[inner]; from < start[inner + 1]; from++, at++) {
+      entries[at * 4] = entries[from * 4] + sx;
+      entries[at * 4 + 1] = entries[from * 4 + 1] + sy;
+      entries[at * 4 + 2] = entries[from * 4 + 2] + sz;
+      entries[at * 4 + 3] = entries[from * 4 + 3];
+      atoms[at] = atoms[from];
+      moves[at * 3] = a;
+      moves[at * 3 + 1] = b;
+      moves[at * 3 + 2] = c;
+    }
+  });
+  return { dims, joined, start, entries, atoms, cells, moves };
+}
+
+/**
+ * Write entry `a` with each of the entries `from..to` within bonding distance
+ * of it to `hits`, from `hits[n]` on; returns where the next pair goes.
+ */
+function notePartners(
+  entries: Float32Array,
+  a: number,
+  from: number,
+  to: number,
+  scale: number,
+  hits: Uint32Array,
+  n: number,
+): number {
+  const x = entries[a * 4];
+  const y = entries[a * 4 + 1];
+  const z = entries[a * 4 + 2];
+  const r = entries[a * 4 + 3];
+  for (let b = from, p = b * 4; b < to; b++, p += 4) {
+    const dx = entries[p] - x;
+    const dy = entries[p + 1] - y;
+    const dz = entries[p + 2] - z;
+    const distSq = dx * dx + dy * dy + dz * dz;
+    const cutoff = (r + entries[p + 3]) * scale;
+    if (distSq <= cutoff * cutoff && distSq > MIN_DIST_SQ) {
+      hits[n] = a;
+      hits[n + 1] = b;
+      n += 2;
+    }
+  }
+  return n;
+}
+
+/**
+ * Write to `hits` the pairs of entries within bonding distance of which the
+ * first is in column (x, y) and the second in the same or an adjacent cell,
+ * each pair once. Returns how many numbers that takes; those past the end of
+ * `hits` are lost.
+ */
+function scanColumn(
+  grid: AtomGrid,
+  x: number,
+  y: number,
+  scale: number,
+  hits: Uint32Array,
+): number {
+  const { start, entries, cells } = grid;
+  const [, ny, nz] = grid.dims;
+  // An atom looks at the rest of its own cell and the cell above it, and at
+  // three cells in each of four neighbouring columns: the next one along y and
+  // the three next along x. The other neighbours look at it. These are the
+  // steps from its cell to the lowest of the three.
+  const back = nz + 2 - 1;
+  const right = (ny + 2) * (nz + 2) - 1;
+  const rightFront = right - (nz + 2);
+  const rightBack = right + (nz + 2);
+  const bottom = cellIndex(x, y, 0, ny, nz);
+  const end = start[bottom + nz];
+  let n = 0;
+  for (let a = start[bottom]; a < end; a++) {
+    const c = cells[a];
+    n = notePartners(entries, a, a + 1, start[c + 2], scale, hits, n);
+    n = notePartners(entries, a, start[c + back], start[c + back + 3], scale, hits, n);
+    n = notePartners(entries, a, start[c + rightFront], start[c + rightFront + 3], scale, hits, n);
+    n = notePartners(entries, a, start[c + right], start[c + right + 3], scale, hits, n);
+    n = notePartners(entries, a, start[c + rightBack], start[c + rightBack + 3], scale, hits, n);
+  }
+  return n;
+}
+
+/** Add the bonds between atoms in the same or adjacent cells of `grid`. */
+function scanAdjacentCells(input: ScanInput, grid: AtomGrid, found: FoundBonds): void {
+  const { elements, metals, scale } = input;
+  const { atoms, moves } = grid;
+  let hits = new Uint32Array(4096);
+  for (let x = 0; x < grid.dims[0]; x++) {
+    for (let y = 0; y < grid.dims[1]; y++) {
+      let n = scanColumn(grid, x, y, scale, hits);
+      if (n > hits.length) {
+        hits = new Uint32Array(n * 2);
+        n = scanColumn(grid, x, y, scale, hits);
+      }
+      for (let k = 0; k < n; k += 2) {
+        const b = hits[k + 1];
+        const i = atoms[hits[k]];
+        const j = atoms[b];
+        // An atom does not bond with its own repeats.
+        if (i === j || metals[elements[i]] & metals[elements[j]]) continue;
+        found.add(i, j, moves[b * 3], moves[b * 3 + 1], moves[b * 3 + 2]);
+      }
+    }
+  }
+}
+
+/**
+ * Add the bonds of `search`, atoms whose cutoffs reach past the adjacent cells,
+ * to any atom: each looks at every cell its longest bond can end in, going
+ * round a periodic cell as often as that takes. A bond between two searched
+ * atoms is added from the lower one.
+ *
+ * `toCells` maps a position to grid coordinates counted in cells:
+ * `(x, y, z, 1) · toCells`, a 4 × 3 matrix stored by rows.
+ */
+function scanWithinReach(
+  input: ScanInput,
+  grid: AtomGrid,
+  search: Uint32Array,
+  toCells: readonly number[],
+  found: FoundBonds,
+): void {
+  const { nAtoms, coords, elements, radii, scale, metals, box } = input;
+  const { start, entries, atoms, dims } = grid;
+  const [nx, ny, nz] = dims;
+  // Cells per Å across each pair of opposite faces.
+  const cellsPerA = [0, 1, 2].map((k) => Math.hypot(toCells[k], toCells[k + 3], toCells[k + 6]));
+  const searched = new Uint8Array(nAtoms);
+  for (let s = 0; s < search.length; s++) searched[search[s]] = 1;
+  const lo = [0, 0, 0];
+  const hi = [0, 0, 0];
+  for (let s = 0; s < search.length; s++) {
+    const i = search[s];
+    const x = coords[i * 3];
+    const y = coords[i * 3 + 1];
+    const z = coords[i * 3 + 2];
+    if (!(Math.max(Math.abs(x), Math.abs(y), Math.abs(z)) < MAX_COORDINATE)) continue;
+    const ri = radii[elements[i]];
+    const longest = (ri + input.plan.maxRadius) * scale * CELL_SLACK;
+    for (let k = 0; k < 3; k++) {
+      const at = x * toCells[k] + y * toCells[k + 3] + z * toCells[k + 6] + toCells[k + 9];
+      lo[k] = Math.floor(at - longest * cellsPerA[k]);
+      hi[k] = Math.floor(at + longest * cellsPerA[k]);
+      // Without repeats, every cell holds different atoms: look at each once.
+      if (!box) hi[k] = Math.min(hi[k], lo[k] + dims[k] - 1);
+    }
+    for (let cx = lo[0]; cx <= hi[0]; cx++) {
+      const a = Math.floor(cx / nx);
+      for (let cy = lo[1]; cy <= hi[1]; cy++) {
+        const b = Math.floor(cy / ny);
+        const bottom = cellIndex(cx - a * nx, cy - b * ny, 0, ny, nz);
+        for (let c = Math.floor(lo[2] / nz); c * nz <= hi[2]; c++) {
+          // Move this atom back instead of the column's atoms forward.
+          const ox = box ? x - (a * box[0] + b * box[3] + c * box[6]) : x;
+          const oy = box ? y - (a * box[1] + b * box[4] + c * box[7]) : y;
+          const oz = box ? z - (a * box[2] + b * box[5] + c * box[8]) : z;
+          const end = start[bottom + Math.min(hi[2] - c * nz, nz - 1) + 1];
+          for (let e = start[bottom + Math.max(lo[2] - c * nz, 0)]; e < end; e++) {
+            const j = atoms[e];
+            if (j === i || (searched[j] === 1 && j < i)) continue;
+            const dx = entries[e * 4] - ox;
+            const dy = entries[e * 4 + 1] - oy;
+            const dz = entries[e * 4 + 2] - oz;
+            const distSq = dx * dx + dy * dy + dz * dz;
+            const cutoff = (ri + radii[elements[j]]) * scale;
+            if (distSq > cutoff * cutoff || distSq <= MIN_DIST_SQ) continue;
+            if (metals[elements[i]] & metals[elements[j]]) continue;
+            found.add(i, j, a, b, c);
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Put the lower atom of each bond first and order the bonds by their atoms, so
+ * the list does not depend on where the atoms fell in the grid. `wraps` are the
+ * box vectors taken off each atom before the scan (null without a cell).
+ */
+function orderBonds(found: FoundBonds, nAtoms: number, wraps: Int32Array | null): DistanceBonds {
+  const { count, data } = found;
+  // Counting sort by the lower atom; its few partners are inserted in order.
+  const next = new Uint32Array(nAtoms + 1);
+  for (let k = 0; k < count * 5; k += 5) next[Math.min(data[k], data[k + 1]) + 1]++;
+  for (let i = 0; i < nAtoms; i++) next[i + 1] += next[i];
+  const pairs = new Uint32Array(count * 2);
+  const shifts = wraps && new Int32Array(count * 3);
+  for (let k = 0; k < count * 5; k += 5) {
+    const i = data[k];
+    const j = data[k + 1];
+    const first = i < j ? i : j;
+    const second = i < j ? j : i;
+    let a = 0;
+    let b = 0;
+    let c = 0;
+    if (wraps) {
+      const sign = i < j ? 1 : -1;
+      a = sign * (data[k + 2] + wraps[i * 3] - wraps[j * 3]);
+      b = sign * (data[k + 3] + wraps[i * 3 + 1] - wraps[j * 3 + 1]);
+      c = sign * (data[k + 4] + wraps[i * 3 + 2] - wraps[j * 3 + 2]);
+    }
+    let at = next[first]++;
+    pairs[at * 2] = first;
+    for (; at > 0 && pairs[at * 2 - 2] === first; at--) {
+      const before = pairs[at * 2 - 1];
+      if (before < second) break;
+      // Repeats of one atom: by how far each is moved.
+      if (before === second && shifts) {
+        const s = at * 3 - 3;
+        if ((shifts[s] - a || shifts[s + 1] - b || shifts[s + 2] - c) < 0) break;
+      }
+      pairs[at * 2 + 1] = before;
+      if (shifts) shifts.copyWithin(at * 3, at * 3 - 3, at * 3);
+    }
+    pairs[at * 2 + 1] = second;
+    if (shifts) {
+      shifts[at * 3] = a;
+      shifts[at * 3 + 1] = b;
+      shifts[at * 3 + 2] = c;
+    }
+  }
+  return { pairs, shifts };
+}
+
+/**
+ * Every bond between two different atoms, by the distance between them:
  *   MIN_BOND_DIST < distance <= (r_i + r_j) * scale
  * with `r` the radius of `options.radiusSet` (covalent by default), or the
  * override in `options.radii` for that element; with covalent radii the two
  * atoms must also not both be metals unless `options.metalMetal`. A scale that
  * is not finite and positive finds no bonds.
  *
- * When a periodic box is provided, uses minimum-image convention
- * so bonds across cell boundaries are correctly detected.
+ * In a periodic cell the distance is to any repeat of the second atom, wherever
+ * in space the file put the two, and an atom within reach of several repeats of
+ * another has a bond with each.
+ */
+export function inferDistanceBonds(
+  positions: Float32Array,
+  elements: Uint8Array,
+  nAtoms: number,
+  scale: number = DEFAULT_BOND_SCALE,
+  box: Float32Array | null = null,
+  options: DistanceBondOptions = {},
+): DistanceBonds {
+  const inverse = box && isPhysicalCell(box, nAtoms) ? invert3x3(box) : null;
+  const wraps = inverse && new Int32Array(nAtoms * 3);
+  const found = new FoundBonds(nAtoms);
+  if (nAtoms < 2 || !(scale > 0) || !Number.isFinite(scale)) return orderBonds(found, 0, wraps);
+
+  const radii = bondRadiusTable(options.radii, options.radiusSet);
+  const plan = planDistanceScan(elements, nAtoms, scale, radii);
+  const input: ScanInput = {
+    nAtoms,
+    coords: positions,
+    elements,
+    radii,
+    scale,
+    metals: options.radiusSet === "vdw" || options.metalMetal === true ? NO_METALS : METALS,
+    plan,
+    box: inverse && box,
+  };
+  const cellOf = new Uint32Array(nAtoms);
+  let dims: [number, number, number];
+  let joined: [boolean, boolean, boolean] = [true, true, true];
+  let toCells: number[];
+  let search = plan.wide;
+
+  if (inverse) {
+    // Cells split each box vector evenly, so a cell's width along axis a is
+    // the spacing of the lattice planes spanned by the other two vectors
+    // (volume / |b × c|), not |a| — in a skewed cell |a| overstates it.
+    const { spacings } = cellShape(box!);
+    dims = spacings.map((w) => Math.max(1, Math.floor(w / plan.cellSize))) as typeof dims;
+    // A huge, mostly empty box: coarser cells (never finer than the cutoff)
+    // keep the table proportional to the atoms. Wrapped atoms fill the box, so
+    // there is no far-off outlier to make the cells crowded.
+    const shrink = Math.cbrt((dims[0] * dims[1] * dims[2]) / maxCells(nAtoms));
+    if (shrink > 1) dims = dims.map((n) => Math.max(1, Math.floor(n / shrink))) as typeof dims;
+    toCells = Array.from({ length: 12 }, (_, m) => (m < 9 ? inverse[m] * dims[m % 3] : 0));
+    input.coords = moveIntoCell(positions, box!, inverse, dims, wraps!, cellOf);
+    // In a cell thinner than the cutoff, bonds reach past the adjacent repeats.
+    if (Math.min(...spacings) < plan.cellSize) search = cellOf.map((_, i) => i);
+  } else {
+    const { cellSize } = plan;
+    const [lo, hi] = bounds(positions, nAtoms);
+    const across = lo.map((v, k) => Math.max(1, Math.floor((hi[k] - v) / cellSize) + 1));
+    dims = foldedDims(across, maxCells(nAtoms));
+    joined = dims.map((n, k) => n < across[k]) as typeof joined;
+    const [nx, ny, nz] = dims;
+    for (let i = 0; i < nAtoms; i++) {
+      // `>>> 0` puts an atom without a position (NaN) in the first cell.
+      const cx = (((positions[i * 3] - lo[0]) / cellSize) >>> 0) % nx;
+      const cy = (((positions[i * 3 + 1] - lo[1]) / cellSize) >>> 0) % ny;
+      const cz = (((positions[i * 3 + 2] - lo[2]) / cellSize) >>> 0) % nz;
+      cellOf[i] = cellIndex(cx, cy, cz, ny, nz);
+    }
+    const w = 1 / cellSize;
+    toCells = [w, 0, 0, 0, w, 0, 0, 0, w, -lo[0] * w, -lo[1] * w, -lo[2] * w];
+  }
+
+  const grid = fillGrid(input, cellOf, dims, joined);
+  if (search.length < nAtoms) scanAdjacentCells(input, grid, found);
+  if (search.length > 0) scanWithinReach(input, grid, search, toCells, found);
+  return orderBonds(found, nAtoms, wraps);
+}
+
+/**
+ * True for a cell that atoms can repeat in: not a placeholder ("1 × 1 × 1 Å")
+ * holding more atoms than any matter packs into that volume, or so thin that
+ * an atom would sit on top of its own repeat. Bonds are looked for without
+ * repeats then; with them, every atom would bond with every other many times.
+ */
+function isPhysicalCell(box: Float32Array, nAtoms: number): boolean {
+  const { volume, spacings } = cellShape(box);
+  return volume > nAtoms * MIN_ATOM_VOLUME && Math.min(...spacings) > MIN_BOND_DIST;
+}
+
+/**
+ * Positions with every atom moved by whole box vectors into the home cell. The
+ * vectors taken off go to `wraps`, its grid cell to `cellOf`.
+ *
+ * The scan compares coordinates that differ by the box vectors of a border
+ * cell, so they have to lie in the home cell; a crystal's symmetry copies or a
+ * whole molecule's atoms may not (Issue #558).
+ */
+function moveIntoCell(
+  positions: Float32Array,
+  box: Float32Array,
+  inverse: Float32Array,
+  dims: AtomGrid["dims"],
+  wraps: Int32Array,
+  cellOf: Uint32Array,
+): Float32Array {
+  const [b0, b1, b2, b3, b4, b5, b6, b7, b8] = box;
+  const [i0, i1, i2, i3, i4, i5, i6, i7, i8] = inverse;
+  const [nx, ny, nz] = dims;
+  const coords = new Float32Array(cellOf.length * 3);
+  for (let i = 0, k = 0; i < cellOf.length; i++, k += 3) {
+    const x = positions[k];
+    const y = positions[k + 1];
+    const z = positions[k + 2];
+    const fx = i0 * x + i3 * y + i6 * z;
+    const fy = i1 * x + i4 * y + i7 * z;
+    const fz = i2 * x + i5 * y + i8 * z;
+    const a = Math.floor(fx);
+    const b = Math.floor(fy);
+    const c = Math.floor(fz);
+    coords[k] = x - (a * b0 + b * b3 + c * b6);
+    coords[k + 1] = y - (a * b1 + b * b4 + c * b7);
+    coords[k + 2] = z - (a * b2 + b * b5 + c * b8);
+    wraps[k] = a;
+    wraps[k + 1] = b;
+    wraps[k + 2] = c;
+    // `fx - a` can round up to exactly 1; `| 0` puts an atom without a
+    // position (NaN) in the first cell.
+    const cx = Math.min(((fx - a) * nx) | 0, nx - 1);
+    const cy = Math.min(((fy - b) * ny) | 0, ny - 1);
+    const cz = Math.min(((fz - c) * nz) | 0, nz - 1);
+    cellOf[i] = cellIndex(cx, cy, cz, ny, nz);
+  }
+  return coords;
+}
+
+/**
+ * Cells to keep along each axis of a structure that is `across` cells wide: all
+ * of them if that makes at most `limit` cells. Otherwise the longest axes are
+ * folded, cell `c` lying on cell `c mod n`, which costs nothing but a few more
+ * pairs to test: the parts of a structure that fall on one another are far
+ * apart in space, and it has only a fraction of an atom per cell.
+ */
+function foldedDims(across: number[], limit: number): [number, number, number] {
+  const dims = across.map((n) => Math.min(n, limit)) as [number, number, number];
+  while (dims[0] * dims[1] * dims[2] > limit) {
+    const longest = dims.indexOf(Math.max(...dims));
+    dims[longest] = Math.floor(dims[longest] / 2);
+  }
+  return dims;
+}
+
+/** Smallest and largest coordinate along each axis, of the atoms with a position. */
+function bounds(positions: Float32Array, nAtoms: number): [number[], number[]] {
+  const lo = [Infinity, Infinity, Infinity];
+  const hi = [-Infinity, -Infinity, -Infinity];
+  for (let k = 0; k < 3; k++) {
+    for (let i = 0; i < nAtoms; i++) {
+      const v = positions[i * 3 + k];
+      if (!(Math.abs(v) < MAX_COORDINATE)) continue;
+      if (v < lo[k]) lo[k] = v;
+      if (v > hi[k]) hi[k] = v;
+    }
+  }
+  return [lo, hi];
+}
+
+/**
+ * The atom pairs of {@link inferDistanceBonds}, `[i0, j0, i1, j1, …]`, each
+ * once however many repeats of one atom bond with the other.
  */
 export function inferBondsDistanceJS(
   positions: Float32Array,
@@ -281,650 +791,27 @@ export function inferBondsDistanceJS(
   box: Float32Array | null = null,
   options: DistanceBondOptions = {},
 ): Uint32Array {
-  if (nAtoms < 2 || !(scale > 0) || !Number.isFinite(scale)) return new Uint32Array(0);
-
-  const hasBox = box !== null && box.some((v) => v !== 0);
-  const boxInv = hasBox ? invert3x3(box!) : null;
-  const usePbc = hasBox && boxInv !== null;
-
-  // Precompute per-atom radius — replaces the per-pair Record lookup — and
-  // whether the atom is a metal the metal rule applies to (a pair bonds only
-  // when `atomMetal[i] & atomMetal[j]` is 0).
-  const table = bondRadiusTable(options.radii, options.radiusSet);
-  const atomRadii = new Float32Array(nAtoms);
-  const atomMetal = new Uint8Array(nAtoms);
-  const metalRule = options.radiusSet !== "vdw" && options.metalMetal !== true;
-  for (let i = 0; i < nAtoms; i++) {
-    atomRadii[i] = table[elements[i]];
-    if (metalRule && isMetal(elements[i])) atomMetal[i] = 1;
+  const { pairs } = inferDistanceBonds(positions, elements, nAtoms, scale, box, options);
+  let n = 0;
+  for (let k = 0; k < pairs.length; k += 2) {
+    if (n > 0 && pairs[k] === pairs[n - 2] && pairs[k + 1] === pairs[n - 1]) continue;
+    pairs[n++] = pairs[k];
+    pairs[n++] = pairs[k + 1];
   }
-  const plan = planDistanceScan(elements, nAtoms, scale, table);
-  const cellSize = plan.cellSize;
-
-  let nx: number, ny: number, nz: number;
-  // originX/Y/Z are subtracted from positions before grid assignment (0 in PBC mode).
-  let originX = 0,
-    originY = 0,
-    originZ = 0;
-
-  if (usePbc) {
-    // Cells split each box vector evenly, so a cell's width along axis a is
-    // the spacing of the lattice planes spanned by the other two vectors
-    // (volume / |b × c|), not |a| — in a skewed cell |a| overstates it.
-    const [wx, wy, wz] = planeSpacings(box!);
-    nx = Math.max(1, Math.floor(wx / cellSize));
-    ny = Math.max(1, Math.floor(wy / cellSize));
-    nz = Math.max(1, Math.floor(wz / cellSize));
-    // A huge, mostly empty box: coarser cells (never finer than the cutoff)
-    // keep the table proportional to the atoms. Wrapped atoms fill the box, so
-    // there is no far-off outlier to make the cells crowded.
-    const cap = maxDenseCells(nAtoms);
-    if (nx * ny * nz > cap) {
-      const shrink = Math.cbrt((nx * ny * nz) / cap);
-      nx = Math.max(1, Math.floor(nx / shrink));
-      ny = Math.max(1, Math.floor(ny / shrink));
-      nz = Math.max(1, Math.floor(nz / shrink));
-    }
-  } else {
-    let minX = Infinity,
-      minY = Infinity,
-      minZ = Infinity;
-    let maxX = -Infinity,
-      maxY = -Infinity,
-      maxZ = -Infinity;
-    for (let i = 0; i < nAtoms; i++) {
-      const x = positions[i * 3];
-      const y = positions[i * 3 + 1];
-      const z = positions[i * 3 + 2];
-      if (x < minX) minX = x;
-      if (y < minY) minY = y;
-      if (z < minZ) minZ = z;
-      if (x > maxX) maxX = x;
-      if (y > maxY) maxY = y;
-      if (z > maxZ) maxZ = z;
-    }
-    originX = minX;
-    originY = minY;
-    originZ = minZ;
-    nx = Math.max(1, Math.floor((maxX - minX) / cellSize) + 1);
-    ny = Math.max(1, Math.floor((maxY - minY) / cellSize) + 1);
-    nz = Math.max(1, Math.floor((maxZ - minZ) / cellSize) + 1);
-    if (nx * ny * nz > maxDenseCells(nAtoms)) {
-      return sparseBondsDistance(
-        positions,
-        atomRadii,
-        atomMetal,
-        nAtoms,
-        scale,
-        plan,
-        [minX, minY, minZ],
-        [nx, ny, nz],
-      );
-    }
-  }
-
-  const nyz = ny * nz;
-  const nCells = nx * ny * nz;
-
-  // CSR cell list: assign every atom a cell index, then counting-sort into a flat array.
-  const atomCell = new Uint32Array(nAtoms);
-  const cellStart = new Uint32Array(nCells + 1);
-
-  // In PBC mode, work off positions wrapped into the home cell `[0,1)`. The
-  // cell-list distance path derives its neighbor shift from the cell-index
-  // wrap (±1 box vector), which is only consistent with the atom coordinates
-  // when those coordinates already lie in the home cell. Crystal inputs do NOT
-  // satisfy this: `crystal::expand_symmetry` only centroid-wraps each symmetry
-  // image, so its atoms sit at fractional coords outside `[0,1)`. Using the raw
-  // (unwrapped) coordinates there makes a cross-face bond compute ~1 box too
-  // long and get dropped (Issue #558). Bond inference returns only index pairs,
-  // so wrapping internally changes connectivity to be correct without affecting
-  // any downstream positions.
-  const pbcPositions = usePbc ? new Float32Array(nAtoms * 3) : positions;
-
-  if (usePbc) {
-    const bi0 = boxInv![0],
-      bi1 = boxInv![1],
-      bi2 = boxInv![2];
-    const bi3 = boxInv![3],
-      bi4 = boxInv![4],
-      bi5 = boxInv![5];
-    const bi6 = boxInv![6],
-      bi7 = boxInv![7],
-      bi8 = boxInv![8];
-    const b0 = box![0],
-      b1 = box![1],
-      b2 = box![2];
-    const b3 = box![3],
-      b4 = box![4],
-      b5 = box![5];
-    const b6 = box![6],
-      b7 = box![7],
-      b8 = box![8];
-    const nxF = nx,
-      nyF = ny,
-      nzF = nz;
-    for (let i = 0; i < nAtoms; i++) {
-      const px = positions[i * 3];
-      const py = positions[i * 3 + 1];
-      const pz = positions[i * 3 + 2];
-      let fx = bi0 * px + bi3 * py + bi6 * pz;
-      let fy = bi1 * px + bi4 * py + bi7 * pz;
-      let fz = bi2 * px + bi5 * py + bi8 * pz;
-      fx = fx - Math.floor(fx);
-      fy = fy - Math.floor(fy);
-      fz = fz - Math.floor(fz);
-      // Store the home-cell Cartesian position for the distance loops below.
-      pbcPositions[i * 3] = b0 * fx + b3 * fy + b6 * fz;
-      pbcPositions[i * 3 + 1] = b1 * fx + b4 * fy + b7 * fz;
-      pbcPositions[i * 3 + 2] = b2 * fx + b5 * fy + b8 * fz;
-      let cx = (fx * nxF) | 0;
-      let cy = (fy * nyF) | 0;
-      let cz = (fz * nzF) | 0;
-      if (cx >= nxF) cx = nxF - 1;
-      if (cy >= nyF) cy = nyF - 1;
-      if (cz >= nzF) cz = nzF - 1;
-      const idx = cx * nyz + cy * nz + cz;
-      atomCell[i] = idx;
-      cellStart[idx + 1]++;
-    }
-  } else {
-    for (let i = 0; i < nAtoms; i++) {
-      const px = positions[i * 3] - originX;
-      const py = positions[i * 3 + 1] - originY;
-      const pz = positions[i * 3 + 2] - originZ;
-      let cx = (px / cellSize) | 0;
-      let cy = (py / cellSize) | 0;
-      let cz = (pz / cellSize) | 0;
-      if (cx >= nx) cx = nx - 1;
-      if (cy >= ny) cy = ny - 1;
-      if (cz >= nz) cz = nz - 1;
-      const idx = cx * nyz + cy * nz + cz;
-      atomCell[i] = idx;
-      cellStart[idx + 1]++;
-    }
-  }
-
-  // Prefix-sum the per-cell counts, then scatter atoms into cellAtoms.
-  for (let c = 0; c < nCells; c++) {
-    cellStart[c + 1] += cellStart[c];
-  }
-  const cellAtoms = new Uint32Array(nAtoms);
-  // Use cellStart as a moving cursor; restore afterward by shifting.
-  for (let i = 0; i < nAtoms; i++) {
-    const c = atomCell[i];
-    const pos = cellStart[c]++;
-    cellAtoms[pos] = i;
-  }
-  // Shift cellStart back so cellStart[c] points to the start of cell c again.
-  for (let c = nCells; c > 0; c--) {
-    cellStart[c] = cellStart[c - 1];
-  }
-  cellStart[0] = 0;
-
-  // Output buffer — grows by doubling.
-  let outBuf = new Uint32Array(Math.min(nAtoms * 8, 1024));
-  let outLen = 0;
-
-  const pushBond = (a: number, b: number): void => {
-    if (outLen + 2 > outBuf.length) {
-      const grown = new Uint32Array(outBuf.length * 2);
-      grown.set(outBuf);
-      outBuf = grown;
-    }
-    outBuf[outLen++] = a;
-    outBuf[outLen++] = b;
-  };
-
-  const minDistSq = MIN_BOND_DIST * MIN_BOND_DIST;
-
-  if (usePbc) {
-    const b = box!;
-    const b0 = b[0],
-      b1 = b[1],
-      b2 = b[2];
-    const b3 = b[3],
-      b4 = b[4],
-      b5 = b[5];
-    const b6 = b[6],
-      b7 = b[7],
-      b8 = b[8];
-
-    // Per-neighbor-cell shift: when the cell index wraps around the box,
-    // shift the neighbor atom by ±box vector(s) so the inner pair loop can
-    // do plain Cartesian distance. Avoids running the minimum-image
-    // transform (9 mults + 3 Math.round + 9 mults) for *every* candidate
-    // pair — instead it's amortized over all atoms in the neighbor cell.
-    //
-    // This half-shell scheme is only correct when each axis has ≥ 3 cells.
-    // With exactly 2 cells, a cell's +1 and −1 neighbours along an axis
-    // collapse to the *same* cell but need opposite box shifts, while the
-    // half-shell visits it once (with only the +1 shift) and same-cell pairs
-    // get no shift at all — so both the wrap-around image and the direct
-    // image cannot be represented and the min-image distance is wrong (e.g.
-    // NaCl's 5.64 Å cube → 2 cells/axis produced spurious bonds). For such
-    // small boxes we fall back to the exact per-pair minimum-image transform.
-    // Wide atoms search `reach` cells either way, so they need 2·reach + 1
-    // distinct cells per axis for the same reason.
-    const minCells = plan.wide.length > 0 ? 2 * plan.reach + 1 : 3;
-    if (nx < minCells || ny < minCells || nz < minCells) {
-      const bi0 = boxInv![0],
-        bi1 = boxInv![1],
-        bi2 = boxInv![2];
-      const bi3 = boxInv![3],
-        bi4 = boxInv![4],
-        bi5 = boxInv![5];
-      const bi6 = boxInv![6],
-        bi7 = boxInv![7],
-        bi8 = boxInv![8];
-      // Brute-force min-image: at most a few dozen atoms per cell × few cells.
-      for (let i = 0; i < nAtoms; i++) {
-        const ix3 = i * 3;
-        const pix = pbcPositions[ix3];
-        const piy = pbcPositions[ix3 + 1];
-        const piz = pbcPositions[ix3 + 2];
-        const ri = atomRadii[i];
-        const mi = atomMetal[i];
-        for (let j = i + 1; j < nAtoms; j++) {
-          const jx3 = j * 3;
-          let dx = pbcPositions[jx3] - pix;
-          let dy = pbcPositions[jx3 + 1] - piy;
-          let dz = pbcPositions[jx3 + 2] - piz;
-          let sx = bi0 * dx + bi3 * dy + bi6 * dz;
-          let sy = bi1 * dx + bi4 * dy + bi7 * dz;
-          let sz = bi2 * dx + bi5 * dy + bi8 * dz;
-          sx -= Math.round(sx);
-          sy -= Math.round(sy);
-          sz -= Math.round(sz);
-          dx = b0 * sx + b3 * sy + b6 * sz;
-          dy = b1 * sx + b4 * sy + b7 * sz;
-          dz = b2 * sx + b5 * sy + b8 * sz;
-          const distSq = dx * dx + dy * dy + dz * dz;
-          const th = (ri + atomRadii[j]) * scale;
-          if (distSq > minDistSq && distSq <= th * th && (mi & atomMetal[j]) === 0) {
-            pushBond(i, j);
-          }
-        }
-      }
-      return outBuf.slice(0, outLen);
-    }
-
-    for (let ix = 0; ix < nx; ix++) {
-      for (let iy = 0; iy < ny; iy++) {
-        for (let iz = 0; iz < nz; iz++) {
-          const cellIdx = ix * nyz + iy * nz + iz;
-          const aStart = cellStart[cellIdx];
-          const aEnd = cellStart[cellIdx + 1];
-          if (aStart === aEnd) continue;
-
-          // Self-cell pairs: same image, no shift.
-          for (let a = aStart; a < aEnd; a++) {
-            const i = cellAtoms[a];
-            const ix3 = i * 3;
-            const pix = pbcPositions[ix3];
-            const piy = pbcPositions[ix3 + 1];
-            const piz = pbcPositions[ix3 + 2];
-            const ri = atomRadii[i];
-            const mi = atomMetal[i];
-            for (let b2i = a + 1; b2i < aEnd; b2i++) {
-              const j = cellAtoms[b2i];
-              const jx3 = j * 3;
-              const dx = pbcPositions[jx3] - pix;
-              const dy = pbcPositions[jx3 + 1] - piy;
-              const dz = pbcPositions[jx3 + 2] - piz;
-              const distSq = dx * dx + dy * dy + dz * dz;
-              const th = (ri + atomRadii[j]) * scale;
-              if (distSq > minDistSq && distSq <= th * th && (mi & atomMetal[j]) === 0) {
-                if (i < j) pushBond(i, j);
-                else pushBond(j, i);
-              }
-            }
-          }
-
-          // Neighbor-cell pairs (half-shell). For each visited neighbor,
-          // compute one shift vector and reuse it for all atoms in that cell.
-          for (let o = 0; o < N_OFFSETS; o++) {
-            const dxo = OFFSETS[o * 3];
-            const dyo = OFFSETS[o * 3 + 1];
-            const dzo = OFFSETS[o * 3 + 2];
-
-            // Detect per-axis wrap and accumulate the shift in fractional
-            // units (-1, 0, or +1 along each box vector).
-            let wx = 0;
-            let wy = 0;
-            let wz = 0;
-            let jx = ix + dxo;
-            let jy = iy + dyo;
-            let jz = iz + dzo;
-            if (jx < 0) {
-              jx += nx;
-              wx = -1;
-            } else if (jx >= nx) {
-              jx -= nx;
-              wx = 1;
-            }
-            if (jy < 0) {
-              jy += ny;
-              wy = -1;
-            } else if (jy >= ny) {
-              jy -= ny;
-              wy = 1;
-            }
-            if (jz < 0) {
-              jz += nz;
-              wz = -1;
-            } else if (jz >= nz) {
-              jz -= nz;
-              wz = 1;
-            }
-            const nbrIdx = jx * nyz + jy * nz + jz;
-            // In very small boxes, wrapped neighbor can map back to self — skip to avoid dup.
-            if (nbrIdx === cellIdx) continue;
-            const bStart = cellStart[nbrIdx];
-            const bEnd = cellStart[nbrIdx + 1];
-            if (bStart === bEnd) continue;
-
-            // Cartesian shift to apply to neighbor atom positions.
-            const shiftX = wx * b0 + wy * b3 + wz * b6;
-            const shiftY = wx * b1 + wy * b4 + wz * b7;
-            const shiftZ = wx * b2 + wy * b5 + wz * b8;
-
-            for (let a = aStart; a < aEnd; a++) {
-              const i = cellAtoms[a];
-              const ix3 = i * 3;
-              const pix = pbcPositions[ix3];
-              const piy = pbcPositions[ix3 + 1];
-              const piz = pbcPositions[ix3 + 2];
-              const ri = atomRadii[i];
-              const mi = atomMetal[i];
-              for (let bb = bStart; bb < bEnd; bb++) {
-                const j = cellAtoms[bb];
-                const jx3 = j * 3;
-                const dx = pbcPositions[jx3] + shiftX - pix;
-                const dy = pbcPositions[jx3 + 1] + shiftY - piy;
-                const dz = pbcPositions[jx3 + 2] + shiftZ - piz;
-                const distSq = dx * dx + dy * dy + dz * dz;
-                const th = (ri + atomRadii[j]) * scale;
-                if (distSq > minDistSq && distSq <= th * th && (mi & atomMetal[j]) === 0) {
-                  if (i < j) pushBond(i, j);
-                  else pushBond(j, i);
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  } else {
-    // Non-PBC: plain Cartesian distance, no minimum-image math.
-    for (let ix = 0; ix < nx; ix++) {
-      for (let iy = 0; iy < ny; iy++) {
-        for (let iz = 0; iz < nz; iz++) {
-          const cellIdx = ix * nyz + iy * nz + iz;
-          const aStart = cellStart[cellIdx];
-          const aEnd = cellStart[cellIdx + 1];
-
-          for (let a = aStart; a < aEnd; a++) {
-            const i = cellAtoms[a];
-            const ix3 = i * 3;
-            const pix = positions[ix3];
-            const piy = positions[ix3 + 1];
-            const piz = positions[ix3 + 2];
-            const ri = atomRadii[i];
-            const mi = atomMetal[i];
-            for (let b2i = a + 1; b2i < aEnd; b2i++) {
-              const j = cellAtoms[b2i];
-              const jx3 = j * 3;
-              const dx = positions[jx3] - pix;
-              const dy = positions[jx3 + 1] - piy;
-              const dz = positions[jx3 + 2] - piz;
-              const distSq = dx * dx + dy * dy + dz * dz;
-              const th = (ri + atomRadii[j]) * scale;
-              if (distSq > minDistSq && distSq <= th * th && (mi & atomMetal[j]) === 0) {
-                if (i < j) pushBond(i, j);
-                else pushBond(j, i);
-              }
-            }
-          }
-
-          for (let o = 0; o < N_OFFSETS; o++) {
-            const jx = ix + OFFSETS[o * 3];
-            const jy = iy + OFFSETS[o * 3 + 1];
-            const jz = iz + OFFSETS[o * 3 + 2];
-            if (jx < 0 || jx >= nx || jy < 0 || jy >= ny || jz < 0 || jz >= nz) continue;
-            const nbrIdx = jx * nyz + jy * nz + jz;
-            const bStart = cellStart[nbrIdx];
-            const bEnd = cellStart[nbrIdx + 1];
-            for (let a = aStart; a < aEnd; a++) {
-              const i = cellAtoms[a];
-              const ix3 = i * 3;
-              const pix = positions[ix3];
-              const piy = positions[ix3 + 1];
-              const piz = positions[ix3 + 2];
-              const ri = atomRadii[i];
-              const mi = atomMetal[i];
-              for (let bb = bStart; bb < bEnd; bb++) {
-                const j = cellAtoms[bb];
-                const jx3 = j * 3;
-                const dx = positions[jx3] - pix;
-                const dy = positions[jx3 + 1] - piy;
-                const dz = positions[jx3 + 2] - piz;
-                const distSq = dx * dx + dy * dy + dz * dz;
-                const th = (ri + atomRadii[j]) * scale;
-                if (distSq > minDistSq && distSq <= th * th && (mi & atomMetal[j]) === 0) {
-                  if (i < j) pushBond(i, j);
-                  else pushBond(j, i);
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // Wide atoms: the cells beyond the half shell, within their reach. In PBC
-  // mode a wrapped cell carries the matching box-vector shift; there are at
-  // least 2·reach + 1 cells per axis, so one wrap is all an offset can need.
-  if (plan.wide.length > 0) {
-    const far = farOffsets(plan.reach);
-    const nFar = far.length / 3;
-    const b = usePbc ? box! : null;
-    const isWide = plan.isWide;
-    for (let w = 0; w < plan.wide.length; w++) {
-      const i = plan.wide[w];
-      const c = atomCell[i];
-      const ix = Math.floor(c / nyz);
-      const iy = Math.floor(c / nz) % ny;
-      const iz = c % nz;
-      const pix = pbcPositions[i * 3];
-      const piy = pbcPositions[i * 3 + 1];
-      const piz = pbcPositions[i * 3 + 2];
-      const ri = atomRadii[i];
-      const mi = atomMetal[i];
-      for (let o = 0; o < nFar; o++) {
-        let jx = ix + far[o * 3];
-        let jy = iy + far[o * 3 + 1];
-        let jz = iz + far[o * 3 + 2];
-        let shiftX = 0;
-        let shiftY = 0;
-        let shiftZ = 0;
-        if (b) {
-          const wx = jx < 0 ? -1 : jx >= nx ? 1 : 0;
-          const wy = jy < 0 ? -1 : jy >= ny ? 1 : 0;
-          const wz = jz < 0 ? -1 : jz >= nz ? 1 : 0;
-          jx -= wx * nx;
-          jy -= wy * ny;
-          jz -= wz * nz;
-          shiftX = wx * b[0] + wy * b[3] + wz * b[6];
-          shiftY = wx * b[1] + wy * b[4] + wz * b[7];
-          shiftZ = wx * b[2] + wy * b[5] + wz * b[8];
-        } else if (jx < 0 || jx >= nx || jy < 0 || jy >= ny || jz < 0 || jz >= nz) {
-          continue;
-        }
-        const nbrIdx = jx * nyz + jy * nz + jz;
-        for (let bb = cellStart[nbrIdx]; bb < cellStart[nbrIdx + 1]; bb++) {
-          const j = cellAtoms[bb];
-          if (isWide[j] === 1 && j < i) continue; // checked from j
-          const dx = pbcPositions[j * 3] + shiftX - pix;
-          const dy = pbcPositions[j * 3 + 1] + shiftY - piy;
-          const dz = pbcPositions[j * 3 + 2] + shiftZ - piz;
-          const distSq = dx * dx + dy * dy + dz * dz;
-          const th = (ri + atomRadii[j]) * scale;
-          if (distSq > minDistSq && distSq <= th * th && (mi & atomMetal[j]) === 0) {
-            if (i < j) pushBond(i, j);
-            else pushBond(j, i);
-          }
-        }
-      }
-    }
-  }
-
-  return outBuf.slice(0, outLen);
+  return n === pairs.length ? pairs : pairs.slice(0, n);
 }
 
 /**
- * Width of the cell spanned by `box` (row vectors a, b, c) along each axis:
- * the spacing of the lattice planes parallel to the other two vectors,
- * `volume / |b × c|` for a, and so on.
+ * Volume of the cell spanned by `box` (row vectors a, b, c) and its width along
+ * each axis: the spacing of the lattice planes parallel to the other two
+ * vectors, `volume / |b × c|` for a, and so on.
  */
-function planeSpacings(box: Float32Array): [number, number, number] {
+function cellShape(box: Float32Array): { volume: number; spacings: [number, number, number] } {
   const [ax, ay, az, bx, by, bz, cx, cy, cz] = box;
   const bc = [by * cz - bz * cy, bz * cx - bx * cz, bx * cy - by * cx];
   const ca = [cy * az - cz * ay, cz * ax - cx * az, cx * ay - cy * ax];
   const ab = [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx];
   const volume = Math.abs(ax * bc[0] + ay * bc[1] + az * bc[2]);
   const len = (v: number[]): number => Math.hypot(v[0], v[1], v[2]);
-  return [volume / len(bc), volume / len(ca), volume / len(ab)];
-}
-
-/**
- * Non-periodic inference over only the occupied cells, for a grid too large
- * to hold densely. Cells are visited in the dense grid's (x, y, z) order and
- * each one's pairs in the same sequence as the dense loop (own pairs, then
- * each half-shell neighbor), so it finds the same bonds in the same order;
- * neighbor cells are found by binary search.
- */
-function sparseBondsDistance(
-  positions: Float32Array,
-  radii: Float32Array,
-  metal: Uint8Array,
-  nAtoms: number,
-  scale: number,
-  plan: DistanceScanPlan,
-  origin: [number, number, number],
-  gridDims: [number, number, number],
-): Uint32Array {
-  // Cell keys are doubles: past 2^52 cells `k + 1 === k`, so a neighbour one
-  // cell over would compare as out of range. Clamp like the Rust scan's
-  // saturating integer keys — atoms beyond share the last cell, and the pair
-  // test still measures their true distance.
-  const dims = gridDims.map((d) => Math.min(d, 2 ** 52)) as [number, number, number];
-  const keys = new Float64Array(nAtoms * 3);
-  for (let i = 0; i < nAtoms; i++) {
-    for (let k = 0; k < 3; k++) {
-      keys[i * 3 + k] = Math.min(
-        Math.floor((positions[i * 3 + k] - origin[k]) / plan.cellSize),
-        dims[k] - 1,
-      );
-    }
-  }
-  const cmpKey = (a: number, bx: number, by: number, bz: number): number =>
-    keys[a * 3] - bx || keys[a * 3 + 1] - by || keys[a * 3 + 2] - bz;
-  const order = new Uint32Array(nAtoms);
-  for (let i = 0; i < nAtoms; i++) order[i] = i;
-  order.sort((a, b) => cmpKey(a, keys[b * 3], keys[b * 3 + 1], keys[b * 3 + 2]) || a - b);
-
-  // Occupied cells: the first atom of each run of equal keys.
-  const cellFirst: number[] = [];
-  for (let k = 0; k < nAtoms; k++) {
-    const a = order[k];
-    if (k === 0) {
-      cellFirst.push(0);
-      continue;
-    }
-    const p = order[k - 1];
-    if (cmpKey(a, keys[p * 3], keys[p * 3 + 1], keys[p * 3 + 2]) !== 0) cellFirst.push(k);
-  }
-  const nCells = cellFirst.length;
-  cellFirst.push(nAtoms);
-  const findCell = (x: number, y: number, z: number): number => {
-    let lo = 0;
-    let hi = nCells - 1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      const c = cmpKey(order[cellFirst[mid]], x, y, z);
-      if (c === 0) return mid;
-      if (c < 0) lo = mid + 1;
-      else hi = mid - 1;
-    }
-    return -1;
-  };
-
-  let out = new Uint32Array(Math.min(nAtoms * 8, 1024));
-  let len = 0;
-  const minDistSq = MIN_BOND_DIST * MIN_BOND_DIST;
-  const tryPair = (i: number, j: number): void => {
-    const dx = positions[j * 3] - positions[i * 3];
-    const dy = positions[j * 3 + 1] - positions[i * 3 + 1];
-    const dz = positions[j * 3 + 2] - positions[i * 3 + 2];
-    const distSq = dx * dx + dy * dy + dz * dz;
-    const th = (radii[i] + radii[j]) * scale;
-    if (distSq <= minDistSq || distSq > th * th || (metal[i] & metal[j]) !== 0) return;
-    if (len + 2 > out.length) {
-      const grown = new Uint32Array(out.length * 2);
-      grown.set(out);
-      out = grown;
-    }
-    out[len++] = Math.min(i, j);
-    out[len++] = Math.max(i, j);
-  };
-
-  const neighbors = new Int32Array(N_OFFSETS);
-  for (let c = 0; c < nCells; c++) {
-    const start = cellFirst[c];
-    const end = cellFirst[c + 1];
-    const first = order[start];
-    const cx = keys[first * 3];
-    const cy = keys[first * 3 + 1];
-    const cz = keys[first * 3 + 2];
-    for (let o = 0; o < N_OFFSETS; o++) {
-      const jx = cx + OFFSETS[o * 3];
-      const jy = cy + OFFSETS[o * 3 + 1];
-      const jz = cz + OFFSETS[o * 3 + 2];
-      const outside = jx < 0 || jx >= dims[0] || jy < 0 || jy >= dims[1] || jz < 0 || jz >= dims[2];
-      neighbors[o] = outside ? -1 : findCell(jx, jy, jz);
-    }
-    for (let a = start; a < end; a++) {
-      for (let b = a + 1; b < end; b++) tryPair(order[a], order[b]);
-    }
-    for (let o = 0; o < N_OFFSETS; o++) {
-      const n = neighbors[o];
-      if (n < 0) continue;
-      for (let a = start; a < end; a++) {
-        for (let b = cellFirst[n]; b < cellFirst[n + 1]; b++) tryPair(order[a], order[b]);
-      }
-    }
-  }
-
-  // Wide atoms: the cells beyond the half shell, within their reach.
-  if (plan.wide.length > 0) {
-    const far = farOffsets(plan.reach);
-    for (let w = 0; w < plan.wide.length; w++) {
-      const i = plan.wide[w];
-      for (let o = 0; o < far.length; o += 3) {
-        const jx = keys[i * 3] + far[o];
-        const jy = keys[i * 3 + 1] + far[o + 1];
-        const jz = keys[i * 3 + 2] + far[o + 2];
-        if (jx < 0 || jx >= dims[0] || jy < 0 || jy >= dims[1] || jz < 0 || jz >= dims[2]) continue;
-        const n = findCell(jx, jy, jz);
-        if (n < 0) continue;
-        for (let b = cellFirst[n]; b < cellFirst[n + 1]; b++) {
-          const j = order[b];
-          if (plan.isWide[j] !== 1 || j > i) tryPair(i, j);
-        }
-      }
-    }
-  }
-  return out.slice(0, len);
+  return { volume, spacings: [volume / len(bc), volume / len(ca), volume / len(ab)] };
 }

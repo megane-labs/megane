@@ -424,7 +424,7 @@ describe("executeReplicate image-aware bond connectivity", () => {
     // g = (−1,0,0). Image 0 (ix=0): J_x = 0−(−1)=1 → atom 1 in image 1 (index 3):
     //   interior reconnection (atoms 9 and 11 → 2 Å apart, a real bond).
     // Image 1 (ix=1): J_x = 1−(−1)=2 → mod 2 = 0 → atom 1 in image 0 (index 1):
-    //   supercell-boundary wrap (downstream processPbcBonds splits it).
+    //   supercell-boundary wrap (the downstream add_bond node splits it).
     expect(Array.from(s.bonds)).toEqual([0, 3, 2, 1]);
     expect(s.nBonds).toBe(2);
   });

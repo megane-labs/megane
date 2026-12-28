@@ -7,8 +7,7 @@ import type {
   PeriodicImageMap,
 } from "../types";
 import {
-  inferBondsDistanceJS,
-  bondRadiusTable,
+  inferDistanceBonds,
   DEFAULT_BOND_SCALE,
   DEFAULT_VDW_BOND_SCALE,
   type DistanceBondOptions,
@@ -16,14 +15,11 @@ import {
 import { invert3x3 } from "./mathUtils";
 import { positionsWithPeriodicImages } from "../../logic/periodicImages";
 import { collectDisplaySites, displaySiteKey, type DisplaySite } from "./displaySites";
-import {
-  minimumImageTargetShift,
-  periodicDisplacementsWithinCutoff,
-} from "./periodicDisplacements";
+import { minimumImageTargetShift } from "./periodicDisplacements";
 
 /**
- * Result of PBC bond processing: normal bonds kept as-is,
- * PBC-crossing bonds replaced with half-bonds to ghost atoms.
+ * Bonds ready to draw: those inside the cell as they are, those crossing a
+ * periodic boundary replaced with half-bonds to ghost atoms.
  */
 export interface PbcBondResult {
   bondIndices: Uint32Array;
@@ -72,7 +68,7 @@ export type DistanceBondParams = Pick<
 >;
 
 /**
- * The scale and options `params` asks `inferBondsDistanceJS` for: covalent
+ * The scale and options `params` asks `inferDistanceBonds` for: covalent
  * radii at `bondScale` (default 1.3) with the metal rule, or — for
  * `bondRadiusSet: "vdw"` — the legacy van der Waals radii at `vdwScale`
  * (default 0.6).
@@ -93,152 +89,107 @@ export function distanceBondCriterion(params: DistanceBondParams): {
   };
 }
 
-/** Pairs of `[0, nAtoms)` bonded by distance under `params` (see `inferBondsDistanceJS`). */
-function inferDistancePairs(
-  positions: Float32Array,
-  elements: Uint8Array,
-  nAtoms: number,
-  box: Float32Array | null,
-  params: DistanceBondParams,
-): Uint32Array {
-  const { scale, options } = distanceBondCriterion(params);
-  return inferBondsDistanceJS(positions, elements, nAtoms, scale, box, options);
+/** The atoms of a structure or of one trajectory frame, in their cell. */
+interface PlacedAtoms {
+  positions: Float32Array;
+  elements: Uint8Array;
+  nAtoms: number;
+  box: Float32Array | null;
 }
 
 /**
- * Infer a periodic bond topology without moving structural coordinates.
- * Multiple valid images of the same atom pair remain distinct topology edges.
+ * Bonds between atoms by distance, without moving any of them. Several periodic
+ * images of one atom within reach of another are separate bonds.
  */
 function inferDistancePeriodicTopology(
-  particle: ParticleData,
+  atoms: PlacedAtoms,
   params: DistanceBondParams,
 ): PeriodicBondTopologyData {
-  const snapshot = particle.source;
-  const pairs = inferDistancePairs(
-    snapshot.positions,
-    snapshot.elements,
-    snapshot.nAtoms,
-    snapshot.box,
-    params,
-  );
   const { scale, options } = distanceBondCriterion(params);
-  const radii = bondRadiusTable(options.radii, options.radiusSet);
-  const box = snapshot.box;
-  const inverse = box && box.some((value) => value !== 0) ? invert3x3(box) : null;
-  if (!box || !inverse) return topologyFromPairs(pairs, null, particle);
-
-  const bondIndices: number[] = [];
-  const shifts: number[] = [];
-  const seen = new Set<string>();
-  for (let bond = 0; bond < pairs.length / 2; bond++) {
-    const source = pairs[bond * 2];
-    const target = pairs[bond * 2 + 1];
-    const dx = snapshot.positions[target * 3] - snapshot.positions[source * 3];
-    const dy = snapshot.positions[target * 3 + 1] - snapshot.positions[source * 3 + 1];
-    const dz = snapshot.positions[target * 3 + 2] - snapshot.positions[source * 3 + 2];
-    const cutoff = (radii[snapshot.elements[source]] + radii[snapshot.elements[target]]) * scale;
-    for (const [, , , a, b, c] of periodicDisplacementsWithinCutoff(
-      dx,
-      dy,
-      dz,
-      box,
-      inverse,
-      cutoff * cutoff,
-    )) {
-      const key = `${source}:${target}:${a}:${b}:${c}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      bondIndices.push(source, target);
-      shifts.push(a, b, c);
-    }
-  }
-
+  const { positions, elements, nAtoms, box } = atoms;
+  const { pairs, shifts } = inferDistanceBonds(positions, elements, nAtoms, scale, box, options);
   return {
-    bondIndices: new Uint32Array(bondIndices),
-    targetLatticeShifts: new Int32Array(shifts),
+    bondIndices: pairs,
+    targetLatticeShifts: shifts ?? new Int32Array((pairs.length / 2) * 3),
     bondOrders: null,
   };
 }
 
-/** Materialize exact periodic topology as ordinary bonds plus ghost endpoints. */
+/**
+ * Draw a periodic topology as ordinary bonds (OVITO-style). A bond that leaves
+ * the cell becomes two half-bonds: from each of its atoms to a ghost, a copy of
+ * the other atom at the image next to it.
+ *
+ * Ghosts are appended after the first `nAtoms` atoms of the positions/elements
+ * arrays so the impostor bond renderer handles them without modification. Their
+ * indices start at `nAtoms`, so anything the buffers hold past `nAtoms` is
+ * dropped rather than left between the real atoms and the ghosts, where it
+ * would take the ghosts' indices.
+ */
 function renderPeriodicTopology(
-  particle: ParticleData,
+  atoms: PlacedAtoms,
   topology: PeriodicBondTopologyData,
 ): PbcBondResult {
-  const snapshot = particle.source;
-  const box = snapshot.box;
-  if (!box || !box.some((value) => value !== 0)) {
-    return {
-      bondIndices: topology.bondIndices,
-      bondOrders: topology.bondOrders,
-      nBonds: topology.bondIndices.length / 2,
-      positions: null,
-      elements: null,
-      nAtoms: 0,
-    };
+  const { positions, elements, nAtoms, box } = atoms;
+  const { bondIndices, targetLatticeShifts: shifts, bondOrders } = topology;
+  const nBonds = bondIndices.length / 2;
+  let nCrossing = 0;
+  for (let s = 0; s < nBonds * 3; s += 3) {
+    if (shifts[s] !== 0 || shifts[s + 1] !== 0 || shifts[s + 2] !== 0) nCrossing++;
+  }
+  if (!box || nCrossing === 0) {
+    return { bondIndices, bondOrders, nBonds, positions: null, elements: null, nAtoms: 0 };
   }
 
-  const bonds: number[] = [];
-  const orders: number[] = [];
-  const ghostSources: number[] = [];
-  const ghostShifts: number[] = [];
-  const ghostElements: number[] = [];
-  let ghostIndex = snapshot.nAtoms;
-  for (let bond = 0; bond < topology.bondIndices.length / 2; bond++) {
-    const source = topology.bondIndices[bond * 2];
-    const target = topology.bondIndices[bond * 2 + 1];
-    const a = topology.targetLatticeShifts[bond * 3];
-    const b = topology.targetLatticeShifts[bond * 3 + 1];
-    const c = topology.targetLatticeShifts[bond * 3 + 2];
+  const nGhosts = nCrossing * 2;
+  const outBonds = new Uint32Array((nBonds + nCrossing) * 2);
+  const outOrders = bondOrders && new Uint8Array(nBonds + nCrossing);
+  const sourceIndices = new Uint32Array(nGhosts);
+  const latticeShifts = new Int32Array(nGhosts * 3);
+  const outElements = new Uint8Array(nAtoms + nGhosts);
+  outElements.set(elements.subarray(0, nAtoms));
+  let ghost = 0;
+  let out = 0;
+  for (let bond = 0; bond < nBonds; bond++) {
+    const source = bondIndices[bond * 2];
+    const target = bondIndices[bond * 2 + 1];
+    const a = shifts[bond * 3];
+    const b = shifts[bond * 3 + 1];
+    const c = shifts[bond * 3 + 2];
     if (a === 0 && b === 0 && c === 0) {
-      bonds.push(source, target);
-      if (topology.bondOrders) orders.push(topology.bondOrders[bond]);
+      outBonds[out * 2] = source;
+      outBonds[out * 2 + 1] = target;
+      if (outOrders) outOrders[out] = bondOrders![bond];
+      out++;
       continue;
     }
-
-    // The target's image next to the source…
-    ghostSources.push(target);
-    ghostShifts.push(a, b, c);
-    ghostElements.push(snapshot.elements[target]);
-    bonds.push(source, ghostIndex++);
-    if (topology.bondOrders) orders.push(topology.bondOrders[bond]);
-
-    // …and the source's image next to the target.
-    ghostSources.push(source);
-    ghostShifts.push(-a, -b, -c);
-    ghostElements.push(snapshot.elements[source]);
-    bonds.push(target, ghostIndex++);
-    if (topology.bondOrders) orders.push(topology.bondOrders[bond]);
+    // The target's image next to the source, then the source's next to the target.
+    for (let end = 0; end < 2; end++) {
+      const copied = end === 0 ? target : source;
+      const sign = end === 0 ? 1 : -1;
+      sourceIndices[ghost] = copied;
+      latticeShifts[ghost * 3] = sign * a;
+      latticeShifts[ghost * 3 + 1] = sign * b;
+      latticeShifts[ghost * 3 + 2] = sign * c;
+      outElements[nAtoms + ghost] = elements[copied];
+      outBonds[out * 2] = end === 0 ? source : target;
+      outBonds[out * 2 + 1] = nAtoms + ghost;
+      if (outOrders) outOrders[out] = bondOrders![bond];
+      ghost++;
+      out++;
+    }
   }
 
-  if (ghostSources.length === 0) {
-    return {
-      bondIndices: new Uint32Array(bonds),
-      bondOrders: topology.bondOrders ? new Uint8Array(orders) : null,
-      nBonds: bonds.length / 2,
-      positions: null,
-      elements: null,
-      nAtoms: 0,
-    };
-  }
-
-  const imageMap: PeriodicImageMap = {
-    sourceIndices: new Uint32Array(ghostSources),
-    latticeShifts: new Int32Array(ghostShifts),
-  };
-  const positions = positionsWithPeriodicImages(snapshot.positions, snapshot.nAtoms, imageMap, box);
-  const elements = new Uint8Array(snapshot.elements.length + ghostElements.length);
-  elements.set(snapshot.elements);
-  elements.set(ghostElements, snapshot.elements.length);
+  const imageMap: PeriodicImageMap = { sourceIndices, latticeShifts };
   return {
-    bondIndices: new Uint32Array(bonds),
-    bondOrders: topology.bondOrders ? new Uint8Array(orders) : null,
-    nBonds: bonds.length / 2,
-    positions,
-    elements,
-    nAtoms: elements.length,
+    bondIndices: outBonds,
+    bondOrders: outOrders,
+    nBonds: out,
+    positions: positionsWithPeriodicImages(positions, nAtoms, imageMap, box),
+    elements: outElements,
+    nAtoms: nAtoms + nGhosts,
     imageMap,
-    ghostSourceIndices: imageMap.sourceIndices,
+    ghostSourceIndices: sourceIndices,
   };
 }
 
@@ -313,182 +264,6 @@ export function expandPeriodicTopologyForDrawingBoundary(
 }
 
 /**
- * Process bonds for periodic boundary conditions (OVITO-style).
- *
- * Bonds that cross PBC are replaced with two half-bonds:
- * - atom A → ghost position of B (minimum-image near A)
- * - atom B → ghost position of A (minimum-image near B)
- *
- * Ghost atoms are appended after the first `nAtoms` atoms of the
- * positions/elements arrays so the existing impostor bond renderer handles
- * them without modification. Ghost indices start at `nAtoms`, so anything the
- * buffers hold past `nAtoms` is dropped rather than left between the real
- * atoms and the ghosts, where it would take the ghosts' indices.
- */
-export function processPbcBonds(
-  bondIndices: Uint32Array,
-  bondOrders: Uint8Array | null,
-  positions: Float32Array,
-  elements: Uint8Array,
-  nAtoms: number,
-  box: Float32Array | null,
-): PbcBondResult {
-  if (!box || !box.some((v) => v !== 0)) {
-    return {
-      bondIndices,
-      bondOrders,
-      nBonds: bondIndices.length / 2,
-      positions: null,
-      elements: null,
-      nAtoms: 0,
-    };
-  }
-
-  const boxInv = invert3x3(box);
-  if (!boxInv) {
-    return {
-      bondIndices,
-      bondOrders,
-      nBonds: bondIndices.length / 2,
-      positions: null,
-      elements: null,
-      nAtoms: 0,
-    };
-  }
-
-  // Threshold: half the shortest cell vector length
-  const lenA = Math.sqrt(box[0] * box[0] + box[1] * box[1] + box[2] * box[2]);
-  const lenB = Math.sqrt(box[3] * box[3] + box[4] * box[4] + box[5] * box[5]);
-  const lenC = Math.sqrt(box[6] * box[6] + box[7] * box[7] + box[8] * box[8]);
-  const half = Math.min(lenA, lenB, lenC) / 2;
-  const thresholdSq = half * half;
-
-  const nBondsIn = bondIndices.length / 2;
-
-  // First pass: count normal and PBC bonds
-  let nNormal = 0;
-  let nPbc = 0;
-  for (let b = 0; b < nBondsIn; b++) {
-    const i = bondIndices[b * 2];
-    const j = bondIndices[b * 2 + 1];
-    const dx = positions[j * 3] - positions[i * 3];
-    const dy = positions[j * 3 + 1] - positions[i * 3 + 1];
-    const dz = positions[j * 3 + 2] - positions[i * 3 + 2];
-    if (dx * dx + dy * dy + dz * dz > thresholdSq) {
-      nPbc++;
-    } else {
-      nNormal++;
-    }
-  }
-
-  if (nPbc === 0) {
-    // No PBC bonds — return original data unchanged
-    return {
-      bondIndices,
-      bondOrders,
-      nBonds: nBondsIn,
-      positions: null,
-      elements: null,
-      nAtoms: 0,
-    };
-  }
-
-  // Allocate: normal bonds + 2 half-bonds per PBC bond
-  const totalBonds = nNormal + nPbc * 2;
-  const outBonds = new Uint32Array(totalBonds * 2);
-  const outOrders = bondOrders ? new Uint8Array(totalBonds) : null;
-
-  // Ghost atoms: 2 per PBC bond, each a copy of the atom at the bond's other end
-  const ghostPositions: number[] = [];
-  const ghostElements: number[] = [];
-  const ghostSources: number[] = [];
-  let ghostIdx = nAtoms;
-  let outIdx = 0;
-
-  for (let b = 0; b < nBondsIn; b++) {
-    const i = bondIndices[b * 2];
-    const j = bondIndices[b * 2 + 1];
-    const dx = positions[j * 3] - positions[i * 3];
-    const dy = positions[j * 3 + 1] - positions[i * 3 + 1];
-    const dz = positions[j * 3 + 2] - positions[i * 3 + 2];
-    const distSq = dx * dx + dy * dy + dz * dz;
-
-    if (distSq <= thresholdSq) {
-      // Normal bond — keep as-is
-      outBonds[outIdx * 2] = i;
-      outBonds[outIdx * 2 + 1] = j;
-      if (outOrders && bondOrders) outOrders[outIdx] = bondOrders[b];
-      outIdx++;
-    } else {
-      // PBC bond — compute minimum-image displacement
-      // Convert to fractional coords
-      let sx = boxInv[0] * dx + boxInv[3] * dy + boxInv[6] * dz;
-      let sy = boxInv[1] * dx + boxInv[4] * dy + boxInv[7] * dz;
-      let sz = boxInv[2] * dx + boxInv[5] * dy + boxInv[8] * dz;
-
-      // Wrap to [-0.5, 0.5]
-      sx -= Math.round(sx);
-      sy -= Math.round(sy);
-      sz -= Math.round(sz);
-
-      // Convert back to Cartesian (minimum-image displacement)
-      const dxMin = box[0] * sx + box[3] * sy + box[6] * sz;
-      const dyMin = box[1] * sx + box[4] * sy + box[7] * sz;
-      const dzMin = box[2] * sx + box[5] * sy + box[8] * sz;
-
-      // Ghost B: minimum-image position of j near i
-      ghostPositions.push(
-        positions[i * 3] + dxMin,
-        positions[i * 3 + 1] + dyMin,
-        positions[i * 3 + 2] + dzMin,
-      );
-      ghostElements.push(elements[j]);
-      ghostSources.push(j);
-      outBonds[outIdx * 2] = i;
-      outBonds[outIdx * 2 + 1] = ghostIdx;
-      if (outOrders && bondOrders) outOrders[outIdx] = bondOrders[b];
-      outIdx++;
-      ghostIdx++;
-
-      // Ghost A: minimum-image position of i near j
-      ghostPositions.push(
-        positions[j * 3] - dxMin,
-        positions[j * 3 + 1] - dyMin,
-        positions[j * 3 + 2] - dzMin,
-      );
-      ghostElements.push(elements[i]);
-      ghostSources.push(i);
-      outBonds[outIdx * 2] = j;
-      outBonds[outIdx * 2 + 1] = ghostIdx;
-      if (outOrders && bondOrders) outOrders[outIdx] = bondOrders[b];
-      outIdx++;
-      ghostIdx++;
-    }
-  }
-
-  // Build extended positions and elements arrays: the nAtoms real atoms, then
-  // the ghosts, so ghost index nAtoms + k is the k-th ghost.
-  const nReal = nAtoms * 3;
-  const extPositions = new Float32Array(nReal + ghostPositions.length);
-  extPositions.set(positions.subarray(0, nReal));
-  extPositions.set(new Float32Array(ghostPositions), nReal);
-
-  const extElements = new Uint8Array(nAtoms + ghostElements.length);
-  extElements.set(elements.subarray(0, nAtoms));
-  extElements.set(new Uint8Array(ghostElements), nAtoms);
-
-  return {
-    bondIndices: outBonds,
-    bondOrders: outOrders,
-    nBonds: totalBonds,
-    positions: extPositions,
-    elements: extElements,
-    nAtoms: ghostIdx,
-    ghostSourceIndices: new Uint32Array(ghostSources),
-  };
-}
-
-/**
  * Distance-mode bonds for a single playback frame: the per-frame counterpart
  * of `executeAddBond`'s distance path. Host viewers must call this during
  * trajectory playback instead of reimplementing the transform (CRITICAL RULE
@@ -501,8 +276,8 @@ export function computeFrameDistanceBonds(
   box: Float32Array | null,
   params: DistanceBondParams = {},
 ): PbcBondResult {
-  const pairs = inferDistancePairs(framePositions, elements, nAtoms, box, params);
-  return processPbcBonds(pairs, null, framePositions, elements, nAtoms, box);
+  const atoms: PlacedAtoms = { positions: framePositions, elements, nAtoms, box };
+  return renderPeriodicTopology(atoms, inferDistancePeriodicTopology(atoms, params));
 }
 
 /**
@@ -517,7 +292,7 @@ export function bondDataFromSnapshotBonds(particle: ParticleData): BondData | nu
   const snapshot = particle.source;
   if (snapshot.nBonds === 0 || snapshot.bonds.length === 0) return null;
   const topology = topologyFromPairs(snapshot.bonds, snapshot.bondOrders, particle);
-  const rendered = renderPeriodicTopology(particle, topology);
+  const rendered = renderPeriodicTopology(snapshot, topology);
   return {
     type: "bond",
     sourceNodeId: particle.sourceNodeId,
@@ -557,7 +332,7 @@ export function executeAddBond(
     // metal rule, and across periodic boundaries. A structure carrying no
     // bonds at all stays bondless: edit ops assert their bond set, so deleting
     // every bond must stick.
-    topology = inferDistancePeriodicTopology(particleData, params);
+    topology = inferDistancePeriodicTopology(snapshot, params);
   } else if (params.bondSource === "file") {
     const raw = params.bondFileData;
     if (raw && raw.length >= 2) {
@@ -570,13 +345,13 @@ export function executeAddBond(
       topology = topologyFromPairs(new Uint32Array(validPairs), null, particleData);
     }
   } else if (params.bondSource === "distance") {
-    topology = inferDistancePeriodicTopology(particleData, params);
+    topology = inferDistancePeriodicTopology(snapshot, params);
   }
 
   if (!topology || topology.bondIndices.length === 0) return outputs;
   const rendered = particleData.drawingBoundary
     ? expandPeriodicTopologyForDrawingBoundary(particleData, topology)
-    : renderPeriodicTopology(particleData, topology);
+    : renderPeriodicTopology(snapshot, topology);
 
   const bond: BondData = {
     type: "bond",

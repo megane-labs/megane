@@ -208,8 +208,8 @@ function replicateSnapshot(
   // (j@(I−g)) rather than blindly at (j@I). For g=0 (intra-cell) bonds this
   // reduces to the old naive tiling. Boundary bonds that fall outside the
   // supercell wrap around (positive modulo); their endpoints end up a full
-  // supercell apart, which the downstream add_bond `processPbcBonds` step then
-  // splits into ghost-atom stubs — exactly as it does for a single cell.
+  // supercell apart, which the downstream add_bond node then splits into
+  // ghost-atom stubs — exactly as it does for a single cell.
   //
   // Per-bond integer shift g, derived from the *original* (unit-cell) box.
   const boxInv = invert3x3(box);
