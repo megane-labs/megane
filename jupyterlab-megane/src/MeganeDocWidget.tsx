@@ -66,7 +66,7 @@ function DocBody({
         // A large file comes head and tail first (readServerFile), so frame 0
         // is drawn before the rest has crossed the network.
         const filename = context.path.split("/").pop() ?? "structure";
-        const served = readServerFile(contents, request, context.path, filename, fileFromBytes);
+        const served = readServerFile(contents, request, context.path, filename);
         served.catch(() => {}); // surfaced by the await below
         await context.ready;
         perfMark("megane:open:contextReady");

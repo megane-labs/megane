@@ -61,7 +61,9 @@ describe("createServerFileSource", () => {
   });
 
   it("reads a file into a File named after its last path segment", async () => {
-    const fetchImpl = vi.fn().mockResolvedValue(new Response("ATOM"));
+    // jsdom's File does not take the Blob that Node's own Response makes.
+    const resp = { ok: true, blob: async () => new Blob(["ATOM"]) } as Response;
+    const fetchImpl = vi.fn().mockResolvedValue(resp);
     const file = await createServerFileSource("", fetchImpl).read("run/a.pdb");
     expect(fetchImpl).toHaveBeenCalledWith("/api/files/content?path=run%2Fa.pdb");
     expect(file.name).toBe("a.pdb");

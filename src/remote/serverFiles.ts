@@ -63,8 +63,9 @@ export function createServerFileSource(
     async read(path) {
       const resp = await fetchImpl(`${base}/api/files/content?path=${encodeURIComponent(path)}`);
       if (!resp.ok) throw new Error(await errorText(resp));
-      const bytes = await resp.arrayBuffer();
-      return new File([bytes], path.split("/").pop() || path);
+      // As a Blob the file never sits in the page's memory: the parse worker
+      // reads what it needs from the browser's blob storage.
+      return new File([await resp.blob()], path.split("/").pop() || path);
     },
   };
 }

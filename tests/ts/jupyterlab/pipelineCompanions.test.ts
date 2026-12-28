@@ -1,3 +1,5 @@
+// @vitest-environment node
+// Node's Response and File read their bytes back; jsdom has no such ones.
 import { describe, it, expect, vi } from "vitest";
 import type { Contents } from "@jupyterlab/services";
 import {
@@ -35,21 +37,12 @@ function fakeContents(
   const getDownloadUrl = vi.fn(async (path: string) => `/files/${path}`);
   const request = vi.fn(async (url: string) => {
     const bytes = raw ? files[url.replace(/^\/files\//, "")] : undefined;
-    return bytes
-      ? { ok: true, arrayBuffer: async () => bytes.slice().buffer }
-      : { ok: false, arrayBuffer: async () => new ArrayBuffer(0) };
+    return bytes ? new Response(bytes.slice()) : new Response(null, { status: 404 });
   });
   return { contents: { get, getDownloadUrl } as unknown as Contents.IManager, get, request };
 }
 
-async function bytesOf(file: File): Promise<Uint8Array> {
-  const buf = await new Promise<ArrayBuffer>((resolve) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as ArrayBuffer);
-    reader.readAsArrayBuffer(file);
-  });
-  return new Uint8Array(buf);
-}
+const bytesOf = async (file: File) => new Uint8Array(await file.arrayBuffer());
 
 describe("path helpers", () => {
   it("dirname / basename split on the last slash", () => {

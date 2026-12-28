@@ -98,17 +98,6 @@ declare module "@megane/hosts/progressiveFile" {
     file: Promise<File>;
   }
   export function shouldDeliverProgressively(size: number): boolean;
-  export function receiveProgressiveFile(
-    name: string,
-    size: number,
-    head: Uint8Array,
-    tail: Uint8Array,
-    toFile: (bytes: Uint8Array<ArrayBuffer>, name: string) => File,
-  ): {
-    file: ProgressiveFile;
-    deliverMiddle: (middle: Uint8Array) => void;
-    fail: (reason: unknown) => void;
-  };
 }
 
 declare module "@megane/hooks/useTemplateData" {

@@ -62,11 +62,15 @@ const contents = {
   get: vi.fn(async () => ({ content: "" })),
   getDownloadUrl: vi.fn(async (p: string) => `/files/${p}`),
 };
-const request = vi.fn(async (url: string) => ({
-  ok: true,
-  status: 200,
-  arrayBuffer: async () => new ArrayBuffer(url.includes("large") ? 200 : 10),
-}));
+const request = vi.fn(async (url: string) => {
+  const body = new ArrayBuffer(url.includes("large") ? 200 : 10);
+  return {
+    ok: true,
+    status: 200,
+    arrayBuffer: async () => body,
+    blob: async () => new Blob([body]),
+  };
+});
 
 function structureTab(path: string): Tab {
   const context = { path, ready: Promise.resolve(), model: { toString: () => "" } };

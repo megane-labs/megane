@@ -94,12 +94,6 @@ export type MeganeModulesShimChecks = [
   Assert<Equal<shimProgressive.ProgressiveFile, realProgressive.ProgressiveFile>>,
   Assert<
     Equal<
-      typeof shimProgressive.receiveProgressiveFile,
-      typeof realProgressive.receiveProgressiveFile
-    >
-  >,
-  Assert<
-    Equal<
       typeof shimProgressive.shouldDeliverProgressively,
       typeof realProgressive.shouldDeliverProgressively
     >

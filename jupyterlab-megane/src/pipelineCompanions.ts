@@ -10,8 +10,7 @@
 import type { Contents } from "@jupyterlab/services";
 import { companionFileName } from "@megane/pipeline/companionFiles";
 import type { PendingFile } from "@megane/pipeline/openFile";
-import { fileFromBytes } from "@megane/parsers/fileBytes";
-import { readServerFileBytes, type ServerRequest } from "./serverFileBytes";
+import { readServerFileBlob, type ServerRequest } from "./serverFileBytes";
 
 export interface MinimalSerializedPipeline {
   version?: number;
@@ -76,7 +75,7 @@ export async function fetchCompanion(
   path: string,
 ): Promise<File | null> {
   try {
-    return fileFromBytes(await readServerFileBytes(contents, request, path), basename(path));
+    return new File([await readServerFileBlob(contents, request, path)], basename(path));
   } catch {
     return null;
   }

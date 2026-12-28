@@ -14,7 +14,8 @@ import { basename, dirname } from "./builder/contents";
  * @param request fetches a server URL with the session's credentials
  *   (`ServerConnection.makeRequest`). Files are downloaded as raw bytes rather
  *   than through `contents.get(..., { format: "base64" })`, which would wrap a
- *   large trajectory in a JSON string a third bigger and decode it char by char.
+ *   large trajectory in a JSON string a third bigger and decode it char by char,
+ *   and as a Blob, which stays out of the page's memory.
  */
 export function createJupyterFileSource(
   contents: Pick<Contents.IManager, "get" | "getDownloadUrl">,
@@ -48,7 +49,7 @@ export function createJupyterFileSource(
     async read(path) {
       const resp = await request(await contents.getDownloadUrl(path));
       if (!resp.ok) throw new Error(`Could not read ${path}: ${resp.status} ${resp.statusText}`);
-      return new File([await resp.arrayBuffer()], basename(path));
+      return new File([await resp.blob()], basename(path));
     },
   };
 }

@@ -1,3 +1,5 @@
+// @vitest-environment node
+// Node's Response and File read their bytes back; jsdom has no such ones.
 import { describe, it, expect, vi } from "vitest";
 import { createJupyterFileSource } from "../../../jupyterlab-megane/src/remoteFiles";
 
@@ -78,7 +80,7 @@ describe("createJupyterFileSource", () => {
     expect(contents.getDownloadUrl).toHaveBeenCalledWith("work/a.pdb");
     expect(request).toHaveBeenCalledWith("http://lab/files/work/a.pdb");
     expect(file.name).toBe("a.pdb");
-    expect(file.size).toBe(4);
+    expect(await file.text()).toBe("ATOM");
   });
 
   it("reports a failed download", async () => {

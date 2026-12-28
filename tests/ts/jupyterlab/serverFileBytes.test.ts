@@ -1,4 +1,6 @@
-import { describe, it, expect, vi } from "vitest";
+// @vitest-environment node
+// Node's Response and Blob read their bytes back; jsdom has no such ones.
+import { afterEach, describe, it, expect, vi } from "vitest";
 
 // Byte-sized pieces instead of 8 MB / 4 MB, so the cases stay fast.
 vi.mock("@megane/hosts/progressiveFile", async (importOriginal) => {
@@ -13,7 +15,7 @@ import {
   contentRangeTotal,
   progressivePiecesFor,
   readServerFile,
-  readServerFileBytes,
+  readServerFileBlob,
   type ServerRequest,
 } from "../../../jupyterlab-megane/src/serverFileBytes";
 const PROGRESSIVE_HEAD_BYTES = 64;
@@ -33,12 +35,7 @@ function response(
   body: Uint8Array,
   headers: Record<string, string> = {},
 ): Response {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    headers: new Headers(headers),
-    arrayBuffer: async () => body.slice().buffer,
-  } as unknown as Response;
+  return new Response(body.slice(), { status, headers });
 }
 
 /**
@@ -70,8 +67,9 @@ const contents = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
-// The whole file as the viewer gets it; carries its bytes for the checks.
-const toFile = (bytes: Uint8Array, name: string) => ({ name, bytes }) as unknown as File;
+const bytesOf = async (blob: Blob) => new Uint8Array(await blob.arrayBuffer());
+
+afterEach(() => vi.restoreAllMocks());
 
 describe("contentRangeTotal", () => {
   it("reads the total from a Content-Range header", () => {
@@ -102,7 +100,7 @@ describe("readServerFile", () => {
   it("takes its pieces from the file name by default", async () => {
     const data = fileBytes(200);
     const s = server(data);
-    const got = await readServerFile(contents(), s.request, "a.xyz", "a.xyz", toFile);
+    const got = await readServerFile(contents(), s.request, "a.xyz", "a.xyz");
     expect(got.kind).toBe("pieces");
     expect(s.calls[0]).toBe("bytes=0-63");
   });
@@ -110,7 +108,7 @@ describe("readServerFile", () => {
   it("returns a small file whole when the server answers the ranged head with 200", async () => {
     const data = fileBytes(50);
     const s = server(data);
-    const got = await readServerFile(contents(), s.request, "a.traj", "a.traj", toFile, PIECES);
+    const got = await readServerFile(contents(), s.request, "a.traj", "a.traj", PIECES);
     expect(got.kind).toBe("whole");
     expect(got.kind === "whole" && got.bytes).toEqual(data);
     expect(s.calls).toEqual([`bytes=0-${PROGRESSIVE_HEAD_BYTES - 1}`]);
@@ -119,7 +117,7 @@ describe("readServerFile", () => {
   it("fetches the remainder of a file between the head and the progressive size", async () => {
     const data = fileBytes(PROGRESSIVE_HEAD_BYTES + 3 * MB);
     const s = server(data);
-    const got = await readServerFile(contents(), s.request, "a.traj", "a.traj", toFile, PIECES);
+    const got = await readServerFile(contents(), s.request, "a.traj", "a.traj", PIECES);
     expect(got.kind).toBe("whole");
     expect(got.kind === "whole" && got.bytes).toEqual(data);
     expect(s.calls).toEqual([
@@ -133,7 +131,7 @@ describe("readServerFile", () => {
     const request = vi.fn(async () =>
       response(206, data, { "Content-Range": `bytes 0-${data.length - 1}/${data.length}` }),
     ) as unknown as ServerRequest;
-    const got = await readServerFile(contents(), request, "a.xyz", "a.xyz", toFile, PIECES);
+    const got = await readServerFile(contents(), request, "a.xyz", "a.xyz", PIECES);
     expect(got.kind === "whole" && got.bytes.length).toBe(data.length);
     expect(request).toHaveBeenCalledTimes(1);
   });
@@ -142,23 +140,16 @@ describe("readServerFile", () => {
     const size = PROGRESSIVE_HEAD_BYTES + PROGRESSIVE_TAIL_BYTES + 5 * MB;
     const data = fileBytes(size);
     const s = server(data);
-    const got = await readServerFile(
-      contents(),
-      s.request,
-      "dir/big.traj",
-      "big.traj",
-      toFile,
-      PIECES,
-    );
+    const got = await readServerFile(contents(), s.request, "dir/big.traj", "big.traj", PIECES);
     expect(got.kind).toBe("pieces");
     if (got.kind !== "pieces") return;
     expect(got.file.name).toBe("big.traj");
     expect(got.file.size).toBe(size);
     expect(got.file.head).toEqual(data.subarray(0, PROGRESSIVE_HEAD_BYTES));
     expect(got.file.tail).toEqual(data.subarray(size - PROGRESSIVE_TAIL_BYTES));
-    const whole = (await got.file.file) as unknown as { name: string; bytes: Uint8Array };
+    const whole = await got.file.file;
     expect(whole.name).toBe("big.traj");
-    expect(whole.bytes).toEqual(data);
+    expect(await bytesOf(whole)).toEqual(data);
     expect(s.calls).toEqual([
       `bytes=0-${PROGRESSIVE_HEAD_BYTES - 1}`,
       `bytes=${size - PROGRESSIVE_TAIL_BYTES}-${size - 1}`,
@@ -166,10 +157,26 @@ describe("readServerFile", () => {
     ]);
   });
 
+  it("brings no more of a large file into the page than its head and tail", async () => {
+    let read = 0;
+    for (const body of [Response.prototype, Blob.prototype]) {
+      const arrayBuffer = body.arrayBuffer;
+      vi.spyOn(body, "arrayBuffer").mockImplementation(async function (this: Response | Blob) {
+        const bytes = await arrayBuffer.call(this);
+        read += bytes.byteLength;
+        return bytes;
+      });
+    }
+    const s = server(fileBytes(100_000));
+    const got = await readServerFile(contents(), s.request, "big.xyz", "big.xyz", PIECES);
+    expect(got.kind === "pieces" && (await got.file.file).size).toBe(100_000);
+    expect(read).toBe(PROGRESSIVE_HEAD_BYTES + PROGRESSIVE_TAIL_BYTES);
+  });
+
   it("rejects the whole file, not the head, when the middle cannot be read", async () => {
     const size = PROGRESSIVE_HEAD_BYTES + PROGRESSIVE_TAIL_BYTES + MB;
     const s = server(fileBytes(size), { failMiddle: true });
-    const got = await readServerFile(contents(), s.request, "big.traj", "big.traj", toFile, PIECES);
+    const got = await readServerFile(contents(), s.request, "big.traj", "big.traj", PIECES);
     expect(got.kind).toBe("pieces");
     if (got.kind !== "pieces") return;
     await expect(got.file.file).rejects.toThrow(/HTTP 500/);
@@ -178,7 +185,7 @@ describe("readServerFile", () => {
   it("falls back to one whole download when the server ignores ranges", async () => {
     const data = fileBytes(PROGRESSIVE_HEAD_BYTES + PROGRESSIVE_TAIL_BYTES + MB);
     const s = server(data, { ranges: false });
-    const got = await readServerFile(contents(), s.request, "big.traj", "big.traj", toFile, PIECES);
+    const got = await readServerFile(contents(), s.request, "big.traj", "big.traj", PIECES);
     expect(got.kind === "whole" && got.bytes.length).toBe(data.length);
     expect(s.calls).toHaveLength(1);
   });
@@ -188,7 +195,7 @@ describe("readServerFile", () => {
     const request = vi.fn(async (_url: string, init?: RequestInit) =>
       init ? response(206, data.subarray(0, 10)) : response(200, data),
     ) as unknown as ServerRequest;
-    const got = await readServerFile(contents(), request, "a.pdb", "a.pdb", toFile, PIECES);
+    const got = await readServerFile(contents(), request, "a.pdb", "a.pdb", PIECES);
     expect(got.kind === "whole" && got.bytes).toEqual(data);
   });
 
@@ -203,29 +210,25 @@ describe("readServerFile", () => {
         });
       return response(206, data.subarray(PROGRESSIVE_HEAD_BYTES, PROGRESSIVE_HEAD_BYTES + 5));
     }) as unknown as ServerRequest;
-    const got = await readServerFile(contents(), request, "a.xyz", "a.xyz", toFile, PIECES);
+    const got = await readServerFile(contents(), request, "a.xyz", "a.xyz", PIECES);
     expect(got.kind === "whole" && got.bytes.length).toBe(data.length);
   });
 
   it("falls back to the Contents API when the drive has no download URL", async () => {
     const c = contents({ getDownloadUrl: vi.fn(async () => Promise.reject(new Error("no url"))) });
     const request = vi.fn() as unknown as ServerRequest;
-    const got = await readServerFile(c, request, "a.pdb", "a.pdb", toFile, PIECES);
+    const got = await readServerFile(c, request, "a.pdb", "a.pdb", PIECES);
     expect(got.kind === "whole" && new TextDecoder().decode(got.bytes)).toBe("fallback");
   });
 });
 
-describe("readServerFileBytes", () => {
+describe("readServerFileBlob", () => {
   it("reads /files/ and falls back to base64 contents on a failed response", async () => {
     const ok = vi.fn(async () =>
       response(200, new TextEncoder().encode("raw")),
     ) as unknown as ServerRequest;
-    expect(new TextDecoder().decode(await readServerFileBytes(contents(), ok, "a.pdb"))).toBe(
-      "raw",
-    );
+    expect(await (await readServerFileBlob(contents(), ok, "a.pdb")).text()).toBe("raw");
     const bad = vi.fn(async () => response(404, new Uint8Array())) as unknown as ServerRequest;
-    expect(new TextDecoder().decode(await readServerFileBytes(contents(), bad, "a.pdb"))).toBe(
-      "fallback",
-    );
+    expect(await (await readServerFileBlob(contents(), bad, "a.pdb")).text()).toBe("fallback");
   });
 });

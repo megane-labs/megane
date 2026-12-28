@@ -54,7 +54,7 @@ function mount(nodes: object[]) {
   const arrivals = new Map<string, () => void>();
   const request = (url: string) =>
     new Promise((resolve) => {
-      const response = { ok: true, arrayBuffer: async () => new ArrayBuffer(4) };
+      const response = { ok: true, blob: async () => new Blob(["file"]) };
       arrivals.set(url, () => resolve(response));
     });
   const view = new MeganePipelineReactView(

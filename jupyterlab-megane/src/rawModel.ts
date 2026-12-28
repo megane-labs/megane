@@ -2,7 +2,7 @@
  * A document model that never holds the file's contents.
  *
  * The megane viewers only read a structure file, and they read it as raw bytes
- * from the Jupyter server (`readServerFileBytes`). Opening it through the
+ * from the Jupyter server (`readServerFile`). Opening it through the
  * stock `text` / `base64` model factories made JupyterLab download it first as
  * a JSON string (base64 for binary files, a third bigger), load that into the
  * document's shared model, and hand it back as one string the viewer then
