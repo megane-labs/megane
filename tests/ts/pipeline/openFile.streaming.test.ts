@@ -524,4 +524,30 @@ describe("openFile with a .megane.json whose files are large", () => {
     expect(params("add_bond").bondSource).toBe("structure");
     expect(params("load_trajectory")).toMatchObject({ fileName: "md.xtc", source: "structure" });
   });
+
+  it("reads the trajectory against the structure as it ends up", async () => {
+    // The atoms vary, so the frame 0 that was shown gives way to the file
+    // parsed whole.
+    parsers.parseStructurePrefix.mockResolvedValue(structure(3));
+    const index = deferred<unknown>();
+    parsers.indexStructureLazy.mockReturnValue(index.promise);
+    const whole = wholeStructure(3, 2);
+    parsers.parseStructureFile.mockResolvedValue(whole);
+    parsers.decodeTrajectoryFrame0.mockResolvedValue(new Float32Array(9));
+    parsers.indexTrajectoryLazy.mockResolvedValue(trajectoryIndex(2, 200));
+    const pdb = { ...pipeline.nodes[0], fileName: "run.pdb" };
+    const saved = { ...pipeline, nodes: [pdb, ...pipeline.nodes.slice(1)] };
+    const onStructuresShown = vi.fn();
+    const opening = state().openFile(new File([JSON.stringify(saved)], "saved.megane.json"), {
+      companions: [large("run.pdb"), large("md.xtc")],
+      onStructuresShown,
+    });
+    await vi.waitFor(() => expect(onStructuresShown).toHaveBeenCalled());
+    expect(parsers.decodeTrajectoryFrame0).not.toHaveBeenCalled();
+
+    index.resolve(structureIndex(1, 4, { heterogeneous: true }));
+    await opening;
+    expect(shownStructure()).toBe(whole.snapshot);
+    expect(state().fileProvider!.meta.nFrames).toBe(200);
+  });
 });

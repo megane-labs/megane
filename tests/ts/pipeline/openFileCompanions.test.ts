@@ -24,6 +24,7 @@ vi.mock("@/pipeline/executors/parseVolumetric", () => ({ parseVolumetric: vi.fn(
 vi.mock("@/logic/vectorSourceLogic", () => ({ loadVectorFileData: vi.fn() }));
 
 import { parseStructureFile, parseTopBonds, parsePsfBonds } from "@/parsers/structure";
+import { parseXTCFile } from "@/parsers/xtc";
 import { parseSpectrum } from "@/parsers/spectrum";
 import { parseVolumetric } from "@/pipeline/executors/parseVolumetric";
 import { loadVectorFileData } from "@/logic/vectorSourceLogic";
@@ -34,6 +35,7 @@ import type { Snapshot } from "@/types";
 const mockParseStructureFile = vi.mocked(parseStructureFile);
 const mockParseTopBonds = vi.mocked(parseTopBonds);
 const mockParsePsfBonds = vi.mocked(parsePsfBonds);
+const mockParseXTCFile = vi.mocked(parseXTCFile);
 const mockParseSpectrum = vi.mocked(parseSpectrum);
 const mockParseVolumetric = vi.mocked(parseVolumetric);
 const mockLoadVectorFileData = vi.mocked(loadVectorFileData);
@@ -102,6 +104,7 @@ beforeEach(() => {
   vi.mocked(parseStructureFile).mockReset();
   mockParseTopBonds.mockReset();
   mockParsePsfBonds.mockReset();
+  mockParseXTCFile.mockReset();
   mockParseSpectrum.mockReset();
   mockParseVolumetric.mockReset();
   mockLoadVectorFileData.mockReset();
@@ -344,5 +347,164 @@ describe("openFile(.megane.json) — a structure named by its path, with edits",
     applyStructureToPipeline(usePipelineStore, "load-1", structureResult(), "water.pdb");
 
     expect(params("load-1")).toMatchObject({ fileName: "water.pdb", edits });
+  });
+});
+
+describe("openFile(.megane.json) — companions a host is still fetching", () => {
+  const trajNode = { id: "traj-1", type: "load_trajectory", fileName: "run.xtc" };
+  const vecNode = { id: "vec-1", type: "load_vector", fileName: "forces.vec" };
+  const gridNode = { id: "vol-1", type: "load_volumetric", fileName: "density.cube" };
+  const nodes = [structureNode, trajNode, vecNode, bondNode, gridNode, viewportNode];
+  const names = ["conf.gro", "run.xtc", "forces.vec", "topol.top", "density.cube"] as const;
+
+  /** Companions that are all on their way, and the functions that end the fetches. */
+  function pending() {
+    const arrive = {} as Record<(typeof names)[number], (file?: null) => void>;
+    const fail = {} as Record<(typeof names)[number], (err: Error) => void>;
+    const companions = names.map((name) => ({
+      name: name as string,
+      file: new Promise<File | null>((resolve, reject) => {
+        arrive[name] = (file) => resolve(file === null ? null : new File(["x"], name));
+        fail[name] = reject;
+      }),
+    }));
+    return { companions, arrive, fail };
+  }
+
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  const state = () => usePipelineStore.getState();
+  const grid = { nx: 1 } as unknown as ReturnType<typeof parseVolumetric>;
+  const frame = { frameId: 0, nAtoms: 3, positions: new Float32Array(9) };
+
+  beforeEach(() => {
+    mockParseStructureFile.mockResolvedValue(structureResult());
+    mockParseXTCFile.mockResolvedValue({
+      frames: [frame],
+      meta: { nFrames: 1, timestepPs: 1, nAtoms: 3 },
+      vectorChannels: [],
+    });
+    mockLoadVectorFileData.mockResolvedValue({ vectors: [], fileName: "forces.vec" });
+    mockParseTopBonds.mockResolvedValue(new Uint32Array([0, 1]));
+    mockParseVolumetric.mockReturnValue(grid);
+  });
+
+  it("draws the structure, then attaches each other file as it arrives", async () => {
+    const { companions, arrive } = pending();
+    const onStructuresShown = vi.fn(() => expect(state().nodeSnapshots["load-1"]).toBeDefined());
+    let opened = false;
+    const opening = state()
+      .openFile(pipelineFile(nodes, structureEdges), { companions, onStructuresShown })
+      .then(() => (opened = true));
+    await settle();
+    expect(state().nodes.map((n) => n.id)).toContain("load-1"); // the graph is up
+    expect(onStructuresShown).not.toHaveBeenCalled();
+
+    arrive["conf.gro"]();
+    await settle();
+    expect(onStructuresShown).toHaveBeenCalledTimes(1);
+
+    arrive["density.cube"]();
+    arrive["topol.top"]();
+    await settle();
+    expect(params("vol-1").volumetricData).toBe(grid);
+    expect(params("bond-1").bondFileData).toEqual(new Uint32Array([0, 1]));
+    expect(state().fileFrames).toBeNull();
+
+    arrive["run.xtc"]();
+    await settle();
+    expect(state().fileFrames).toEqual([frame]);
+    expect(opened).toBe(false);
+
+    arrive["forces.vec"]();
+    await opening;
+    expect(state().fileVectors).toEqual([]);
+    expect(onStructuresShown).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens without the files that turn out not to exist", async () => {
+    const { companions, arrive } = pending();
+    const onStructuresShown = vi.fn();
+    const opening = state().openFile(pipelineFile(nodes), { companions, onStructuresShown });
+    for (const name of names) arrive[name](name === "density.cube" ? undefined : null);
+    await opening;
+    expect(params("vol-1").volumetricData).toBe(grid);
+    // Nothing is drawn, and what belongs to a structure has none.
+    expect(onStructuresShown).not.toHaveBeenCalled();
+    expect(mockParseXTCFile).not.toHaveBeenCalled();
+    expect(params("traj-1").fileName).toBe("run.xtc");
+  });
+
+  it("attaches no trajectory and no vectors without a structure", async () => {
+    await state().openFile(pipelineFile([trajNode, vecNode]), {
+      companions: [new File(["x"], "run.xtc"), new File(["x"], "forces.vec")],
+    });
+    expect(mockParseXTCFile).not.toHaveBeenCalled();
+    expect(mockLoadVectorFileData).not.toHaveBeenCalled();
+  });
+
+  it("fails with the fetch of a file a node needs, and only then", async () => {
+    const { companions, arrive, fail } = pending();
+    const opening = state().openFile(pipelineFile([structureNode, trajNode]), { companions });
+    fail["density.cube"](new Error("no node reads it"));
+    arrive["conf.gro"]();
+    await settle();
+    fail["run.xtc"](new Error("connection lost"));
+    await expect(opening).rejects.toThrow("connection lost");
+    expect(state().nodeSnapshots["load-1"]).toBeDefined();
+  });
+
+  it("drops a file whose document, node or file name was replaced meanwhile", async () => {
+    const { companions, arrive } = pending();
+    const opening = state().openFile(pipelineFile(nodes), { companions });
+    arrive["conf.gro"]();
+    await settle();
+    state().removeNode("vol-1");
+    state().updateNodeParams("bond-1", { bondFileName: "other.top" });
+    arrive["density.cube"]();
+    arrive["topol.top"]();
+    await settle();
+    expect(mockParseVolumetric).not.toHaveBeenCalled();
+    expect(mockParseTopBonds).not.toHaveBeenCalled();
+
+    // The same pipeline opened again: its nodes have the same ids and names.
+    await state().openFile(pipelineFile(nodes), {
+      companions: [new File(["x"], "conf.gro"), new File(["x"], "run.xtc")],
+    });
+    expect(mockParseXTCFile).toHaveBeenCalledTimes(1);
+    arrive["run.xtc"]();
+    arrive["forces.vec"]();
+    await opening;
+    expect(mockParseXTCFile).toHaveBeenCalledTimes(1);
+    expect(mockLoadVectorFileData).not.toHaveBeenCalled();
+  });
+
+  it("drops the trajectory of a structure that another one took the place of", async () => {
+    const { companions, arrive } = pending();
+    const opening = state().openFile(pipelineFile([structureNode, trajNode]), { companions });
+    arrive["conf.gro"]();
+    await settle();
+    await state().openFile(new File(["x"], "other.gro"), { mode: "merge" });
+    arrive["run.xtc"]();
+    await opening;
+    expect(mockParseXTCFile).not.toHaveBeenCalled();
+    expect(params("load-1").fileName).toBe("other.gro");
+  });
+
+  it("does not announce the structures of a document that was replaced", async () => {
+    const { companions, arrive } = pending();
+    const onStructuresShown = vi.fn();
+    let parsed!: (result: ReturnType<typeof structureResult>) => void;
+    mockParseStructureFile.mockReturnValueOnce(new Promise((resolve) => (parsed = resolve)));
+    const opening = state().openFile(pipelineFile([structureNode]), {
+      companions,
+      onStructuresShown,
+    });
+    arrive["conf.gro"]();
+    await settle();
+    state().reset();
+    parsed(structureResult());
+    await opening;
+    expect(onStructuresShown).not.toHaveBeenCalled();
+    expect(state().nodeSnapshots).toEqual({});
   });
 });

@@ -4,8 +4,9 @@
  * `performOpenFile` classifies the file by extension and configures the
  * pipeline accordingly:
  *
- * - `.megane.json`              → deserialize the pipeline, attach companion
- *                                 structure / trajectory files by basename.
+ * - `.megane.json`              → deserialize the pipeline, attach the files
+ *                                 its nodes name by basename: the structures
+ *                                 first, each other one as it arrives.
  * - structure formats           → ensure a minimal pipeline exists, parse the
  *                                 file, and feed the result into the first
  *                                 `load_structure` node (snapshot, frames,
@@ -38,7 +39,7 @@ import {
 } from "../parsers/fileNames";
 import { parseSpectrum } from "../parsers/spectrum";
 import { loadVectorFileData } from "../logic/vectorSourceLogic";
-import { companionFileName } from "./companionFiles";
+import { companionFileName, type CompanionNodeType } from "./companionFiles";
 import { parseVolumetric } from "./executors/parseVolumetric";
 import { createMinimalStructurePipeline } from "./defaults";
 import { getLayoutedElements } from "./layout";
@@ -53,14 +54,27 @@ import { LazyFrameProvider } from "../stream/LazyFrameProvider";
 
 export type OpenFileMode = "replace" | "merge";
 
+/** A file its host is still fetching. */
+export interface PendingFile {
+  name: string;
+  /** Resolves to null when there is no such file after all. */
+  file: Promise<File | null>;
+}
+
 export interface OpenFileOptions {
   /** "replace" wipes the current graph and installs a minimal pipeline before
    * loading. "merge" keeps the existing graph and only updates target nodes.
    * Defaults to "replace" unless the current graph already contains a
    * matching loader (then "merge"). */
   mode?: OpenFileMode;
-  /** Companion files for `.megane.json` opens. Matched to nodes by basename. */
-  companions?: File[];
+  /**
+   * Companion files for `.megane.json` opens. Matched to nodes by basename. A
+   * host that has to fetch them passes promises, so that the structures are
+   * drawn while the other files are on their way.
+   */
+  companions?: (File | PendingFile)[];
+  /** Called when a `.megane.json`'s structures are drawn, before its other files are in. */
+  onStructuresShown?: () => void;
   /** Force the parsed result into a specific node ID instead of the first
    * matching loader. Useful for UI-driven file picker drops on a specific
    * node. */
@@ -604,6 +618,13 @@ async function openPipeline(
   file: File,
   opts: OpenFileOptions,
 ): Promise<void> {
+  const files = new Map<string, Promise<File | null>>();
+  for (const companion of opts.companions ?? []) {
+    const arrival = "file" in companion ? companion.file : Promise.resolve(companion);
+    arrival.catch(() => {}); // A fetch that fails is reported where its file is needed.
+    files.set(companion.name, arrival);
+  }
+
   const text = await readBlobAsText(file);
   const pipeline = JSON.parse(text) as SerializedPipeline;
   if (pipeline.version !== 3) {
@@ -614,74 +635,65 @@ async function openPipeline(
 
   api.getState().deserialize(pipeline);
 
-  const companions = opts.companions ?? [];
-  if (companions.length === 0) return;
+  const isOpen = beginLoad(api, "pipeline");
 
-  const fileMap = new Map(companions.map((f) => [f.name, f]));
-
-  // Phase 1: structure files. Match by basename of the node's fileName.
-  for (const node of pipeline.nodes ?? []) {
-    if (node.type !== "load_structure") continue;
-    const fname = companionFileName(node);
-    if (!fname) continue;
-    const f = fileMap.get(basename(fname));
-    if (!f) continue;
-    await loadStructure(api, f, { targetNodeId: node.id, restore: true }).done;
-  }
-  const structure = firstStructure(api);
-
-  // Phase 2: trajectory files. Single global trajectory channel — only
-  // attach the first one we find that has a matching companion.
-  for (const node of pipeline.nodes ?? []) {
-    if (node.type !== "load_trajectory") continue;
-    if (!structure) break;
-    const fname = companionFileName(node);
-    if (!fname) continue;
-    const f = fileMap.get(basename(fname));
-    if (!f) continue;
-    await loadTrajectory(api, f, { targetNodeId: node.id, restore: true }).done;
-    break;
-  }
-
-  // Phase 3: the other file-bearing nodes (see companionFiles.ts). What they
-  // load is ephemeral — a topology's bond list, a grid, a spectrum, vectors —
-  // so the saved pipeline only names the file and the data comes back from the
-  // companion here, as it would when the user drops the file on the node. A
-  // file that fails to parse is reported on its node rather than aborting the
-  // whole open.
-  let vectorsAttached = false;
-  for (const node of pipeline.nodes ?? []) {
-    if (
-      node.type !== "add_bond" &&
-      node.type !== "load_volumetric" &&
-      node.type !== "load_spectrum" &&
-      node.type !== "load_vector"
-    ) {
-      continue;
+  /** Load the file of each `type` node in turn, until `load` returns true. */
+  const attach = async (
+    type: CompanionNodeType,
+    load: (nodeId: string, file: File, name: string) => Promise<boolean | void>,
+  ): Promise<void> => {
+    for (const node of pipeline.nodes ?? []) {
+      const fname = node.type === type ? companionFileName(node) : null;
+      if (!fname) continue;
+      const f = await files.get(basename(fname));
+      // A file that took its time is dropped if another document is open by
+      // then (whose nodes may have the same ids), or if the user has removed
+      // its node or given it another file.
+      const params = api.getState().nodes.find((n) => n.id === node.id)?.data.params;
+      if (!f || !isOpen() || !params || companionFileName(params) !== fname) continue;
+      if (await load(node.id, f, basename(fname))) return;
     }
-    const fname = companionFileName(node);
-    if (!fname) continue;
-    const name = basename(fname);
-    const f = fileMap.get(name);
-    if (!f) continue;
-    await attachAuxiliaryCompanion(api, node.id, node.type, f, name, () => {
-      // Single global vector channel, like the trajectory: first one wins, and
-      // it needs a structure for the atom count.
-      if (vectorsAttached || !structure) return null;
-      vectorsAttached = true;
-      return structure.nAtoms;
-    });
-  }
+  };
+
+  // Phase 1: structure files.
+  const structures: Promise<void>[] = [];
+  await attach("load_structure", async (targetNodeId, f) => {
+    const { shown, done } = loadStructure(api, f, { targetNodeId, restore: true });
+    structures.push(done);
+    await shown;
+  });
+  if (structures.length > 0 && isOpen()) opts.onStructuresShown?.();
+  // What follows belongs to the structures as they end up: one whose atoms
+  // vary is shown again once it is parsed whole.
+  await Promise.all(structures);
+
+  // Phase 2: the other files, each as it arrives.
+  await Promise.all([
+    attach("load_trajectory", async (targetNodeId, f) => {
+      if (!firstStructure(api)) return false;
+      await loadTrajectory(api, f, { targetNodeId, restore: true }).done;
+      // Single global trajectory channel: the first one that is there wins.
+      return true;
+    }),
+    // What the rest load (see companionFiles.ts) is ephemeral (a topology's
+    // bond list, a grid, a spectrum, vectors), so the saved pipeline only names
+    // the file and the data comes back from the companion here, as it would
+    // when the user drops the file on the node. A file that fails to parse is
+    // reported on its node rather than aborting the whole open.
+    ...(["add_bond", "load_volumetric", "load_spectrum", "load_vector"] as const).map((type) =>
+      attach(type, (nodeId, f, name) => attachAuxiliaryCompanion(api, nodeId, type, f, name)),
+    ),
+  ]);
 }
 
+/** Returns true when no other node of this `type` can load a file next to this one. */
 async function attachAuxiliaryCompanion(
   api: StoreApi<PipelineStore>,
   nodeId: string,
   type: "add_bond" | "load_volumetric" | "load_spectrum" | "load_vector",
   file: File,
   name: string,
-  claimVectorAtoms: () => number | null,
-): Promise<void> {
+): Promise<boolean | void> {
   const state = api.getState();
   switch (type) {
     case "add_bond": {
@@ -732,10 +744,12 @@ async function attachAuxiliaryCompanion(
       return;
     }
     case "load_vector": {
-      const nAtoms = claimVectorAtoms();
-      if (nAtoms === null) return;
+      // Single global vector channel, like the trajectory: first one wins, and
+      // it needs a structure for the atom count.
+      const structure = firstStructure(api);
+      if (!structure) return;
       try {
-        const { vectors } = await loadVectorFileData(file, nAtoms);
+        const { vectors } = await loadVectorFileData(file, structure.nAtoms);
         state.batch(() => {
           state.setFileVectors(vectors);
           state.updateNodeParams(nodeId, { fileName: name });
@@ -743,7 +757,7 @@ async function attachAuxiliaryCompanion(
       } catch (err) {
         console.error(`Failed to load vector file ${name}:`, err);
       }
-      return;
+      return true;
     }
   }
 }
