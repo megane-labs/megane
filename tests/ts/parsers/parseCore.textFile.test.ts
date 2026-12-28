@@ -20,10 +20,10 @@ import {
   parseStructureCore,
   parseStructurePrefixCore,
   parseTrajectoryCore,
-  TEXT_INDEX_WINDOW,
   readAheadReader,
   type BlobRangeReader,
 } from "@/parsers/parseCore";
+import { TEXT_INDEX_WINDOW } from "@/parsers/frameIndex";
 
 const ROOT = process.cwd();
 const enc = new TextEncoder();

@@ -17,6 +17,13 @@ import { labelsFromText } from "./labels";
 import { perfMark, perfMeasure } from "../perf";
 import { structureExtFromFileName, type TrajectoryKind } from "./fileNames";
 import {
+  scanFrames,
+  type FrameIndex,
+  type ScannedKind,
+  type TextFrameKind,
+  type WasmFrameIndexers,
+} from "./frameIndex";
+import {
   DEFAULT_BOND_SCALE,
   DEFAULT_VDW_BOND_SCALE,
   resolveBondRadii,
@@ -158,52 +165,6 @@ interface WasmFrameCells {
   frame_cell(frame: number): Float32Array;
 }
 
-/** Windowed XTC frame indexer (see `XtcIndexer` in megane-wasm). */
-interface WasmXtcIndexer {
-  /** File offset the next window must start at. */
-  readonly next_offset: number;
-  scan(window: Uint8Array, atEof: boolean): number;
-  finish(fileLen: number): void;
-  readonly n_atoms: number;
-  readonly n_frames: number;
-  readonly timestep_ps: number;
-  readonly has_box: boolean;
-  /** Frame 0's box. */
-  box_matrix(): Float32Array;
-  /** True when the box changes between frames (an NPT run). */
-  readonly varying_cells: boolean;
-  /** Frame `frame`'s box; empty unless the box changes between frames. */
-  frame_cell(frame: number): Float32Array;
-  offsets(): Float64Array;
-  times(): Float32Array;
-  free(): void;
-}
-
-/** Windowed text frame indexer (see `TextFrameIndexer` in megane-wasm). */
-interface WasmTextFrameIndexer {
-  readonly next_offset: number;
-  scan(window: Uint8Array, atEof: boolean): number;
-  finish(fileLen: number): void;
-  readonly n_atoms: number;
-  readonly n_frames: number;
-  readonly heterogeneous: boolean;
-  offsets(): Float64Array;
-  frames_end(fileLen: number): number;
-  readonly frame0_end: number;
-  readonly tail_start: number;
-  readonly frame0_needs_whole_file: boolean;
-  readonly timestep_ps: number;
-  readonly has_box: boolean;
-  box_matrix(): Float32Array;
-  box_origin(): Float32Array;
-  /** Dump only: true when the box changes between frames (an NPT run). */
-  readonly varying_cells: boolean;
-  /** Dump only: frame `frame`'s box; empty unless the box changes between frames. */
-  frame_cell(frame: number): Float32Array;
-  readonly vector_channel_names: string;
-  free(): void;
-}
-
 /** One frame from `decode_text_frame`. */
 interface WasmDecodedTextFrame {
   positions(): Float32Array;
@@ -282,18 +243,6 @@ export const TRAJ_HEADER_BYTES = 48;
  */
 export const BINARY_HEAD_MIN = 64 * 1024;
 
-/** Multi-frame text formats indexed from windows of their File. */
-export type TextFrameKind = "xyz" | "pdb" | "lammpstrj";
-
-/**
- * Window the text frame index scan reads at a time. Every line is looked at,
- * so the window only bounds the worker's memory (each one is copied into
- * WASM memory, which never shrinks) and the number of reads; a line longer
- * than it doubles it for that read.
- */
-export const TEXT_INDEX_WINDOW = 4 * 1024 * 1024;
-const TEXT_INDEX_WINDOW_MAX = 256 * 1024 * 1024;
-
 /**
  * A lazy decoder that leaves the file where it is — on disk for a file the
  * user picked — and reads each frame's bytes when that frame is asked for, so
@@ -325,15 +274,6 @@ export type LazyFrameDecoder = WasmFrameDecoder | FileFrameDecoder;
 export type BlobRangeReader = (blob: Blob, start: number, end: number) => Promise<ArrayBuffer>;
 
 const readBlobRange: BlobRangeReader = (blob, start, end) => blob.slice(start, end).arrayBuffer();
-
-/**
- * First window the XTC index scan reads. It needs ~92 bytes of each frame, so a
- * window over large frames holds one header and the scan jumps to the next;
- * while windows keep holding several (small) frames it doubles, up to
- * {@link XTC_INDEX_WINDOW_MAX}, so the scan is not one read per frame.
- */
-export const XTC_INDEX_WINDOW_MIN = 64 * 1024;
-export const XTC_INDEX_WINDOW_MAX = 4 * 1024 * 1024;
 
 /** Persistent XTC decoder (owns the file bytes; decodes one frame on demand). */
 export interface WasmXtcDecoder extends WasmTrajectoryDecoder {
@@ -420,7 +360,7 @@ type BinaryParseFn = (data: Uint8Array) => WasmParseResult;
 type TrajTextParseFn = (text: string) => WasmXtcResult;
 type TrajBinaryParseFn = (data: Uint8Array) => WasmXtcResult;
 
-interface WasmModule {
+interface WasmModule extends WasmFrameIndexers {
   parse_pdb: ParseFn;
   parse_gro: ParseFn;
   parse_xyz: ParseFn;
@@ -450,8 +390,6 @@ interface WasmModule {
   parse_traj_frame0: (head: Uint8Array, tail: Uint8Array, totalLen: number) => WasmParseResult;
   decode_trajectory_frame0: (data: Uint8Array, kind: string, nAtoms: number) => Float32Array;
   XtcDecoder: new (data: Uint8Array) => WasmXtcDecoder;
-  XtcIndexer: new () => WasmXtcIndexer;
-  TextFrameIndexer: new (kind: TextFrameKind) => WasmTextFrameIndexer;
   decode_text_frame: (
     kind: TextFrameKind,
     data: Uint8Array,
@@ -1065,77 +1003,56 @@ export function indexTrajectoryCore(
   return { decoder, index };
 }
 
+/** The index of the frames of `file`. Requires `ensureInit`. */
+function frameIndexOf(
+  file: Blob,
+  kind: ScannedKind,
+  read: BlobRangeReader,
+  window?: number,
+): Promise<FrameIndex> {
+  return scanFrames(wasmModule!, kind, file.size, (start, end) => read(file, start, end), window);
+}
+
+/** What the viewer needs of a trajectory's frame index; rejects one of another structure. */
+function trajectoryIndexOf(
+  frames: FrameIndex,
+  kind: "xtc" | "lammpstrj",
+  expectedNAtoms: number,
+): TrajectoryIndexResult {
+  if (frames.nAtoms !== expectedNAtoms) {
+    throw new Error(
+      `${TRAJ_LABELS[kind]} atom count (${frames.nAtoms}) does not match structure (${expectedNAtoms})`,
+    );
+  }
+  return {
+    nAtoms: frames.nAtoms,
+    nFrames: frames.offsets.length,
+    timestepPs: frames.timestepPs,
+    hasBox: frames.box !== null,
+    box: frames.box,
+    boxOrigin: frames.boxOrigin,
+    times: frames.times,
+    vectorChannelNames: frames.vectorChannelNames,
+    heterogeneous: frames.heterogeneous,
+    frameCells: frames.cells !== null,
+  };
+}
+
 /**
  * Build a lazy XTC decoder that reads the file instead of holding it: the
- * frame index comes from windows of the file (see {@link XTC_INDEX_WINDOW_MIN})
- * and each frame is decoded from its own bytes, `offsets[i]` up to the next
- * frame. Same index and frames as {@link indexTrajectoryCore} for `"xtc"`.
- * Requires `ensureInit` first.
+ * frame index comes from windows of the file (see `scanFrames`) and each frame
+ * is decoded from its own bytes, `offsets[i]` up to the next frame. Same index
+ * and frames as {@link indexTrajectoryCore} for `"xtc"`. Requires `ensureInit`
+ * first.
  */
 export async function indexXtcFileCore(
   file: Blob,
   expectedNAtoms: number,
   read: BlobRangeReader = readBlobRange,
 ): Promise<{ decoder: FileFrameDecoder; index: TrajectoryIndexResult }> {
-  const wasm = wasmModule!;
-  const indexer = new wasm.XtcIndexer();
-  try {
-    let window = XTC_INDEX_WINDOW_MIN;
-    while (indexer.next_offset < file.size) {
-      const start = indexer.next_offset;
-      const end = Math.min(start + window, file.size);
-      const atEof = end === file.size;
-      const found = indexer.scan(new Uint8Array(await read(file, start, end)), atEof);
-      if (atEof) break;
-      // A window holds at least one frame's header, so the scan always moves on.
-      if (indexer.next_offset <= start) throw new Error("XTC index scan made no progress");
-      if (found > 1) window = Math.min(window * 2, XTC_INDEX_WINDOW_MAX);
-    }
-    indexer.finish(file.size);
-    const nAtoms = indexer.n_atoms;
-    if (nAtoms !== expectedNAtoms) {
-      throw new Error(`XTC atom count (${nAtoms}) does not match structure (${expectedNAtoms})`);
-    }
-    const offsets = indexer.offsets();
-    const nFrames = indexer.n_frames;
-    const index: TrajectoryIndexResult = {
-      nAtoms,
-      nFrames,
-      timestepPs: indexer.timestep_ps,
-      hasBox: indexer.has_box,
-      box: indexer.has_box ? indexer.box_matrix() : null,
-      boxOrigin: null,
-      times: indexer.times(),
-      vectorChannelNames: [],
-      heterogeneous: false,
-      frameCells: indexer.varying_cells,
-    };
-    // Each frame's own box when the box changes (read before the indexer is freed).
-    const cells = index.frameCells
-      ? Array.from({ length: nFrames }, (_, f) => frameCellOf(indexer, f))
-      : [];
-    const decoder: FileFrameDecoder = {
-      n_atoms: nAtoms,
-      async decodeFrame(frame) {
-        if (!(frame >= 0 && frame < nFrames)) throw new Error("frame index out of range");
-        const end = frame + 1 < nFrames ? offsets[frame + 1] : file.size;
-        const bytes = new Uint8Array(await read(file, offsets[frame], end));
-        const out: DecodedFileFrame = {
-          positions: wasm.decode_trajectory_frame0(bytes, "xtc", nAtoms),
-          vectors: new Float32Array(0),
-        };
-        const box = cells[frame];
-        if (box) out.box = box.slice();
-        return out;
-      },
-      free() {
-        /* nothing held outside the file itself */
-      },
-    };
-    return { decoder, index };
-  } finally {
-    indexer.free();
-  }
+  const frames = await frameIndexOf(file, "xtc", read);
+  const index = trajectoryIndexOf(frames, "xtc", expectedNAtoms);
+  return { decoder: scannedFileDecoder(file, "xtc", frames, read), index };
 }
 
 /** Decode one frame's positions (Å) and embedded vectors from a worker-held lazy decoder. */
@@ -1154,39 +1071,6 @@ export async function decodeLazyFrameCore(
     if (box) out.box = box;
   }
   return out;
-}
-
-/**
- * Index a multi-frame text file from windows of it (see
- * {@link TEXT_INDEX_WINDOW}), never holding it whole. Requires `ensureInit`.
- */
-async function scanTextFile(
-  file: Blob,
-  kind: TextFrameKind,
-  read: BlobRangeReader,
-  firstWindow: number,
-): Promise<WasmTextFrameIndexer> {
-  const indexer = new wasmModule!.TextFrameIndexer(kind);
-  try {
-    let window = firstWindow;
-    while (indexer.next_offset < file.size) {
-      const start = indexer.next_offset;
-      const end = Math.min(start + window, file.size);
-      const used = indexer.scan(new Uint8Array(await read(file, start, end)), end === file.size);
-      if (used > 0) {
-        window = firstWindow;
-        continue;
-      }
-      // Not one whole line in the window: read a larger one.
-      if (window >= TEXT_INDEX_WINDOW_MAX) throw new Error("line too long to index");
-      window *= 2;
-    }
-    indexer.finish(file.size);
-    return indexer;
-  } catch (err) {
-    indexer.free();
-    throw err;
-  }
 }
 
 /**
@@ -1235,45 +1119,47 @@ export function readAheadReader(
   };
 }
 
-/** A decoder reading each indexed frame of a text file from its own bytes. */
-function textFileDecoder(
+/** A decoder reading each frame a scan of the file found from its own bytes. */
+function scannedFileDecoder(
   file: Blob,
-  kind: TextFrameKind,
-  indexer: WasmTextFrameIndexer,
+  kind: ScannedKind,
+  frames: FrameIndex,
   read: BlobRangeReader,
 ): FileFrameDecoder {
-  const wasm = wasmModule!;
-  const offsets = indexer.offsets();
+  const { nAtoms, offsets, framesEnd, cells } = frames;
   const nFrames = offsets.length;
-  const nAtoms = indexer.n_atoms;
-  const framesEnd = indexer.frames_end(file.size);
-  // A dump whose box changes gives each frame its own (read before the indexer is freed).
-  const cells = indexer.varying_cells
-    ? Array.from({ length: nFrames }, (_, f) => frameCellOf(indexer, f))
-    : [];
-  const readFrame = readAheadReader(file, read);
+  // XTC frames are read one at a time, text frames ahead.
+  const readFrame = readAheadReader(file, read, kind === "xtc" ? 0 : undefined);
   return {
     n_atoms: nAtoms,
     async decodeFrame(frame) {
       if (!(frame >= 0 && frame < nFrames)) throw new Error("frame index out of range");
       const end = frame + 1 < nFrames ? offsets[frame + 1] : framesEnd;
-      const decoded = wasm.decode_text_frame(kind, await readFrame(offsets[frame], end), nAtoms);
-      try {
-        const out: DecodedFileFrame = {
-          positions: decoded.positions(),
-          vectors: decoded.vectors(),
-        };
-        const box = cells[frame];
-        if (box) out.box = box.slice();
-        return out;
-      } finally {
-        decoded.free();
-      }
+      const bytes = await readFrame(offsets[frame], end);
+      const out: DecodedFileFrame =
+        kind === "xtc"
+          ? {
+              positions: wasmModule!.decode_trajectory_frame0(bytes, "xtc", nAtoms),
+              vectors: new Float32Array(0),
+            }
+          : decodeTextFrame(kind, bytes, nAtoms);
+      const box = cells?.slice(frame * 9, frame * 9 + 9);
+      if (box && !Number.isNaN(box[0])) out.box = box;
+      return out;
     },
     free() {
       /* nothing held outside the file itself */
     },
   };
+}
+
+function decodeTextFrame(kind: TextFrameKind, bytes: Uint8Array, nAtoms: number): DecodedFileFrame {
+  const decoded = wasmModule!.decode_text_frame(kind, bytes, nAtoms);
+  try {
+    return { positions: decoded.positions(), vectors: decoded.vectors() };
+  } finally {
+    decoded.free();
+  }
 }
 
 /**
@@ -1308,38 +1194,34 @@ export async function indexStructureFileCore(
   file: Blob,
   kind: LazyStructureKind,
   read: BlobRangeReader = readBlobRange,
-  window = TEXT_INDEX_WINDOW,
+  window?: number,
 ): Promise<{
   decoder: LazyFrameDecoder;
   index: StructureIndexResult;
   frame0: StructureParseResult;
 }> {
-  const indexer = await scanTextFile(file, kind, read, window);
-  try {
-    if (indexer.frame0_needs_whole_file) {
-      return indexStructureCore(new Uint8Array(await read(file, 0, file.size)), kind);
-    }
-    const index: StructureIndexResult = {
-      nAtoms: indexer.n_atoms,
-      nFrames: indexer.n_frames,
-      heterogeneous: indexer.heterogeneous,
-    };
-    const decoder = textFileDecoder(file, kind, indexer, read);
-    const decode = (buf: ArrayBuffer): string => new TextDecoder().decode(buf);
-    let text = decode(await read(file, 0, indexer.frame0_end));
-    // A PDB's records after its last model (CONECT, …) belong to model 0 too.
-    if (kind === "pdb" && indexer.tail_start < file.size) {
-      text += decode(await read(file, indexer.tail_start, file.size));
-    }
-    const frame0 = parseStructurePrefixCore(text, kind, true);
-    if (kind === "xyz" && index.nFrames > 0 && !index.heterogeneous) {
-      const lastFrame = await read(file, indexer.offsets()[index.nFrames - 1], file.size);
-      index.heterogeneous = hasOtherElements(decode(lastFrame), kind, frame0);
-    }
-    return { decoder, index, frame0 };
-  } finally {
-    indexer.free();
+  const frames = await frameIndexOf(file, kind, read, window);
+  if (frames.frame0NeedsWholeFile) {
+    return indexStructureCore(new Uint8Array(await read(file, 0, file.size)), kind);
   }
+  const decode = (buf: ArrayBuffer): string => new TextDecoder().decode(buf);
+  let text = decode(await read(file, 0, frames.frame0End));
+  // A PDB's records after its last model (CONECT, …) belong to model 0 too.
+  if (kind === "pdb" && frames.tailStart < file.size) {
+    text += decode(await read(file, frames.tailStart, file.size));
+  }
+  const frame0 = parseStructurePrefixCore(text, kind, true);
+  const nFrames = frames.offsets.length;
+  let { heterogeneous } = frames;
+  if (kind === "xyz" && nFrames > 0 && !heterogeneous) {
+    const lastFrame = await read(file, frames.offsets[nFrames - 1], frames.framesEnd);
+    heterogeneous = hasOtherElements(decode(lastFrame), kind, frame0);
+  }
+  return {
+    decoder: scannedFileDecoder(file, kind, frames, read),
+    index: { nAtoms: frames.nAtoms, nFrames, heterogeneous },
+    frame0,
+  };
 }
 
 /**
@@ -1426,33 +1308,11 @@ export async function indexDumpFileCore(
   file: Blob,
   expectedNAtoms: number,
   read: BlobRangeReader = readBlobRange,
-  window = TEXT_INDEX_WINDOW,
+  window?: number,
 ): Promise<{ decoder: FileFrameDecoder; index: TrajectoryIndexResult }> {
-  const indexer = await scanTextFile(file, "lammpstrj", read, window);
-  try {
-    if (indexer.n_atoms !== expectedNAtoms) {
-      throw new Error(
-        `LAMMPS dump atom count (${indexer.n_atoms}) does not match structure (${expectedNAtoms})`,
-      );
-    }
-    const hasBox = indexer.has_box;
-    const origin = indexer.box_origin();
-    const index: TrajectoryIndexResult = {
-      nAtoms: indexer.n_atoms,
-      nFrames: indexer.n_frames,
-      timestepPs: indexer.timestep_ps,
-      hasBox,
-      box: hasBox ? indexer.box_matrix() : null,
-      boxOrigin: hasBox && origin.length === 3 ? origin : null,
-      times: new Float32Array(0),
-      vectorChannelNames: indexer.vector_channel_names.split("\n").filter((n) => n.length > 0),
-      heterogeneous: indexer.heterogeneous,
-      frameCells: indexer.varying_cells,
-    };
-    return { decoder: textFileDecoder(file, "lammpstrj", indexer, read), index };
-  } finally {
-    indexer.free();
-  }
+  const frames = await frameIndexOf(file, "lammpstrj", read, window);
+  const index = trajectoryIndexOf(frames, "lammpstrj", expectedNAtoms);
+  return { decoder: scannedFileDecoder(file, "lammpstrj", frames, read), index };
 }
 
 /**
@@ -1463,42 +1323,38 @@ export async function indexDumpFileCore(
 export async function indexDumpStructureCore(
   file: Blob,
   read: BlobRangeReader = readBlobRange,
-  window = TEXT_INDEX_WINDOW,
+  window?: number,
 ): Promise<{
   decoder: FileFrameDecoder;
   index: StructureIndexResult;
   frame0: StructureParseResult;
 }> {
-  const indexer = await scanTextFile(file, "lammpstrj", read, window);
-  try {
-    const offsets = indexer.offsets();
-    const last = offsets.length - 1;
-    const frameText = async (frame: number): Promise<string> => {
-      const end = frame < last ? offsets[frame + 1] : file.size;
-      return new TextDecoder().decode(await read(file, offsets[frame], end));
-    };
-    const frame0 = parseStructurePrefixCore(await frameText(0), "lammpstrj", true);
-    const index: StructureIndexResult = {
-      nAtoms: indexer.n_atoms,
-      nFrames: last,
-      heterogeneous:
-        indexer.heterogeneous ||
-        (last > 0 && hasOtherElements(await frameText(last), "lammpstrj", frame0)),
-    };
-    const frames = textFileDecoder(file, "lammpstrj", indexer, read);
-    const decoder: FileFrameDecoder = {
-      n_atoms: frames.n_atoms,
-      async decodeFrame(frame) {
-        // The structure parser offers no velocities or forces of a dump.
-        const { positions, box } = await frames.decodeFrame(frame + 1);
-        return { positions, vectors: new Float32Array(0), box };
-      },
-      free: frames.free,
-    };
-    return { decoder, index, frame0 };
-  } finally {
-    indexer.free();
-  }
+  const frames = await frameIndexOf(file, "lammpstrj", read, window);
+  const { offsets, framesEnd } = frames;
+  const last = offsets.length - 1;
+  const frameText = async (frame: number): Promise<string> => {
+    const end = frame < last ? offsets[frame + 1] : framesEnd;
+    return new TextDecoder().decode(await read(file, offsets[frame], end));
+  };
+  const frame0 = parseStructurePrefixCore(await frameText(0), "lammpstrj", true);
+  const index: StructureIndexResult = {
+    nAtoms: frames.nAtoms,
+    nFrames: last,
+    heterogeneous:
+      frames.heterogeneous ||
+      (last > 0 && hasOtherElements(await frameText(last), "lammpstrj", frame0)),
+  };
+  const dump = scannedFileDecoder(file, "lammpstrj", frames, read);
+  const decoder: FileFrameDecoder = {
+    n_atoms: dump.n_atoms,
+    async decodeFrame(frame) {
+      // The structure parser offers no velocities or forces of a dump.
+      const { positions, box } = await dump.decodeFrame(frame + 1);
+      return { positions, vectors: new Float32Array(0), box };
+    },
+    free: dump.free,
+  };
+  return { decoder, index, frame0 };
 }
 
 /**

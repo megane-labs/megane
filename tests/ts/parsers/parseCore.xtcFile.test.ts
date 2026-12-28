@@ -14,9 +14,9 @@ import {
   indexXtcFileCore,
   decodeLazyFrameCore,
   parseTrajectoryCore,
-  XTC_INDEX_WINDOW_MIN,
   type BlobRangeReader,
 } from "@/parsers/parseCore";
+import { XTC_INDEX_WINDOW_MIN } from "@/parsers/frameIndex";
 
 const ROOT = process.cwd();
 const XTC = readFileSync(join(ROOT, "tests/fixtures/1crn_vibration.xtc"));
