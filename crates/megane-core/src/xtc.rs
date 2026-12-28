@@ -493,9 +493,10 @@ pub struct XtcIndex {
 /// Builds an [`XtcIndex`] from consecutive windows of a file instead of the
 /// whole of it, so a host can index a file it never loads into memory: hand
 /// [`scan`](Self::scan) the file's bytes from [`next_offset`](Self::next_offset)
-/// on, again and again, until that offset reaches the end of the file. A
-/// window needs only [`FRAME_PEEK_BYTES`] of each frame; the compressed
-/// coordinates past them are skipped without being read.
+/// on ([`window_len`](Self::window_len) of them), again and again, until that
+/// offset reaches the end of the file. A window needs only
+/// [`FRAME_PEEK_BYTES`] of each frame; the compressed coordinates past them
+/// are skipped without being read.
 #[derive(Default)]
 pub struct XtcIndexBuilder {
     n_atoms: usize,
@@ -516,6 +517,16 @@ impl XtcIndexBuilder {
     /// File offset of the next frame header, where the next window starts.
     pub fn next_offset(&self) -> u64 {
         self.next
+    }
+
+    /// How many bytes to read for the next window. Going from header to header
+    /// is faster than reading large frames whole, while of small ones many are
+    /// read faster at once than one by one.
+    pub fn window_len(&self) -> u32 {
+        match self.offsets.last() {
+            Some(last) if self.next - last < 256 * 1024 => 4 * 1024 * 1024,
+            _ => 4 * 1024,
+        }
     }
 
     /// Index every frame whose header lies in `window` (the file's bytes from
@@ -771,6 +782,37 @@ mod tests {
             "/../../tests/fixtures/1crn_vibration.xtc"
         ))
         .expect("read XTC")
+    }
+
+    /// The windows a host reads to index `data`: their starts and lengths.
+    fn windows_read(data: &[u8]) -> Vec<(usize, usize)> {
+        let mut builder = XtcIndexBuilder::new();
+        let mut windows = Vec::new();
+        while (builder.next_offset() as usize) < data.len() {
+            let start = builder.next_offset() as usize;
+            let end = (start + builder.window_len() as usize).min(data.len());
+            windows.push((start, end - start));
+            builder.scan(&data[start..end], end == data.len()).unwrap();
+        }
+        let index = builder.finish(data.len() as u64).unwrap();
+        assert_eq!(index.offsets, build_index(data).unwrap().offsets);
+        windows
+    }
+
+    #[test]
+    fn the_index_scan_skips_large_frames_and_reads_small_ones_together() {
+        let large = compressed_frame(10, 9, &[0; 300_000]);
+        let starts = [0, large.len(), 2 * large.len()];
+        assert_eq!(
+            windows_read(&large.repeat(3)),
+            starts.map(|start| (start, 4096))
+        );
+        let small = compressed_frame(10, 9, &[0; 6000]);
+        let rest = 499 * small.len();
+        assert_eq!(
+            windows_read(&small.repeat(500)),
+            [(0, 4096), (small.len(), rest)]
+        );
     }
 
     /// Index `data` the way a host reading a file in `window`-byte pieces does.

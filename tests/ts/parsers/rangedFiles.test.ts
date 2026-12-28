@@ -254,7 +254,7 @@ describe("a ranged trajectory", () => {
     }
 
     it("may take longer to open than a parse may take", async () => {
-      const { handle, seconds } = await openSlowly(45);
+      const { handle, seconds } = await openSlowly(90);
       expect(seconds).toBeGreaterThan(120);
       expect(handle?.index.nFrames).toBeGreaterThan(10);
       client.disposeTrajectoryLazy(handle!.trajectoryId);

@@ -379,8 +379,6 @@ struct TrajectoryFile {
     frame_cells: Option<Vec<[f32; 9]>>,
 }
 
-/// Bytes read at a time while scanning an XTC's frame headers.
-const XTC_SCAN_WINDOW: usize = 4 * 1024 * 1024;
 /// First bytes read for a DCD / NetCDF header (read 4x longer while too short).
 const HEAD_BYTES: usize = 64 * 1024;
 
@@ -492,7 +490,7 @@ impl TrajectoryFile {
                 let mut builder = megane_core::xtc::XtcIndexBuilder::new();
                 while builder.next_offset() < file_len {
                     let start = builder.next_offset();
-                    let end = (start + XTC_SCAN_WINDOW as u64).min(file_len);
+                    let end = (start + builder.window_len() as u64).min(file_len);
                     let window = read_range(&mut file, start, end).map_err(io_err)?;
                     builder.scan(&window, end == file_len).map_err(err)?;
                     if end == file_len {

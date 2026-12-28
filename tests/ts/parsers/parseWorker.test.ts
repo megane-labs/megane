@@ -217,6 +217,7 @@ const { wasmMock } = vi.hoisted(() => {
     // Windowed indexer over 8-byte "frames" (n_atoms 4).
     XtcIndexer: class {
       next_offset = 0;
+      window_len = 4096;
       n_atoms = 4;
       n_frames = 0;
       timestep_ps = 1;

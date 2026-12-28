@@ -16,7 +16,6 @@ import {
   parseTrajectoryCore,
   type BlobRangeReader,
 } from "@/parsers/parseCore";
-import { XTC_INDEX_WINDOW_MIN } from "@/parsers/frameIndex";
 
 const ROOT = process.cwd();
 const XTC = readFileSync(join(ROOT, "tests/fixtures/1crn_vibration.xtc"));
@@ -83,17 +82,12 @@ describe("indexXtcFileCore", () => {
   it("indexes from windows and reads each frame's own bytes", async () => {
     const { read, reads } = recordingReader(new Uint8Array(XTC));
     const { decoder, index } = await indexXtcFileCore(new Blob([XTC]), N_ATOMS, read);
-    // The scan windows run through the file in order — each starts at the next
-    // frame header, re-reading at most the part of one it could not finish —
-    // and grow from the first window size while they keep holding several frames.
-    expect(reads[0]).toEqual([0, XTC_INDEX_WINDOW_MIN]);
-    for (let i = 1; i < reads.length; i++) {
-      expect(reads[i][0]).toBeGreaterThan(reads[i - 1][1] - 92);
-    }
-    expect(reads[reads.length - 1][1]).toBe(XTC.length);
-    expect(reads[1][1] - reads[1][0]).toBe(
-      Math.min(2 * XTC_INDEX_WINDOW_MIN, XTC.length - reads[1][0]),
-    );
+    // A short first window finds that the frames are small, so the next one
+    // holds all others. It starts at a frame header the first did not hold whole.
+    expect(reads).toHaveLength(2);
+    expect(reads[0][0]).toBe(0);
+    expect(reads[1][0]).toBeGreaterThan(reads[0][1] - 92);
+    expect(reads[1][1]).toBe(XTC.length);
     reads.length = 0;
     await decoder.decodeFrame(3);
     await decoder.decodeFrame(index.nFrames - 1);

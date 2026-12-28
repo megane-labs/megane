@@ -63,6 +63,8 @@ export interface FrameIndex {
 interface WasmXtcIndexer {
   /** File offset the next window must start at. */
   readonly next_offset: number;
+  /** How many bytes to read for the next window. */
+  readonly window_len: number;
   scan(window: Uint8Array, atEof: boolean): number;
   finish(fileLen: number): void;
   readonly n_atoms: number;
@@ -110,15 +112,6 @@ export interface WasmFrameIndexers {
 }
 
 /**
- * First window the XTC index scan reads. It needs ~92 bytes of each frame, so a
- * window over large frames holds one header and the scan jumps to the next;
- * while windows keep holding several (small) frames it doubles, up to
- * {@link XTC_INDEX_WINDOW_MAX}, so the scan is not one read per frame.
- */
-export const XTC_INDEX_WINDOW_MIN = 64 * 1024;
-export const XTC_INDEX_WINDOW_MAX = 4 * 1024 * 1024;
-
-/**
  * Window the text frame index scan reads at a time. Every line is looked at,
  * so the window only bounds the memory the scan takes (each one is copied into
  * WASM memory, which never shrinks) and the number of reads; a line longer
@@ -152,16 +145,14 @@ async function scanXtcFrames(
 ): Promise<FrameIndex> {
   const indexer = new wasm.XtcIndexer();
   try {
-    let window = XTC_INDEX_WINDOW_MIN;
     while (indexer.next_offset < size) {
       const start = indexer.next_offset;
-      const end = Math.min(start + window, size);
+      const end = Math.min(start + indexer.window_len, size);
       const atEof = end === size;
-      const found = indexer.scan(new Uint8Array(await read(start, end)), atEof);
+      indexer.scan(new Uint8Array(await read(start, end)), atEof);
       if (atEof) break;
       // A window holds at least one frame's header, so the scan always moves on.
       if (indexer.next_offset <= start) throw new Error("XTC index scan made no progress");
-      if (found > 1) window = Math.min(window * 2, XTC_INDEX_WINDOW_MAX);
     }
     indexer.finish(size);
     const offsets = indexer.offsets();

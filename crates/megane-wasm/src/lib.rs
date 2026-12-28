@@ -830,9 +830,9 @@ impl XtcDecoder {
 }
 
 /// Builds an XTC frame index from windows of a file the host never loads
-/// whole (see `xtc::XtcIndexBuilder`): call `scan` with the file's bytes from
-/// `next_offset` on until `next_offset` reaches the file's length, then
-/// `finish`. Each frame is then decoded from its own bytes
+/// whole (see `xtc::XtcIndexBuilder`): call `scan` with `window_len` bytes of
+/// the file from `next_offset` on until `next_offset` reaches the file's
+/// length, then `finish`. Each frame is then decoded from its own bytes
 /// (`offsets[i]..offsets[i + 1]`, the last one to the end of the file) with
 /// `decode_trajectory_frame0(bytes, "xtc", n_atoms)`.
 #[wasm_bindgen]
@@ -855,6 +855,12 @@ impl XtcIndexer {
     #[wasm_bindgen(getter)]
     pub fn next_offset(&self) -> f64 {
         self.builder.as_ref().map_or(0, |b| b.next_offset()) as f64
+    }
+
+    /// How many bytes to read for the next window.
+    #[wasm_bindgen(getter)]
+    pub fn window_len(&self) -> u32 {
+        self.builder.as_ref().map_or(0, |b| b.window_len())
     }
 
     /// Index the frames whose headers lie in `window`; `at_eof` says it runs
