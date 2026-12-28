@@ -230,7 +230,7 @@ describe("executeReplicate", () => {
     expect(traj.provider.heldBytes?.()).toBe(2 * 6 * 4);
   });
 
-  it("passes on the late frames of the provider it wraps", () => {
+  it("passes on the late frames of the provider it wraps, and what the player tells it", () => {
     const base = makeTrajectory();
     const unsubscribe = vi.fn();
     const onFrameReady = vi.fn(() => unsubscribe);
@@ -243,13 +243,26 @@ describe("executeReplicate", () => {
     };
     const listener = vi.fn();
     const { meta } = base;
-    const stream = replicated({ kind: "stream", meta, getFrame: () => null, onFrameReady });
+    const setLoopRange = vi.fn();
+    const stream = replicated({
+      kind: "stream",
+      meta,
+      getFrame: () => null,
+      onFrameReady,
+      pending: (index) => index === 1,
+      setLoopRange,
+    });
     stream.onFrameReady?.(listener)();
     expect(onFrameReady).toHaveBeenCalledWith(listener);
     expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect([stream.pending?.(0), stream.pending?.(1)]).toEqual([false, true]);
+    stream.setLoopRange?.(2, 5);
+    expect(setLoopRange).toHaveBeenCalledExactlyOnceWith(2, 5);
     // A provider that always answers at once has no late frames to pass on.
     const memory = replicated({ kind: "memory", meta, getFrame: () => null });
     expect(() => memory.onFrameReady?.(listener)()).not.toThrow();
+    expect(memory.pending?.(0)).toBe(false);
+    expect(() => memory.setLoopRange?.(0, 0)).not.toThrow();
   });
 
   it("scales trajectory meta nAtoms by the image count, preserving nFrames", () => {

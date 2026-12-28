@@ -89,6 +89,9 @@ export const playbackStateCreator: StateCreator<PlaybackStore> = (set, get) => (
 
     const frameIndex = isRemap ? Math.min(state._currentFrameRef.current, totalFrames - 1) : 0;
     const wasPlaying = isRemap && state.playing;
+    const loopStart = isRemap ? state.loopStart : 0;
+    const loopEnd = isRemap ? state.loopEnd : totalFrames > 0 ? totalFrames - 1 : 0;
+    p?.setLoopRange?.(loopStart, loopEnd);
     set({
       _unsubscribeFrames: p?.onFrameReady?.((frame) => get()._onAsyncFrame(frame)) ?? null,
       provider: p,
@@ -96,8 +99,8 @@ export const playbackStateCreator: StateCreator<PlaybackStore> = (set, get) => (
       currentFrame: frameIndex,
       currentFrameData: p ? p.getFrame(frameIndex) : null,
       playing: wasPlaying,
-      loopStart: isRemap ? state.loopStart : 0,
-      loopEnd: isRemap ? state.loopEnd : totalFrames > 0 ? totalFrames - 1 : 0,
+      loopStart,
+      loopEnd,
     });
     state._currentFrameRef.current = frameIndex;
     if (wasPlaying) get()._startInterval();
@@ -148,7 +151,9 @@ export const playbackStateCreator: StateCreator<PlaybackStore> = (set, get) => (
   },
 
   setLoopRange: (start, end) => {
-    set(clampLoopRange(start, end, get().totalFrames));
+    const range = clampLoopRange(start, end, get().totalFrames);
+    set(range);
+    get().provider?.setLoopRange?.(range.loopStart, range.loopEnd);
   },
 
   stepForward: () => {
@@ -185,6 +190,9 @@ export const playbackStateCreator: StateCreator<PlaybackStore> = (set, get) => (
   _startInterval: () => {
     const state = get();
     if (state._intervalId !== null) return;
+    // Ask for the next frame now, so that it can be there for the first tick.
+    const first = nextPlaybackFrame(state._currentFrameRef.current, state);
+    if (first !== null) state.provider?.getFrame(first);
     const id = setInterval(
       () => {
         const { _currentFrameRef, provider } = get();
@@ -192,6 +200,9 @@ export const playbackStateCreator: StateCreator<PlaybackStore> = (set, get) => (
         const nextFrame = nextPlaybackFrame(_currentFrameRef.current, get());
         if (nextFrame === null) return;
         const frame = provider.getFrame(nextFrame);
+        // Wait for a frame that is on its way. A playhead that ran on would
+        // leave every frame that takes longer than a tick unseen.
+        if (frame === null && provider.pending?.(nextFrame)) return;
         _currentFrameRef.current = nextFrame;
         set({ currentFrame: nextFrame, currentFrameData: frame });
       },

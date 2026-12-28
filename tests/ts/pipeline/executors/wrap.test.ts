@@ -221,7 +221,7 @@ describe("executeWrap", () => {
     expect((out.get("trajectory") as TrajectoryData).provider.heldBytes?.()).toBe(0);
   });
 
-  it("passes on the late frames of the provider it wraps", () => {
+  it("passes on the late frames of the provider it wraps, and what the player tells it", () => {
     const particle = makeParticle(makeSnapshot(CUBIC()));
     const meta: TrajectoryMeta = { nFrames: 1, timestepPs: 1, nAtoms: 2 };
     const unsubscribe = vi.fn();
@@ -232,13 +232,26 @@ describe("executeWrap", () => {
       return (out.get("trajectory") as TrajectoryData).provider;
     };
     const listener = vi.fn();
-    const stream = wrapped({ kind: "stream", meta, getFrame: () => null, onFrameReady });
+    const setLoopRange = vi.fn();
+    const stream = wrapped({
+      kind: "stream",
+      meta,
+      getFrame: () => null,
+      onFrameReady,
+      pending: (index) => index === 1,
+      setLoopRange,
+    });
     stream.onFrameReady?.(listener)();
     expect(onFrameReady).toHaveBeenCalledWith(listener);
     expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect([stream.pending?.(0), stream.pending?.(1)]).toEqual([false, true]);
+    stream.setLoopRange?.(2, 5);
+    expect(setLoopRange).toHaveBeenCalledExactlyOnceWith(2, 5);
     // A provider that always answers at once has no late frames to pass on.
     const memory = wrapped({ kind: "memory", meta, getFrame: () => null });
     expect(() => memory.onFrameReady?.(listener)()).not.toThrow();
+    expect(memory.pending?.(0)).toBe(false);
+    expect(() => memory.setLoopRange?.(0, 0)).not.toThrow();
   });
 
   it("wrap prefers a frame's own cell over the snapshot cell", () => {

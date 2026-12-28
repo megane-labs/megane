@@ -333,6 +333,14 @@ class ReplicatedFrameProvider implements FrameProvider {
     return this.source.onFrameReady?.(listener) ?? (() => {});
   }
 
+  pending(index: number): boolean {
+    return this.source.pending?.(index) ?? false;
+  }
+
+  setLoopRange(start: number, end: number): void {
+    this.source.setLoopRange?.(start, end);
+  }
+
   getFrame(index: number): Frame | null {
     const frame = this.source.getFrame(index);
     if (!frame) return null;

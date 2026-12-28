@@ -373,22 +373,32 @@ describe("usePlaybackStore", () => {
     function makeStream() {
       const listeners = new Set<(frame: Frame) => void>();
       const arrived = new Map<number, Frame>();
-      const provider: FrameProvider = {
-        kind: "stream",
+      const failed = new Set<number>();
+      const provider = {
+        kind: "stream" as const,
         meta: makeMeta(10),
-        getFrame: (index) => arrived.get(index) ?? null,
-        onFrameReady: (listener) => {
+        getFrame: vi.fn((index: number) => arrived.get(index) ?? null),
+        pending: (index: number) => !failed.has(index),
+        setLoopRange: vi.fn(),
+        onFrameReady: (listener: (frame: Frame) => void) => {
           listeners.add(listener);
           return () => listeners.delete(listener);
         },
-      };
+      } satisfies FrameProvider;
       const arrive = (index: number) => {
         const frame = makeFrame(index);
         arrived.set(index, frame);
         for (const listener of listeners) listener(frame);
         return frame;
       };
-      return { provider, arrive, listeners };
+      return { provider, arrive, listeners, failed };
+    }
+
+    /** Let `ticks` ticks of a playback at 10 fps pass; the frame number and frame then shown. */
+    function tick(ticks = 1) {
+      vi.advanceTimersByTime(100 * ticks);
+      const { currentFrame, currentFrameData } = usePlaybackStore.getState();
+      return [currentFrame, currentFrameData?.frameId ?? null];
     }
 
     it("shows the current frame when it arrives", () => {
@@ -410,6 +420,60 @@ describe("usePlaybackStore", () => {
       expect(usePlaybackStore.getState().currentFrameData).toBeNull();
       usePlaybackStore.getState().setProvider(null);
       expect(next.listeners.size).toBe(0);
+    });
+
+    it("holds the playhead until the next frame is there, so every frame is shown", () => {
+      const { provider, arrive } = makeStream();
+      const { setFps, setProvider, play } = usePlaybackStore.getState();
+      arrive(0);
+      setFps(10);
+      setProvider(provider);
+      play();
+      expect(tick(5)).toEqual([0, 0]);
+      arrive(1);
+      arrive(2);
+      expect(tick()).toEqual([1, 1]);
+      expect(tick()).toEqual([2, 2]);
+      expect(tick(3)).toEqual([2, 2]);
+    });
+
+    it("goes on without a frame that is not on its way any more", () => {
+      const { provider, arrive, failed } = makeStream();
+      const { setFps, setProvider, play } = usePlaybackStore.getState();
+      arrive(0);
+      setFps(10);
+      setProvider(provider);
+      play();
+      failed.add(1);
+      expect(tick()).toEqual([1, null]);
+      arrive(2);
+      expect(tick()).toEqual([2, 2]);
+    });
+
+    it("asks for the frame after the current one as soon as playback starts", () => {
+      const { provider, arrive } = makeStream();
+      usePlaybackStore.getState().setProvider(provider);
+      usePlaybackStore.getState().seekFrame(5);
+      arrive(5);
+      provider.getFrame.mockClear();
+      usePlaybackStore.getState().play();
+      expect(provider.getFrame).toHaveBeenCalledExactlyOnceWith(6);
+    });
+
+    it("tells the provider which frames it loops over", () => {
+      const { provider } = makeStream();
+      usePlaybackStore.getState().setProvider(provider);
+      expect(provider.setLoopRange).toHaveBeenLastCalledWith(0, 9);
+      usePlaybackStore.getState().setLoopRange(3, 99);
+      expect(provider.setLoopRange).toHaveBeenLastCalledWith(3, 9);
+      // The same trajectory from another provider (a node was edited): it is
+      // told before it is asked for the current frame.
+      const next = makeStream();
+      usePlaybackStore.getState().setProvider(next.provider);
+      expect(next.provider.setLoopRange).toHaveBeenCalledExactlyOnceWith(3, 9);
+      expect(next.provider.setLoopRange.mock.invocationCallOrder[0]).toBeLessThan(
+        next.provider.getFrame.mock.invocationCallOrder[0],
+      );
     });
   });
 });

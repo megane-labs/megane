@@ -262,6 +262,18 @@ export interface FrameProvider {
    * source passes it on unmapped, and `getFrame` gives the mapped one.
    */
   onFrameReady?(listener: (frame: Frame) => void): () => void;
+  /**
+   * Whether frame `index`, for which `getFrame` answered `null`, is on its way,
+   * so that a player should wait for it. False once it has failed or its source
+   * has stopped answering: playback then goes on without it.
+   */
+  pending?(index: number): boolean;
+  /**
+   * Tell the provider which frames the player loops over (`start` to `end`,
+   * inclusive), so that one that fetches frames ahead of the playhead knows
+   * where playback wraps.
+   */
+  setLoopRange?(start: number, end: number): void;
 }
 
 /** Bytes of the arrays a frame carries. */
