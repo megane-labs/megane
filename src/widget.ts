@@ -70,6 +70,10 @@ function render({ model, el }: { model: AnyWidgetModel; el: HTMLElement }) {
   const awaited = new Set<number>();
   // Whether this view moved the playhead without `_frame_data` following it.
   let movedAhead = false;
+  // Whether the playhead has not moved since the start, when its frame was not
+  // here: a notebook saved during playback does not hold it, and there may be no
+  // kernel to send it.
+  let startsWithoutFrame = false;
 
   // Without a kernel (a saved notebook reopened, or a static HTML export) the
   // model has no comm to sync over and save_changes() throws. Local state is
@@ -152,6 +156,7 @@ function render({ model, el }: { model: AnyWidgetModel; el: HTMLElement }) {
     if (embeddedTrajectory || movedAhead || (currentFrame?.frameId ?? 0) !== playhead()) {
       followPlayhead();
     }
+    startsWithoutFrame = awaited.size > 0;
   }
 
   /** Show the frame at the playhead. The last one shown stays while it is not here. */
@@ -250,7 +255,8 @@ function render({ model, el }: { model: AnyWidgetModel; el: HTMLElement }) {
 
   function renderApp() {
     if (!root || disposed) return;
-    const frameIndex = playhead();
+    // The timeline names the frame that is drawn.
+    const frameIndex = startsWithoutFrame ? (currentFrame?.frameId ?? 0) : playhead();
     const totalFrames = (model.get("total_frames") as number) || 0;
     const selectedAtoms = (model.get("selected_atoms") as number[]) || [];
     const pipelineJson = (model.get("_pipeline_json") as string) || "";
@@ -332,6 +338,7 @@ function render({ model, el }: { model: AnyWidgetModel; el: HTMLElement }) {
   });
 
   onModel("change:frame_index", () => {
+    startsWithoutFrame = false;
     if (!isNewTrajectory()) followPlayhead();
     renderApp();
   });

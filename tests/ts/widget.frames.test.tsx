@@ -521,8 +521,28 @@ describe("widget frames: what is shown at first", () => {
     const view = display(widget);
     pass(500);
     expect(view.drawn).toEqual([103, 107]);
+    expect(view.props.currentFrame).toBe(7);
     // Then _frame_data follows, for a notebook saved from now on.
     expect((widget.get("_frame_data") as DataView).getUint32(8, true)).toBe(7);
+  });
+
+  it.each([
+    ["the frame it had rested at", 3],
+    ["the structure itself", 0],
+  ])("names %s in a notebook saved while it played, where no kernel has a later one", (_, at) => {
+    const rested = at ? new DataView(frameMessage(at, [100 + at, 0, 0]).buffer) : NO_BYTES;
+    const widget = new FakeWidget({ frame_index: 7, _front_end_frame: 7, _frame_data: rested });
+    widget.customMessages = false;
+    widget.save_changes = () => {
+      throw new Error("Syncing error: no comm channel defined");
+    };
+    const view = display(widget);
+    pass(5000);
+    expect(view.drawn).toEqual([at ? 100 + at : null]);
+    expect(view.props.currentFrame).toBe(at);
+    // The timeline goes on from there.
+    press(view.playback.onStepForward);
+    expect(view.props.currentFrame).toBe(at + 1);
   });
 
   it("shows a pipeline that is set on a displayed widget", () => {
