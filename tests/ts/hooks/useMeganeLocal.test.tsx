@@ -93,3 +93,40 @@ describe("useMeganeLocal.seekFrame", () => {
     expect(result.current.currentFrame).toBe(0);
   });
 });
+
+describe("useMeganeLocal.setTrajectorySource", () => {
+  beforeEach(() => usePipelineStore.getState().reset());
+
+  it("names the frames it switches to and starts them over", async () => {
+    const own = { nFrames: 2, timestepPs: 1, nAtoms: 3 };
+    const fromFile = { nFrames: 5, timestepPs: 2, nAtoms: 3 };
+    const frame = { frameId: 1, nAtoms: 3, positions: new Float32Array(9) };
+    parseMock.mockResolvedValue(makeResult({ frames: [frame], meta: own }));
+    const { result } = renderHook(() => useMeganeLocal());
+    await act(async () => {
+      await result.current.loadFile(new File(["dummy"], "multi.xyz"));
+    });
+    act(() => {
+      const store = usePipelineStore.getState();
+      const node = store.nodes.find((n) => n.type === "load_trajectory")!;
+      store.setFileFrames([frame], fromFile);
+      store.updateNodeParams(node.id, { fileName: "run.xtc" });
+      result.current.seekFrame(1);
+    });
+
+    act(() => result.current.setTrajectorySource("file"));
+    expect(result.current).toMatchObject({
+      trajectorySource: "file",
+      meta: fromFile,
+      xtcFileName: "run.xtc",
+      currentFrame: 0,
+    });
+
+    act(() => result.current.setTrajectorySource("structure"));
+    expect(result.current).toMatchObject({
+      trajectorySource: "structure",
+      meta: own,
+      xtcFileName: "PDB models",
+    });
+  });
+});
