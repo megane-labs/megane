@@ -202,15 +202,15 @@ class FileTrajectory:
         """
         if not (0 <= index < self.n_frames):
             raise ValueError(f"Frame index {index} is out of range for trajectory with {self.n_frames} frames.")
-        frame = self._cache.get(index)
+        # A cell and the widget's comm thread may both be reading frames, so the
+        # one asked for is taken out of the cache rather than moved within it.
+        frame = self._cache.pop(index, None)
         if frame is None:
             frame = self._reader.read_frame(index)
             frame.flags.writeable = False
-            self._cache[index] = frame
-            while len(self._cache) > self._capacity:
-                self._cache.popitem(last=False)
-        else:
-            self._cache.move_to_end(index)
+        self._cache[index] = frame
+        while len(self._cache) > self._capacity:
+            self._cache.popitem(last=False)
         return frame
 
     def n_atoms_at(self, index: int) -> int:

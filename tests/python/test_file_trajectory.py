@@ -103,6 +103,26 @@ def test_keeps_only_a_bounded_number_of_frames() -> None:
         traj.n_atoms_at(-1)
 
 
+def test_another_thread_may_push_a_frame_out_of_the_cache_while_it_is_read() -> None:
+    """In JupyterLab the widget reads frames in another thread than the cells."""
+    traj = FileTrajectory(megane_parser.TrajectoryFile(str(FIXTURES / "1crn_vibration.xtc"), "xtc"), cache_bytes=1)
+    looked_up = []
+
+    class Index(int):
+        """Reads two other frames, as another thread may, after the first look into the cache."""
+
+        def __hash__(self) -> int:
+            looked_up.append(self)
+            if len(looked_up) > 1:
+                traj.get_frame(1)
+                traj.get_frame(2)
+            return int.__hash__(self)
+
+    first = traj.get_frame(0)
+    assert traj.get_frame(Index(0)) is first
+    assert len(looked_up) > 1
+
+
 def _netcdf_with_far_time(path: Path, time_begin: int) -> None:
     """A one-frame, three-atom CDF-2 AMBER file whose ``time`` record variable
     claims to start at ``time_begin``, far past the end of the file."""
