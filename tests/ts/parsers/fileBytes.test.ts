@@ -146,9 +146,9 @@ describe("rangedFile", () => {
 describe("cachedReader", () => {
   const KEPT = 40;
   const BLOCK = 10;
-  const setUp = (size: number) => {
+  const setUp = (size: number, kept = KEPT, ahead = 0) => {
     const holder = holderOf(size);
-    const cached = cachedReader(size, holder.read, KEPT, BLOCK);
+    const cached = cachedReader(size, holder.read, kept, BLOCK, ahead);
     const expectRange = async (start: number, end: number) =>
       expect(new Uint8Array(await cached(start, end))).toEqual(holder.bytes.slice(start, end));
     return { ...holder, cached, expectRange };
@@ -202,6 +202,58 @@ describe("cachedReader", () => {
       [3, 83],
       [3, 83],
     ]);
+  });
+
+  it("reads ahead of ranges that follow one another, in pieces of their size", async () => {
+    const { reads, expectRange } = setUp(200, 200, 40);
+    await expectRange(0, 20);
+    expect(reads).toEqual([[0, 20]]);
+    await expectRange(20, 40);
+    expect(reads.slice(1)).toEqual([
+      [20, 40],
+      [40, 60],
+      [60, 80],
+    ]);
+    await expectRange(40, 60);
+    expect(reads.slice(4)).toEqual([[80, 100]]);
+    // Something else may lie between two frames, and the file ends somewhere.
+    await expectRange(75, 95);
+    await expectRange(155, 175);
+    await expectRange(176, 195);
+    expect(reads.slice(5)).toEqual([
+      [100, 130],
+      [130, 140],
+      [150, 180],
+      [180, 200],
+    ]);
+  });
+
+  it("does not read ahead of a jump, or of a longer read from the same start", async () => {
+    const { reads, expectRange } = setUp(200, 200, 40);
+    await expectRange(0, 10);
+    await expectRange(0, 20);
+    await expectRange(100, 110);
+    await expectRange(60, 70);
+    expect(reads).toEqual([
+      [0, 10],
+      [10, 20],
+      [100, 110],
+      [60, 70],
+    ]);
+  });
+
+  it("does not mind when reading ahead fails: the range is asked for when it is read", async () => {
+    const { read, reads, expectRange } = setUp(200, 200, 20);
+    await expectRange(0, 10);
+    read.mockImplementation(async (start, end) => {
+      if (start >= 20) throw new Error("disk error");
+      return new Uint8Array(end - start).map((_, i) => start + i).buffer;
+    });
+    await expectRange(10, 20);
+    read.mockRestore();
+    reads.length = 0;
+    await expectRange(20, 30);
+    expect(reads[0]).toEqual([20, 30]);
   });
 
   it("asks again after a failed read", async () => {

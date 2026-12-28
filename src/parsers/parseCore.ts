@@ -1115,8 +1115,8 @@ interface ReadSpan {
  * A range reader over `file` that reads {@link FRAME_READ_AHEAD} at a time
  * and keeps the last two spans, so frames read in order (and the decodes a
  * playback prefetch fires at once) share one read. Holds at most two spans.
- * A ranged file's reads are joined and kept by its source, so they pass
- * through as they are: reading ahead would only delay the frame asked for.
+ * A ranged file's source reads ahead itself, so its reads pass through as they
+ * are.
  */
 export function readAheadReader(
   file: Blob,

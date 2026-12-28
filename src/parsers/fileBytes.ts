@@ -107,19 +107,29 @@ export const RANGE_CACHE_BYTES = 128 * 1024 * 1024;
 export const RANGE_BLOCK_BYTES = 256 * 1024;
 
 /**
+ * How much a {@link cachedReader} fetches ahead of reads that follow one
+ * another. A holder's answer can take longer than a frame is shown, and
+ * whoever plays a trajectory asks for few frames at a time.
+ */
+export const RANGE_READ_AHEAD_BYTES = 4 * 1024 * 1024;
+
+/**
  * A reader over a `size`-byte file that keeps the blocks it read, dropping the
  * least recently used beyond `maxBytes`, so frames shown again (a trajectory
  * playing in a loop) are not fetched again. Each read asks `read` only for the
- * blocks nobody has asked for yet, neighbours in one request.
+ * blocks nobody has asked for yet, neighbours in one request. A read that goes
+ * on from the one before also asks for the next `aheadBytes`.
  */
 export function cachedReader(
   size: number,
   read: RangeReader,
   maxBytes = RANGE_CACHE_BYTES,
   blockBytes = RANGE_BLOCK_BYTES,
+  aheadBytes = RANGE_READ_AHEAD_BYTES,
 ): RangeReader {
   /** Least recently used first. */
   const blocks = new Map<number, Promise<Uint8Array>>();
+  let previous = { start: 0, end: 0 };
 
   /** Request the blocks `[from, to)`, none of which is held. */
   const fetchRun = (from: number, to: number): void => {
@@ -135,16 +145,28 @@ export function cachedReader(
     }
   };
 
+  /** Request what is not held of the blocks `[from, to)`, up to `most` in one request. */
+  const fetchMissing = (from: number, to: number, most = Infinity): void => {
+    for (let b = from; b < to; b++) {
+      if (blocks.has(b)) continue;
+      let runEnd = b + 1;
+      while (runEnd < to && runEnd - b < most && !blocks.has(runEnd)) runEnd++;
+      fetchRun(b, runEnd);
+    }
+  };
+
   return async (start, end) => {
     if (end - start > maxBytes) return read(start, end);
     const first = Math.floor(start / blockBytes);
     const last = Math.ceil(end / blockBytes);
-    for (let b = first; b < last; b++) {
-      if (blocks.has(b)) continue;
-      let to = b + 1;
-      while (to < last && !blocks.has(to)) to++;
-      fetchRun(b, to);
+    fetchMissing(first, last);
+    // Playing forward: frame after frame, maybe with something else between them.
+    if (start > previous.start && start - previous.end <= end - start) {
+      const ahead = Math.ceil(Math.min(size, end + aheadBytes) / blockBytes);
+      // In pieces of this read's size, so the next frame does not wait for all of it.
+      fetchMissing(last, ahead, last - first);
     }
+    previous = { start, end };
     const parts: Promise<Uint8Array>[] = [];
     for (let b = first; b < last; b++) {
       const block = blocks.get(b)!;
