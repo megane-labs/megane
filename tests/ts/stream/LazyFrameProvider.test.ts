@@ -152,20 +152,11 @@ describe("LazyFrameProvider", () => {
     expect(decode.fn).toHaveBeenCalledTimes(1);
   });
 
-  it("prefetches a window ahead of the requested frame", () => {
-    const p = make({ prefetchAhead: 3 });
-    decode.fn.mockClear();
-    p.getFrame(10);
-    // 10, 11, 12, 13
-    expect(decode.fn.mock.calls.map((c) => c[1]).sort((a, b) => a - b)).toEqual([10, 11, 12, 13]);
-  });
-
-  it("clamps the prefetch window to the last frame", () => {
-    const p = make({ prefetchAhead: 10 });
-    decode.fn.mockClear();
-    p.getFrame(N_FRAMES - 2); // 48 → window would be 48..58, clamped to 48,49
-    const frames = decode.fn.mock.calls.map((c) => c[1]).sort((a, b) => a - b);
-    expect(frames).toEqual([N_FRAMES - 2, N_FRAMES - 1]);
+  it("reads ahead of the requested frame, with no more than two decodes at the worker", async () => {
+    make({ prefetchAhead: 3 });
+    expect(decode.fn.mock.calls.map((c) => c[1])).toEqual([0, 1]);
+    await decode.flush();
+    expect(decode.fn.mock.calls.map((c) => c[1])).toEqual([0, 1, 2, 3]);
   });
 
   it("does not request out-of-range frames", () => {
@@ -192,7 +183,7 @@ describe("LazyFrameProvider", () => {
     expect(held.length).toBeLessThanOrEqual(2);
   });
 
-  it("caps the cache by bytes, keeping the prefetch window inside it", async () => {
+  it("caps the cache by bytes, keeping the read-ahead inside it", async () => {
     // 4 atoms = 48 bytes a frame: a 150-byte budget holds 3 frames, so at most
     // 2 are decoded ahead of the requested one, whatever prefetchAhead asks.
     const p = new LazyFrameProvider(makeHandle(), makeMeta(), {
@@ -201,13 +192,15 @@ describe("LazyFrameProvider", () => {
       prefetchAhead: 10,
       maxCacheBytes: 150,
     });
+    await decode.flush();
+    await decode.flush();
     expect(decode.fn.mock.calls.map((c) => c[1])).toEqual([0, 1, 2]);
-    await decode.flush();
     decode.fn.mockClear();
-    p.getFrame(20);
-    expect(decode.fn.mock.calls.map((c) => c[1])).toEqual([20, 21, 22]);
+    p.getFrame(1);
     await decode.flush();
-    expect([0, 1, 2, 20, 21, 22].filter((i) => p.getFrame(i) !== null)).toEqual([20, 21, 22]);
+    expect(decode.fn.mock.calls.map((c) => c[1])).toEqual([3]);
+    expect(p.heldBytes()).toBe(3 * 48);
+    expect([1, 2, 3].map((i) => p.getFrame(i)?.frameId)).toEqual([1, 2, 3]);
   });
 
   it("tracks decoded count and fires onProgress", async () => {
@@ -236,6 +229,7 @@ describe("LazyFrameProvider", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(p.getFrame(6)).toBeNull(); // still null after rejection (a retry is now in flight)
+    expect(p.pending(6)).toBe(false); // playback goes on without it meanwhile
     await Promise.resolve();
     await Promise.resolve();
     expect(p.getFrame(6)).not.toBeNull(); // retry succeeded

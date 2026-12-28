@@ -43,8 +43,6 @@ export function useMeganeWebSocket(url: string | null): MeganeWebSocketState {
 
   const baseSnapshotRef = useRef<Snapshot | null>(null);
 
-  const streamProviderRef = useRef<StreamFrameProvider | null>(null);
-
   /**
    * Find the first streaming node ID in the pipeline.
    * Used to associate WebSocket data with a streaming node.
@@ -83,15 +81,13 @@ export function useMeganeWebSocket(url: string | null): MeganeWebSocketState {
         } else if (msgType === MSG_METADATA) {
           const decoded = decodeMetadata(data);
           setMeta(decoded);
-          // Create or update stream provider with metadata
-          if (!streamProvider) {
-            streamProvider = new StreamFrameProvider(client, decoded);
-            streamProviderRef.current = streamProvider;
-          } else {
-            streamProvider.meta = decoded;
-          }
+          // The metadata describes the trajectory the server sends from now on
+          // (another one after an upload), so the frames and requests of the
+          // last one go with its provider.
+          streamProvider = null;
           // Update per-node streaming data with stream provider
           if (nodeId) {
+            streamProvider = new StreamFrameProvider(client, decoded);
             const store = pipelineApi.getState();
             const existing = store.nodeStreamingData[nodeId];
             store.setNodeStreamingData(nodeId, {
@@ -105,6 +101,7 @@ export function useMeganeWebSocket(url: string | null): MeganeWebSocketState {
       },
       (isConnected) => {
         setConnected(isConnected);
+        if (!isConnected) streamProvider?.connectionLost();
         // Update the streaming node's connected status
         const nodeId = getStreamingNodeId();
         if (nodeId) {
@@ -117,10 +114,7 @@ export function useMeganeWebSocket(url: string | null): MeganeWebSocketState {
 
     return () => {
       client.disconnect();
-      if (streamProviderRef.current) {
-        streamProviderRef.current.clear();
-        streamProviderRef.current = null;
-      }
+      streamProvider?.clear();
       const nodeId = getStreamingNodeId();
       if (nodeId) {
         pipelineApi.getState().removeNodeStreamingData(nodeId);

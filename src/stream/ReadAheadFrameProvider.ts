@@ -1,0 +1,211 @@
+/**
+ * Base of the frame providers whose frames arrive some time after they are
+ * asked for: decoded in a worker (`LazyFrameProvider`) or sent by a server
+ * (`StreamFrameProvider`).
+ *
+ * It keeps the frames that arrived, bounded in number and bytes, and knows
+ * which ones are on their way, so each is asked for once and a player can wait
+ * for it (`pending`). While the frames asked for follow playback it reads ahead:
+ * it also asks for the ones the player visits next, so they are there in time.
+ *
+ * Someone who drags the timeline wants the frame under the pointer, not the
+ * ones it passed. A jump therefore asks for its own frame only, and takes the
+ * place of whatever is still waiting to be asked for: at most `maxRequests`
+ * frames are on their way at a time.
+ *
+ * A subclass says how frames are fetched: `fetchFrames` gets all the frames to
+ * ask for in one call, and each of them ends in `deliver` or `fail`. It calls
+ * `getFrame(0)` at the end of its constructor, so that Play starts at once.
+ */
+
+import type { Frame, TrajectoryMeta } from "../types";
+import { frameBytes, type FrameProvider } from "../pipeline/types";
+import { nextPlaybackFrame, type PlaybackBounds } from "../logic/playbackLoop";
+import { frameCacheCapacity } from "./frameCacheCapacity";
+
+const DEFAULT_PREFETCH_AHEAD = 16;
+
+export interface ReadAheadOptions {
+  /** Most frames the cache keeps. */
+  maxCacheSize: number;
+  /**
+   * Most bytes of positions the cache keeps (default 32 MiB); see
+   * `frameCacheCapacity`. The cache always keeps at least two frames.
+   */
+  maxCacheBytes?: number;
+  /** Frames read ahead of the requested one; never more than the cache holds. */
+  prefetchAhead?: number;
+  /** Most frames on their way at a time (default: the requested one and all those read ahead). */
+  maxRequests?: number;
+  /**
+   * How long the source may leave requests without any answer before playback
+   * stops waiting for it. Not needed when every request is sure to end.
+   */
+  answerTimeoutMs?: number;
+}
+
+export abstract class ReadAheadFrameProvider implements FrameProvider {
+  readonly kind = "stream" as const;
+  readonly meta: TrajectoryMeta;
+
+  /** The frames that arrived, the oldest first. */
+  private readonly cache = new Map<number, Frame>();
+  /** The frames to ask for, the most urgent first. */
+  private queue: number[] = [];
+  /** The frames asked for that have not come yet, in the order they were asked for. */
+  protected readonly inflight = new Set<number>();
+  /** Frames that did not come when last asked for, so playback does not wait for them. */
+  private readonly failed = new Set<number>();
+  private readonly frameListeners = new Set<(frame: Frame) => void>();
+  private readonly maxCacheSize: number;
+  private readonly prefetchAhead: number;
+  private readonly maxRequests: number;
+  private readonly answerTimeoutMs: number;
+  private bounds: PlaybackBounds;
+  /** The frame `getFrame` was last asked for, and whether playback led to it. */
+  private lastIndex: number | null = null;
+  private continuesPlayback = true;
+  /** Since when requests have been waiting without a frame arriving. */
+  private silentSince = 0;
+  /** Whether the source has answered within `answerTimeoutMs`. */
+  private answering = true;
+
+  constructor(meta: TrajectoryMeta, opts: ReadAheadOptions) {
+    this.meta = meta;
+    this.maxCacheSize = frameCacheCapacity(meta.nAtoms, opts.maxCacheSize, opts.maxCacheBytes);
+    // A window wider than the cache would evict the frames it fetches before
+    // the playhead reaches them, and fetch them again.
+    this.prefetchAhead = Math.min(
+      opts.prefetchAhead ?? DEFAULT_PREFETCH_AHEAD,
+      this.maxCacheSize - 1,
+    );
+    this.maxRequests = opts.maxRequests ?? this.prefetchAhead + 1;
+    this.answerTimeoutMs = opts.answerTimeoutMs ?? Infinity;
+    this.bounds = { totalFrames: meta.nFrames, loopStart: 0, loopEnd: meta.nFrames - 1 };
+  }
+
+  /**
+   * Start fetching `indices`, the most urgent first. Hand each frame that
+   * comes to `deliver`, and name each one that will not come to `fail`.
+   */
+  protected abstract fetchFrames(indices: number[]): void;
+
+  /**
+   * Get a frame by index: the one held, or null while it is fetched (it then
+   * arrives via `onFrameReady`).
+   */
+  getFrame(index: number): Frame | null {
+    if (index !== this.lastIndex) {
+      this.continuesPlayback = this.lastIndex === null || index === this.next(this.lastIndex);
+      this.lastIndex = index;
+    }
+    if (this.inflight.size > 0 && Date.now() - this.silentSince > this.answerTimeoutMs) {
+      // Ask again, in case the requests got lost.
+      this.answering = false;
+      this.inflight.clear();
+    }
+    // A frame that failed is asked for again only when it is wanted itself.
+    const ahead = this.continuesPlayback
+      ? this.framesAfter(index).filter((i) => !this.failed.has(i))
+      : [];
+    this.queue = [index, ...ahead].filter(
+      (i) => i >= 0 && i < this.meta.nFrames && !this.inflight.has(i) && this.held(i) === null,
+    );
+    this.fetchQueued();
+    return this.held(index);
+  }
+
+  pending(index: number): boolean {
+    return (
+      this.answering &&
+      !this.failed.has(index) &&
+      (this.inflight.has(index) || this.queue.includes(index))
+    );
+  }
+
+  setLoopRange(start: number, end: number): void {
+    this.bounds = { ...this.bounds, loopStart: start, loopEnd: end };
+  }
+
+  /** Call `listener` with every frame that arrives from now on. */
+  onFrameReady(listener: (frame: Frame) => void): () => void {
+    this.frameListeners.add(listener);
+    return () => this.frameListeners.delete(listener);
+  }
+
+  /** Bytes of the frames in the cache. */
+  heldBytes(): number {
+    let bytes = 0;
+    for (const frame of this.cache.values()) bytes += frameBytes(frame);
+    return bytes;
+  }
+
+  /** Drop every frame and request. */
+  clear(): void {
+    this.cache.clear();
+    this.failed.clear();
+    this.dropRequests();
+  }
+
+  /** Frame `index` if it is here. */
+  protected held(index: number): Frame | null {
+    return this.cache.get(index) ?? null;
+  }
+
+  /** Keep a frame that arrived, asked for or not, and tell the listeners. */
+  protected deliver(frame: Frame): void {
+    const id = frame.frameId;
+    this.silentSince = Date.now();
+    this.answering = true;
+    this.inflight.delete(id);
+    this.failed.delete(id);
+    this.cache.delete(id);
+    for (const oldest of this.cache.keys()) {
+      if (this.cache.size < this.maxCacheSize) break;
+      this.cache.delete(oldest);
+    }
+    this.cache.set(id, frame);
+    this.fetchQueued();
+    for (const listener of this.frameListeners) listener(frame);
+  }
+
+  /**
+   * Stop waiting for frame `index`: it will not come. The next `getFrame` for
+   * it asks again, but playback does not wait for it until it has arrived once.
+   */
+  protected fail(index: number): void {
+    this.inflight.delete(index);
+    this.failed.add(index);
+    this.fetchQueued();
+  }
+
+  /** Forget the requests made so far: none of them is answered any more. */
+  protected dropRequests(): void {
+    this.inflight.clear();
+    this.queue = [];
+  }
+
+  /** The frames the player visits after `index`, as many as are read ahead. */
+  private framesAfter(index: number): number[] {
+    const frames: number[] = [];
+    for (let i = this.next(index); frames.length < this.prefetchAhead; i = this.next(i)) {
+      // A loop shorter than the window comes back to a frame it has passed.
+      if (i === null || i === index || frames.includes(i)) break;
+      frames.push(i);
+    }
+    return frames;
+  }
+
+  private next(index: number): number | null {
+    return nextPlaybackFrame(index, this.bounds);
+  }
+
+  /** Ask for the most urgent frames in the queue, up to `maxRequests` on their way. */
+  private fetchQueued(): void {
+    const batch = this.queue.splice(0, this.maxRequests - this.inflight.size);
+    if (batch.length === 0) return;
+    if (this.inflight.size === 0) this.silentSince = Date.now();
+    for (const index of batch) this.inflight.add(index);
+    this.fetchFrames(batch);
+  }
+}

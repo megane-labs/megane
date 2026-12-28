@@ -1,18 +1,7 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StreamFrameProvider } from "@/stream/StreamFrameProvider";
 import type { WebSocketClient } from "@/stream/WebSocketClient";
 import type { Frame, TrajectoryMeta } from "@/types";
-
-function fakeClient(): WebSocketClient {
-  return {
-    send: vi.fn(),
-    connect: vi.fn(),
-    disconnect: vi.fn(),
-    get connected() {
-      return true;
-    },
-  } as unknown as WebSocketClient;
-}
 
 function makeFrame(id: number, nAtoms = 2): Frame {
   return {
@@ -25,10 +14,17 @@ function makeFrame(id: number, nAtoms = 2): Frame {
 const META: TrajectoryMeta = { nFrames: 100, timestepPs: 1, nAtoms: 2 };
 
 describe("StreamFrameProvider", () => {
-  let client: WebSocketClient;
+  const send = vi.fn((_command: Record<string, unknown>) => true);
+  const client = { send } as unknown as WebSocketClient;
+  /** The frames requested from the server since the last call. */
+  const requested = () => send.mock.calls.splice(0).map(([command]) => command.frame);
 
   beforeEach(() => {
-    client = fakeClient();
+    send.mockReset().mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it("kind is 'stream' and meta matches the constructor argument", () => {
@@ -37,105 +33,79 @@ describe("StreamFrameProvider", () => {
     expect(provider.meta).toEqual(META);
   });
 
-  it("heldBytes sums the cached frames and drops to 0 on clear", () => {
+  it("requests the first frames at construction, and then the ones playback comes to", () => {
     const provider = new StreamFrameProvider(client, META);
-    expect(provider.heldBytes()).toBe(0);
+    expect(send).toHaveBeenNthCalledWith(1, { type: "request_frame", frame: 0 });
+    expect(requested()).toEqual(Array.from({ length: 17 }, (_, i) => i));
     provider.receiveFrame(makeFrame(0));
-    provider.receiveFrame({ ...makeFrame(1), box: new Float32Array(9) });
-    expect(provider.heldBytes()).toBe(6 * 4 + (6 + 9) * 4);
-    provider.clear();
-    expect(provider.heldBytes()).toBe(0);
+    expect(provider.getFrame(1)).toBeNull();
+    expect(requested()).toEqual([17]);
   });
 
-  it("getFrame on empty cache returns null and requests via the client", () => {
-    const provider = new StreamFrameProvider(client, META);
-    const result = provider.getFrame(7);
-    expect(result).toBeNull();
-    expect(client.send).toHaveBeenCalledWith({ type: "request_frame", frame: 7 });
-  });
-
-  it("receiveFrame caches the frame and triggers onFrameReady", () => {
+  it("caches a received frame, hands it to onFrameReady, and does not request it again", () => {
     const provider = new StreamFrameProvider(client, META);
     const onReady = vi.fn();
     provider.onFrameReady(onReady);
+    requested();
 
-    const frame = makeFrame(3);
+    const frame = makeFrame(0);
     provider.receiveFrame(frame);
-    expect(onReady).toHaveBeenCalledWith(frame);
+    expect(onReady).toHaveBeenCalledExactlyOnceWith(frame);
+    expect(provider.getFrame(0)).toBe(frame);
+    expect(requested()).toEqual([]);
   });
 
-  it("getFrame returns the cached frame without re-requesting", () => {
-    const provider = new StreamFrameProvider(client, META);
-    const frame = makeFrame(3);
-    provider.receiveFrame(frame);
-
-    const result = provider.getFrame(3);
-    expect(result).toBe(frame);
-    expect(client.send).not.toHaveBeenCalled();
-  });
-
-  it("evicts the oldest frame when cache exceeds maxCacheSize (LRU)", () => {
-    const provider = new StreamFrameProvider(client, META, 2);
-    provider.receiveFrame(makeFrame(0));
-    provider.receiveFrame(makeFrame(1));
-    provider.receiveFrame(makeFrame(2));
-
-    // Frame 0 should have been evicted; frames 1 and 2 stay.
-    (client.send as ReturnType<typeof vi.fn>).mockClear();
-    expect(provider.getFrame(0)).toBeNull();
-    expect(client.send).toHaveBeenCalledWith({ type: "request_frame", frame: 0 });
-
-    expect(provider.getFrame(1)?.frameId).toBe(1);
-    expect(provider.getFrame(2)?.frameId).toBe(2);
-  });
-
-  it("caps the cache by bytes as well as by frames", () => {
+  it("caps the cache in frames and in bytes", () => {
     // 2 atoms = 24 bytes a frame: a 50-byte budget holds 2 of the 128 frames.
-    const provider = new StreamFrameProvider(client, META, 128, 50);
-    provider.receiveFrame(makeFrame(0));
-    provider.receiveFrame(makeFrame(1));
-    provider.receiveFrame(makeFrame(2));
+    for (const provider of [
+      new StreamFrameProvider(client, META, 2),
+      new StreamFrameProvider(client, META, 128, 50),
+    ]) {
+      for (const id of [0, 1, 2]) provider.receiveFrame(makeFrame(id));
+      expect(provider.heldBytes()).toBe(2 * 24);
+      expect(provider.getFrame(2)?.frameId).toBe(2);
+      expect(provider.getFrame(0)).toBeNull();
+    }
+  });
+
+  it("does not wait for a frame it could not send the request for, and tries again", () => {
+    send.mockReturnValue(false);
+    const provider = new StreamFrameProvider(client, META);
     expect(provider.getFrame(0)).toBeNull();
-    expect(provider.getFrame(1)?.frameId).toBe(1);
-    expect(provider.getFrame(2)?.frameId).toBe(2);
+    expect(provider.pending(0)).toBe(false);
+    requested();
+    send.mockReturnValue(true);
+    provider.getFrame(0);
+    expect(requested()).toContain(0);
   });
 
-  it("re-receiving an existing frameId moves it to MRU position", () => {
-    const provider = new StreamFrameProvider(client, META, 2);
-    provider.receiveFrame(makeFrame(0));
-    provider.receiveFrame(makeFrame(1));
-    // Touch frame 0 → it becomes MRU; frame 1 is now the candidate for eviction.
-    provider.receiveFrame(makeFrame(0));
-    provider.receiveFrame(makeFrame(2));
-
-    expect(provider.getFrame(0)?.frameId).toBe(0);
-    (client.send as ReturnType<typeof vi.fn>).mockClear();
-    expect(provider.getFrame(1)).toBeNull();
-    expect(client.send).toHaveBeenCalledWith({ type: "request_frame", frame: 1 });
-  });
-
-  it("clear empties the cache and order", () => {
+  it("does not wait for a frame the server left out: it answers in order", () => {
     const provider = new StreamFrameProvider(client, META);
     provider.receiveFrame(makeFrame(0));
-    provider.receiveFrame(makeFrame(1));
-
-    provider.clear();
-    (client.send as ReturnType<typeof vi.fn>).mockClear();
-    expect(provider.getFrame(0)).toBeNull();
-    expect(provider.getFrame(1)).toBeNull();
-    expect(client.send).toHaveBeenCalledTimes(2);
+    expect(provider.pending(1)).toBe(true);
+    provider.receiveFrame(makeFrame(2));
+    expect(provider.pending(1)).toBe(false);
+    expect(provider.pending(3)).toBe(true);
+    // A frame that was not asked for says nothing about the others.
+    provider.receiveFrame(makeFrame(50));
+    expect(provider.pending(3)).toBe(true);
   });
 
-  it("tells every onFrameReady listener, until it unsubscribes", () => {
+  it("does not wait for the requests of a lost connection", () => {
     const provider = new StreamFrameProvider(client, META);
-    const first = vi.fn();
-    const second = vi.fn();
-    const unsubscribe = provider.onFrameReady(first);
-    provider.onFrameReady(second);
-    provider.receiveFrame(makeFrame(5));
-    unsubscribe();
-    provider.receiveFrame(makeFrame(6));
-    expect(first).toHaveBeenCalledTimes(1);
-    expect(second).toHaveBeenCalledTimes(2);
+    expect(provider.pending(5)).toBe(true);
+    provider.connectionLost();
+    expect(provider.pending(5)).toBe(false);
+  });
+
+  it("stops waiting for a server that has sent nothing for 10 seconds", () => {
+    vi.useFakeTimers();
+    const provider = new StreamFrameProvider(client, META);
+    vi.advanceTimersByTime(9_900);
+    provider.getFrame(0);
+    expect(provider.pending(0)).toBe(true);
+    vi.advanceTimersByTime(200);
+    provider.getFrame(0);
+    expect(provider.pending(0)).toBe(false);
   });
 });
