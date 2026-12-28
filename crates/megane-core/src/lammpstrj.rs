@@ -631,6 +631,7 @@ enum LammpstrjScan {
 #[derive(Default)]
 pub struct LammpstrjIndexBuilder {
     scan: LammpstrjScan,
+    lines_read: usize,
     offsets: Vec<u64>,
     timesteps: Vec<f64>,
     n_atoms: usize,
@@ -649,6 +650,7 @@ pub struct LammpstrjIndexBuilder {
 impl LammpstrjIndexBuilder {
     /// Take the next line (without its line break), starting at byte `start`.
     pub fn push_line(&mut self, line: &str, start: u64) -> Result<(), String> {
+        self.lines_read += 1;
         // Most lines of the file: counted down without moving the scan state.
         if let LammpstrjScan::Atoms { remaining } = &mut self.scan {
             if *remaining > 1 {
@@ -680,10 +682,17 @@ impl LammpstrjIndexBuilder {
         Ok(())
     }
 
-    fn add_frame(&mut self, start: u64, text: &str) -> Result<(), String> {
+    /// Read the lines `text` of a frame's header, which were the last to come.
+    fn read_header(&self, text: &str) -> Result<FrameHeader, String> {
         let mut reader = TextReader::new(text);
+        // An error names the line of the file, not that of the header.
+        reader.lines_read = self.lines_read - text.lines().count();
         reader.next_line();
-        let header = read_frame_header(&mut reader)?;
+        read_frame_header(&mut reader)
+    }
+
+    fn add_frame(&mut self, start: u64, text: &str) -> Result<(), String> {
+        let header = self.read_header(text)?;
         if self.offsets.is_empty() {
             self.n_atoms = header.n_atoms;
             self.box_matrix = Some(header.box_matrix);
@@ -736,9 +745,7 @@ impl LammpstrjIndexBuilder {
         if let LammpstrjScan::Header { text, .. } = &self.scan {
             // A header cut off by the end of the file fails exactly as the
             // whole-text reader does.
-            let mut reader = TextReader::new(text);
-            reader.next_line();
-            read_frame_header(&mut reader)?;
+            self.read_header(text)?;
         }
         if self.last_frame_incomplete() {
             // The file ends inside the last frame's atom lines (a dump cut
@@ -819,7 +826,7 @@ pub fn decode_frame_at(
 
 /// Parse a LAMMPS dump trajectory text.
 pub fn parse_lammpstrj(text: &str) -> Result<LammpstrjData, String> {
-    parse_lammpstrj_source(TextSource::Whole(text))
+    parse_lammpstrj_source(TextSource::Whole(text.into()))
 }
 
 /// [`parse_lammpstrj`] for a file that need not be held whole.
@@ -1055,7 +1062,7 @@ pub fn parse_lammpstrj_source(source: TextSource) -> Result<LammpstrjData, Strin
 /// parsers do; a uniform dump keeps `hetero: None`. Extra numeric per-atom dump
 /// columns (q, mol, computes, …) surface as frame-synced `scalar_channels`.
 pub fn parse_lammpstrj_structure(text: &str) -> Result<ParsedStructure, String> {
-    parse_lammpstrj_structure_source(TextSource::Whole(text))
+    parse_lammpstrj_structure_source(TextSource::Whole(text.into()))
 }
 
 /// [`parse_lammpstrj_structure`] for a file that need not be held whole.
@@ -1735,6 +1742,18 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn index_errors_name_the_line_of_the_file() {
+        let whole = [sample_dump(), velocity_dump()].concat();
+        let cut = format!("{whole}ITEM: TIMESTEP\n7\n");
+        let bad_count = format!("{whole}\nITEM: TIMESTEP\n7\nITEM: NUMBER OF ATOMS\nx\n");
+        let bad_box = whole.replacen("ITEM: BOX BOUNDS", "ITEM: BOX", 3);
+        for text in [cut, bad_count, bad_box] {
+            let error = parse_lammpstrj(&text).err().expect("a broken header");
+            assert_eq!(build_index(&text).err(), Some(error));
         }
     }
 

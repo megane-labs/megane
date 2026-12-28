@@ -28,7 +28,7 @@
 //!   `parse_psf_bonds` (bond pairs only).
 
 use crate::parser::ParsedStructure;
-use crate::reader::TextSource;
+use crate::reader::{decode_text, TextSource};
 use crate::trajectory::TrajectoryData;
 use std::borrow::Cow;
 
@@ -172,7 +172,7 @@ impl InputEncoding for &[u8] {
 /// The file handed to a format's parser.
 ///
 /// Either form is accepted for any format: a binary format reads text input as
-/// its UTF-8 bytes, and a text format rejects bytes that are not valid UTF-8.
+/// its UTF-8 bytes, and a text format decodes bytes ([`decode_text`]).
 pub enum FormatInput<'a> {
     Text(TextSource<'a>),
     Bytes(&'a [u8]),
@@ -180,7 +180,7 @@ pub enum FormatInput<'a> {
 
 impl<'a> From<&'a str> for FormatInput<'a> {
     fn from(text: &'a str) -> Self {
-        FormatInput::Text(TextSource::Whole(text))
+        FormatInput::Text(TextSource::Whole(text.into()))
     }
 }
 
@@ -191,17 +191,15 @@ impl<'a> From<&'a [u8]> for FormatInput<'a> {
 }
 
 impl<'a> FormatInput<'a> {
-    fn source(self) -> Result<TextSource<'a>, String> {
+    fn source(self) -> TextSource<'a> {
         match self {
-            FormatInput::Text(text) => Ok(text),
-            FormatInput::Bytes(data) => std::str::from_utf8(data)
-                .map(TextSource::Whole)
-                .map_err(|e| format!("file is not valid UTF-8: {e}")),
+            FormatInput::Text(text) => text,
+            FormatInput::Bytes(data) => TextSource::Whole(decode_text(data)),
         }
     }
 
     fn text(self) -> Result<Cow<'a, str>, String> {
-        self.source()?.into_text()
+        self.source().into_text()
     }
 
     fn bytes(self) -> Result<Cow<'a, [u8]>, String> {
@@ -404,9 +402,9 @@ impl StructureFormat {
     pub fn parse(self, input: FormatInput<'_>) -> Result<ParsedStructure, String> {
         use crate::*;
         match self {
-            StructureFormat::Pdb => pdb::parse_source(input.source()?),
+            StructureFormat::Pdb => pdb::parse_source(input.source()),
             StructureFormat::Gro => gro::parse(&input.text()?),
-            StructureFormat::Xyz => xyz::parse_source(input.source()?),
+            StructureFormat::Xyz => xyz::parse_source(input.source()),
             StructureFormat::Xsf => xsf::parse(&input.text()?),
             StructureFormat::Cml => cml::parse(&input.text()?),
             StructureFormat::Vasp => vasp::parse(&input.text()?),
@@ -423,7 +421,7 @@ impl StructureFormat {
             StructureFormat::LammpsData => lammps_data::parse(&input.text()?),
             StructureFormat::Prmtop => amber::parse_prmtop(&input.text()?),
             StructureFormat::LammpsDump => {
-                lammpstrj::parse_lammpstrj_structure_source(input.source()?)
+                lammpstrj::parse_lammpstrj_structure_source(input.source())
             }
             StructureFormat::AseTraj => traj::parse_traj(&input.bytes()?),
         }
@@ -469,7 +467,7 @@ impl TrajectoryFormat {
             TrajectoryFormat::Dcd => crate::dcd::parse_dcd(&input.bytes()?),
             TrajectoryFormat::NetCdf => crate::netcdf::parse_netcdf(&input.bytes()?),
             TrajectoryFormat::LammpsDump => {
-                crate::lammpstrj::parse_lammpstrj_source(input.source()?)
+                crate::lammpstrj::parse_lammpstrj_source(input.source())
             }
         }
     }
@@ -782,20 +780,15 @@ mod tests {
     }
 
     #[test]
-    fn text_formats_accept_utf8_bytes_and_reject_invalid_utf8() {
-        let text = fixture!("water.gro");
-        let from_bytes = parse_structure(StructureFormat::Gro, text.as_bytes()).unwrap();
-        assert_eq!(from_bytes.n_atoms, crate::gro::parse(text).unwrap().n_atoms);
+    fn text_formats_decode_bytes_like_a_browser() {
+        let gro = fixture!("water.gro");
+        let from_bytes = parse_structure(StructureFormat::Gro, gro.as_bytes()).unwrap();
+        assert_eq!(from_bytes.n_atoms, crate::gro::parse(gro).unwrap().n_atoms);
 
-        let invalid: &[u8] = &[0xff, 0xfe, 0x00];
-        let err = parse_structure(StructureFormat::Gro, invalid)
-            .err()
-            .unwrap();
-        assert!(err.contains("not valid UTF-8"), "{err}");
-        let err = parse_trajectory(TrajectoryFormat::LammpsDump, invalid)
-            .err()
-            .unwrap();
-        assert!(err.contains("not valid UTF-8"), "{err}");
+        // A byte-order mark, and a comment with an `Å` in Latin-1.
+        let xyz = b"\xEF\xBB\xBF2\ncell 10 \xC5\nC 0 0 0\nO 0 0 1.2\n";
+        let parsed = parse_structure(StructureFormat::Xyz, &xyz[..]).unwrap();
+        assert_eq!(parsed.positions, [0.0, 0.0, 0.0, 0.0, 0.0, 1.2]);
     }
 
     #[test]

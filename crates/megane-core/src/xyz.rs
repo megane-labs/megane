@@ -313,7 +313,7 @@ fn record_channels(
 }
 
 pub fn parse(text: &str) -> Result<crate::structure::ParsedStructure, String> {
-    parse_source(TextSource::Whole(text))
+    parse_source(TextSource::Whole(text.into()))
 }
 
 /// [`parse`] for a file that need not be held whole.

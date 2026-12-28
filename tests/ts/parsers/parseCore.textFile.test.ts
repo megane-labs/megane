@@ -78,6 +78,11 @@ function dumpText(nFrames: number): string {
   return out;
 }
 
+/** `text` with one byte a letter, as old programs write it, after a UTF-8 byte-order mark. */
+function latin1WithBom(text: string): Uint8Array<ArrayBuffer> {
+  return new Uint8Array([0xef, 0xbb, 0xbf, ...Array.from(text, (c) => c.charCodeAt(0))]);
+}
+
 beforeAll(async () => {
   await ensureInit(
     new WebAssembly.Module(readFileSync(join(ROOT, "crates/megane-wasm/pkg/megane_wasm_bg.wasm"))),
@@ -169,11 +174,28 @@ describe("indexStructureFileCore", () => {
     expect(index.nFrames).toBe(2);
   });
 
-  it("rejects a file that is not text", async () => {
-    await expect(
-      indexStructureFileCore(new Blob([new Uint8Array([0xff, 0xfe, 0x0a])]), "xyz"),
-    ).rejects.toThrow(/UTF-8/);
-  });
+  it.each(["xyz", "pdb"] as const)(
+    "reads a %s with a byte-order mark and a Latin-1 letter like the whole parse",
+    async (kind) => {
+      const text =
+        kind === "xyz"
+          ? xyzText(4).replace("frame 0", "300 \u00b0C").replace("frame 2", "\u00c5ngstrom")
+          : pdbText(4, "REMARK   1 Universit\u00e4t\n");
+      const bytes = latin1WithBom(text);
+      const eager = parseStructureCore({ ext: `.${kind}`, text: new TextDecoder().decode(bytes) });
+      for (const window of [TEXT_INDEX_WINDOW, 64, 7]) {
+        const { read } = recordingReader(bytes);
+        const got = await indexStructureFileCore(new Blob([bytes]), kind, read, window);
+        expect(got.index.nFrames).toBe(3);
+        expect(got.frame0.snapshot.positions).toEqual(eager.snapshot.positions);
+        for (let f = 0; f < 3; f++) {
+          const { positions } = await decodeLazyFrameCore(got.decoder, f);
+          expect(positions).toEqual(eager.frames[f].positions);
+        }
+        got.decoder.free();
+      }
+    },
+  );
 });
 
 describe("indexDumpFileCore", () => {
@@ -194,6 +216,23 @@ describe("indexDumpFileCore", () => {
       }
     }
     whole.decoder.free();
+  });
+
+  it("reads a dump with a byte-order mark and a Latin-1 letter like the whole parse", async () => {
+    const bytes = latin1WithBom(dumpText(3).replaceAll("vz\n", "vz \u00c5\n"));
+    const text = new TextDecoder().decode(bytes);
+    const eager = parseTrajectoryCore({ kind: "lammpstrj", text, expectedNAtoms: 4 });
+    expect(eager.frames).toHaveLength(3);
+    for (const window of [TEXT_INDEX_WINDOW, 100, 7]) {
+      const { read } = recordingReader(bytes);
+      const { decoder, index } = await indexDumpFileCore(new Blob([bytes]), 4, read, window);
+      expect(index.nFrames).toBe(3);
+      for (let f = 0; f < 3; f++) {
+        const { positions } = await decodeLazyFrameCore(decoder, f);
+        expect(positions).toEqual(eager.frames[f].positions);
+      }
+      decoder.free();
+    }
   });
 
   it("rejects a dump whose atom count does not match the structure", async () => {

@@ -257,7 +257,7 @@ fn parse_conect_line(line: &str, serial_to_index: &HashMap<i32, usize>) -> Vec<(
 
 /// Parse a PDB file text into structured data.
 pub fn parse(text: &str) -> Result<ParsedStructure, String> {
-    parse_source(TextSource::Whole(text))
+    parse_source(TextSource::Whole(text.into()))
 }
 
 /// [`parse`] for a file that need not be held whole.
@@ -271,7 +271,7 @@ pub fn parse_source(source: TextSource) -> Result<ParsedStructure, String> {
 /// for records (CONECT/CRYST) but their coordinates are not retained. Backs the
 /// lazy PDB decode path (frame 0 renders immediately; extra models stream in).
 pub fn parse_frame0(text: &str) -> Result<ParsedStructure, String> {
-    parse_impl(TextSource::Whole(text), true)
+    parse_impl(TextSource::Whole(text.into()), true)
 }
 
 /// Parse model 0 from a (possibly truncated) PDB *prefix* — the first chunk of a

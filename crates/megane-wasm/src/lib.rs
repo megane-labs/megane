@@ -2,6 +2,7 @@ use js_sys::{Float32Array, Float64Array, Int32Array, Object, Reflect, Uint32Arra
 use wasm_bindgen::prelude::*;
 
 use megane_core::formats::{self, FormatInput, StructureFormat, TrajectoryFormat};
+use megane_core::reader::{decode_text, into_text};
 use megane_core::{
     bonds, dcd, gro, jcampdx, lammps_data, lammpstrj, lines, netcdf, parser, pdb, psf, top, traj,
     writer, xtc, xyz,
@@ -1239,7 +1240,7 @@ pub fn decode_text_frame(
     data: &[u8],
     n_atoms: u32,
 ) -> Result<DecodedTextFrame, JsError> {
-    let text = std::str::from_utf8(data).map_err(|_| JsError::new("file is not valid UTF-8"))?;
+    let text = &decode_text(data);
     let n = n_atoms as usize;
     let (positions, vectors) = match kind {
         "xyz" => (xyz::decode_frame_at(text, 0, n), Vec::new()),
@@ -1595,7 +1596,7 @@ pub struct LammpstrjDecoder {
 impl LammpstrjDecoder {
     #[wasm_bindgen(constructor)]
     pub fn new(data: Vec<u8>) -> Result<LammpstrjDecoder, JsError> {
-        let text = String::from_utf8(data).map_err(|_| JsError::new("dump is not valid UTF-8"))?;
+        let text = into_text(data);
         let idx = lammpstrj::build_index(&text).map_err(|e| JsError::new(&e))?;
         let has_box = idx.box_matrix.is_some();
         let box_matrix = idx.box_matrix.map(|m| m.to_vec()).unwrap_or_default();
@@ -1712,7 +1713,7 @@ impl StructureFrameDecoder {
     /// `kind` selects the format ("xyz" or "pdb"). The bytes move into wasm memory.
     #[wasm_bindgen(constructor)]
     pub fn new(data: Vec<u8>, kind: &str) -> Result<StructureFrameDecoder, JsError> {
-        let text = String::from_utf8(data).map_err(|_| JsError::new("file is not valid UTF-8"))?;
+        let text = into_text(data);
         let (offsets, n_atoms, heterogeneous) = match kind {
             "xyz" => {
                 let idx = xyz::build_index(&text).map_err(|e| JsError::new(&e))?;
@@ -1831,7 +1832,7 @@ pub fn decode_trajectory_frame0(
     let n = n_atoms as usize;
     let coords: Vec<f32> = match kind {
         "lammpstrj" => {
-            let text = String::from_utf8_lossy(&data);
+            let text = decode_text(&data);
             let off = text
                 .find("ITEM: TIMESTEP")
                 .ok_or_else(|| JsError::new("no frame in prefix"))?;
@@ -1868,9 +1869,9 @@ megane_core::for_each_structure_format!(wasm_structure_parsers);
 
 /// Parse a structure file's raw bytes, choosing the format from its extension
 /// (`".pdb"`, `"gro"`, …; an unknown extension reads as PDB, like the browser's
-/// dispatch). Text formats are decoded from UTF-8 inside WASM, so the page can
-/// hand over the bytes it read instead of first making a JS string of the file
-/// (which the worker would then hold a second copy of).
+/// dispatch). Text formats are decoded inside WASM, like the page would do it, so
+/// it can hand over the bytes it read instead of first making a JS string of the
+/// file (which the worker would then hold a second copy of).
 #[wasm_bindgen]
 pub fn parse_structure_bytes(ext: &str, data: &[u8]) -> Result<ParseResult, JsError> {
     let format = StructureFormat::from_extension(ext).unwrap_or(StructureFormat::Pdb);

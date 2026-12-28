@@ -7,10 +7,29 @@
 
 use std::borrow::Cow;
 
+/// What a UTF-8 file may begin with: a byte-order mark.
+pub(crate) const BOM: &str = "\u{feff}";
+
+/// The text in the `bytes` of a file, read the way a browser reads one: without a
+/// byte-order mark, and with U+FFFD in place of what is not UTF-8, so that a
+/// Latin-1 `Å` in a comment does not keep the file from opening.
+pub fn decode_text(bytes: &[u8]) -> Cow<'_, str> {
+    String::from_utf8_lossy(bytes.strip_prefix(BOM.as_bytes()).unwrap_or(bytes))
+}
+
+/// [`decode_text`] of a buffer, which becomes the text unless it has to change.
+pub fn into_text(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text) if !text.starts_with(BOM) => text,
+        Ok(text) => decode_text(text.as_bytes()).into_owned(),
+        Err(e) => decode_text(e.as_bytes()).into_owned(),
+    }
+}
+
 /// The text of a file, for a parser that reads it front to back.
 pub enum TextSource<'a> {
     /// All of it.
-    Whole(&'a str),
+    Whole(Cow<'a, str>),
     /// A function that reads the file: it appends the next text, about as many
     /// bytes as it is asked for, and nothing once the file has ended.
     Parts(&'a mut dyn FnMut(&mut String, usize) -> Result<(), String>),
@@ -23,7 +42,7 @@ impl<'a> TextSource<'a> {
     /// The whole text, for a parser that needs it at once.
     pub(crate) fn into_text(self) -> Result<Cow<'a, str>, String> {
         let read_part = match self {
-            TextSource::Whole(text) => return Ok(Cow::Borrowed(text)),
+            TextSource::Whole(text) => return Ok(text),
             TextSource::Parts(read_part) => read_part,
         };
         let mut text = String::new();
@@ -49,7 +68,7 @@ impl<'a> TextSource<'a> {
     ) -> Result<(), String> {
         let read_part = match self {
             TextSource::Whole(text) => {
-                let mut reader = TextReader::new(text);
+                let mut reader = TextReader::new(&text);
                 while read_next(&mut reader, true)? {}
                 return Ok(());
             }
@@ -99,7 +118,7 @@ pub(crate) fn assert_same_in_parts<T: PartialEq>(
     text: &str,
     parse: impl Fn(TextSource) -> Result<T, String>,
 ) {
-    let whole = parse(TextSource::Whole(text));
+    let whole = parse(TextSource::Whole(text.into()));
     for len in [7, 200] {
         let mut rest = text.chars();
         let mut read_part = |part: &mut String, _| {
@@ -329,6 +348,18 @@ fn plain_decimal(bytes: &[u8], start: usize) -> Option<(f32, usize)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn decodes_text_like_a_browser() {
+        let file = b"\xEF\xBB\xBFa = 5 \xC5\n\xEF\xBB\xBFb".to_vec();
+        let text = "a = 5 \u{fffd}\n\u{feff}b";
+        assert_eq!(decode_text(&file), text);
+        assert_eq!(into_text(file), text);
+        assert_eq!(into_text(b"\xEF\xBB\xBFplain".to_vec()), "plain");
+        // What is plain UTF-8 is not copied.
+        assert!(matches!(decode_text("Å".as_bytes()), Cow::Borrowed("Å")));
+        assert_eq!(into_text("Å".into()), "Å");
+    }
+
     fn bits(value: Option<f32>) -> Option<u32> {
         value.map(f32::to_bits)
     }
@@ -404,7 +435,10 @@ mod tests {
     #[test]
     fn a_file_is_read_in_parts_of_any_length() {
         let text = "0\n2\nab\nc\n1\r\né\r\n0";
-        assert_eq!(frame_ends(TextSource::Whole(text)), Ok(vec![1, 4, 6, 7]));
+        assert_eq!(
+            frame_ends(TextSource::Whole(text.into())),
+            Ok(vec![1, 4, 6, 7])
+        );
         for text in damaged(text) {
             assert_same_in_parts(&text, frame_ends);
             assert_same_in_parts(&text, |source| source.into_text().map(String::from));
