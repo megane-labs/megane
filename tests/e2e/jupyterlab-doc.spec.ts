@@ -448,6 +448,39 @@ test("a streamed trajectory still plays after another tab was in front", async (
 });
 
 /**
+ * The tabs behind the one in front stay on the page, and so do their key
+ * handlers. React Flow, for one, takes the delete keys of the whole page.
+ */
+test("keys act on the tab in front, not on those behind it", async ({ page }) => {
+  const viewer = page.locator('[data-testid="megane-viewer"]:visible');
+  const bonds = viewer.locator('[data-testid="pipeline-node-add_bond"]');
+  /** Select the Add Bonds node of the tab in front, once its trajectory is there. */
+  const selectBonds = async (frames: string) => {
+    await expect(viewer).toHaveAttribute("data-total-frames", frames);
+    if ((await viewer.getByTestId("panel-pipeline").getAttribute("data-collapsed")) === "true") {
+      await viewer.getByTestId("panel-pipeline-toggle").click();
+    }
+    await viewer.getByTestId("pipeline-editor-tab-editor").click();
+    await bonds.click();
+    await expect(viewer.locator(".react-flow__node.selected")).toHaveCount(1);
+  };
+  await openLabFile(page, { port: PORT, token: TOKEN, file: "water_multiframe.xyz" });
+  await selectBonds("3");
+  await showLabTab(page, "water.traj");
+  await selectBonds("5");
+
+  await page.keyboard.press("Delete");
+  await expect(bonds).toHaveCount(0);
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await page.keyboard.press("ArrowRight");
+  await expect(viewer).toHaveAttribute("data-current-frame", "1");
+
+  await showLabTab(page, "water_multiframe.xyz");
+  await expect(bonds).toHaveCount(1);
+  await expect(viewer).toHaveAttribute("data-current-frame", "0");
+});
+
+/**
  * The Load Structure node's "Open from server..." browses the Jupyter server's
  * files (the Contents API) — the files the browser's own dialog can't reach
  * when JupyterLab runs on another machine — and loads the chosen one.

@@ -40,6 +40,7 @@ import {
   useViewStateStoreApi,
 } from "../stores/MeganeProvider";
 import { getElementSymbol } from "../constants";
+import { isKeyTarget } from "../logic/keyTarget";
 import { parseResname, computeMoleculeIds } from "../pipeline/selection";
 import { applyVectorsForFrame } from "../pipeline/apply";
 import { useAtomSelection } from "../hooks/useAtomSelection";
@@ -503,13 +504,8 @@ export function MeganeViewer({
       const target = e.target as HTMLElement | null;
       if (target?.isContentEditable) return;
       if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
-      // Something outside this viewer holds keyboard focus — a host dialog, a
-      // dropdown, or a sibling viewer. That Escape was aimed at it, not at us.
-      // `body` means nothing is focused, which we still answer to so a
-      // programmatic selection remains clearable.
-      const active = document.activeElement;
       const root = viewerRootRef.current;
-      if (active && active !== document.body && root && !root.contains(active)) return;
+      if (root && !isKeyTarget(root)) return;
       handleClearSelection();
     };
     window.addEventListener("keydown", onKeyDown);
