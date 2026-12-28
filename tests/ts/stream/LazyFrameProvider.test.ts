@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { bondSearch } from "@/pipeline/distanceBonds";
 import { LazyFrameProvider } from "@/stream/LazyFrameProvider";
 import type { TrajectoryLazyHandle, DecodedLazyFrame } from "@/parsers/parseClient";
 import type { TrajectoryMeta } from "@/types";
@@ -37,7 +38,7 @@ function decoded(frame: number): DecodedLazyFrame {
 /** A decode stub whose promises resolve only when we call `flush()`. */
 function deferredDecode() {
   const resolvers: Array<() => void> = [];
-  const fn = vi.fn((_tid: number, frame: number) => {
+  const fn = vi.fn((_tid: number, frame: number, _bonds?: unknown) => {
     return new Promise<DecodedLazyFrame>((resolve) => {
       resolvers.push(() => resolve(decoded(frame)));
     });
@@ -80,14 +81,14 @@ describe("LazyFrameProvider", () => {
 
   it("primes frame 0 at construction", () => {
     make({ prefetchAhead: 0 });
-    expect(decode.fn).toHaveBeenCalledWith(7, 0);
+    expect(decode.fn).toHaveBeenCalledWith(7, 0, null);
   });
 
   it("getFrame miss returns null and requests a decode", () => {
     const p = make({ prefetchAhead: 0 });
     decode.fn.mockClear();
     expect(p.getFrame(5)).toBeNull();
-    expect(decode.fn).toHaveBeenCalledExactlyOnceWith(7, 5);
+    expect(decode.fn).toHaveBeenCalledExactlyOnceWith(7, 5, null);
   });
 
   it("caches the decoded frame and fires onFrameReady", async () => {
@@ -283,6 +284,28 @@ describe("LazyFrameProvider", () => {
     expect(decode.fn.mock.calls.map((c) => c[1])).toEqual([0, 1]);
   });
 
+  it("has each frame's bonds searched where it is decoded", () => {
+    const atoms = { elements: new Uint8Array(N_ATOMS), nAtoms: N_ATOMS, box: null };
+    const first = bondSearch(atoms);
+    const p = new LazyFrameProvider(makeHandle(), makeMeta(), {
+      decode: decode.fn,
+      dispose,
+      prefetchAhead: 0,
+      maxRequests: 9,
+      bondSearch: first,
+    });
+    const second = bondSearch(atoms, { bondScale: 1.5 });
+    p.setBondSearch(second);
+    p.getFrame(1);
+    p.setBondSearch(null);
+    p.getFrame(2);
+    expect(decode.fn.mock.calls).toEqual([
+      [7, 0, first],
+      [7, 1, second],
+      [7, 2, null],
+    ]);
+  });
+
   it("applies the structure-file base-frame convention (frame 0 = basePositions, decode i-1)", () => {
     const basePositions = new Float32Array(N_ATOMS * 3).fill(42);
     // index.nFrames = decodable extra frames; provider exposes nFrames + 1.
@@ -304,7 +327,7 @@ describe("LazyFrameProvider", () => {
     expect(decode.fn).not.toHaveBeenCalled();
     // Provider frame 2 decodes underlying extra frame 1.
     p.getFrame(2);
-    expect(decode.fn).toHaveBeenCalledExactlyOnceWith(7, 1);
+    expect(decode.fn).toHaveBeenCalledExactlyOnceWith(7, 1, null);
   });
 
   it("seeds frame 0 (trajectory convention) so it serves synchronously with no decode", () => {
@@ -316,7 +339,7 @@ describe("LazyFrameProvider", () => {
       seedFrame0: seed,
     });
     // Frame 0 comes straight from the seeded cache — no worker round-trip.
-    expect(decode.fn).not.toHaveBeenCalledWith(7, 0);
+    expect(decode.fn).not.toHaveBeenCalledWith(7, 0, null);
     const f0 = p.getFrame(0);
     expect(f0).not.toBeNull();
     expect(f0!.frameId).toBe(0);
@@ -324,7 +347,7 @@ describe("LazyFrameProvider", () => {
     expect(p.decodedCount()).toBe(1);
     // Other frames still decode on demand.
     p.getFrame(5);
-    expect(decode.fn).toHaveBeenCalledExactlyOnceWith(7, 5);
+    expect(decode.fn).toHaveBeenCalledExactlyOnceWith(7, 5, null);
   });
 
   it("gives the seeded frame 0 its own cell when frames carry one", () => {

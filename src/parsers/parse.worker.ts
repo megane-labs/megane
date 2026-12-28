@@ -15,6 +15,7 @@ import {
   parseTrajFrame0Core,
   parseTrajectoryCore,
   collectResultBuffers,
+  defaultBondsCore,
   indexTrajectoryCore,
   indexXtcFileCore,
   indexDumpFileCore,
@@ -27,10 +28,13 @@ import {
   decodeLazyFrameCore,
   wasmHeapBytes,
   type LazyFrameDecoder,
+  type StructureParseResult,
 } from "./parseCore";
 import { cachedReader, rangedFile } from "./fileBytes";
 import { packLabels } from "./labels";
+import type { DistanceBonds } from "./inferBondsJS";
 import type {
+  PackedStructure,
   ParseRequest,
   ParseResponse,
   RangedFileRef,
@@ -38,6 +42,7 @@ import type {
   ReadRangeRequest,
   WasmSource,
 } from "./parseMessages";
+import { bondBuffers, packBonds, searchBonds, type BondSearch } from "../pipeline/distanceBonds";
 
 interface WorkerSelf {
   onmessage: ((e: MessageEvent) => void) | null;
@@ -49,6 +54,20 @@ const ctx = self as unknown as WorkerSelf;
 /** Post a response, stamped with the heap size so the main thread can report it. */
 function respond(response: ParseResponse, transfer?: Transferable[]): void {
   ctx.postMessage({ ...response, wasmBytes: wasmHeapBytes() }, transfer);
+}
+
+/** Find the bonds of some positions that were just decoded. */
+function bondsOf(positions: Float32Array, search: BondSearch): DistanceBonds {
+  return packBonds(searchBonds(positions, search));
+}
+
+/** A parsed structure as it is posted, and the buffers to transfer with it. */
+function packStructure(result: StructureParseResult): [PackedStructure, Transferable[]] {
+  const bonds = defaultBondsCore(result.snapshot);
+  return [
+    { ...packLabels(result), ...(bonds && { bonds }) },
+    [...collectResultBuffers(result), ...bondBuffers(bonds)],
+  ];
 }
 
 // Persistent lazy per-frame decoders (trajectory OR multi-frame structure),
@@ -126,21 +145,14 @@ ctx.onmessage = async (e: MessageEvent<ParseRequest | ReadRangeReply>) => {
     if (req.op === "structure") {
       await init(req.wasm);
       const bytes = req.bytes ?? (req.file ? await req.file.arrayBuffer() : undefined);
-      const result = parseStructureCore({
-        ext: req.ext,
-        text: req.text,
-        bytes: bytes ? new Uint8Array(bytes) : undefined,
-      });
-      const transfer = collectResultBuffers(result);
-      respond(
-        {
-          id: req.id,
-          ok: true,
-          op: "structure",
-          result: packLabels(result),
-        } satisfies ParseResponse,
-        transfer,
+      const [result, transfer] = packStructure(
+        parseStructureCore({
+          ext: req.ext,
+          text: req.text,
+          bytes: bytes ? new Uint8Array(bytes) : undefined,
+        }),
       );
+      respond({ id: req.id, ok: true, op: "structure", result } satisfies ParseResponse, transfer);
     } else if (req.op === "trajectory") {
       await init(req.wasm);
       const result = parseTrajectoryCore({
@@ -154,35 +166,20 @@ ctx.onmessage = async (e: MessageEvent<ParseRequest | ReadRangeReply>) => {
     } else if (req.op === "structurePrefix") {
       await init(req.wasm);
       // Parse frame 0 from a bounded prefix; throws if frame 0 isn't fully in it.
-      const result = parseStructurePrefixCore(req.text, req.kind, req.isWholeFile);
-      const transfer = collectResultBuffers(result);
+      const [result, transfer] = packStructure(
+        parseStructurePrefixCore(req.text, req.kind, req.isWholeFile),
+      );
       respond(
-        {
-          id: req.id,
-          ok: true,
-          op: "structurePrefix",
-          result: packLabels(result),
-        } satisfies ParseResponse,
+        { id: req.id, ok: true, op: "structurePrefix", result } satisfies ParseResponse,
         transfer,
       );
     } else if (req.op === "trajFrame0") {
       await init(req.wasm);
       // Frame 0 of a .traj from its head + tail; throws if they don't hold it.
-      const result = parseTrajFrame0Core(
-        new Uint8Array(req.head),
-        new Uint8Array(req.tail),
-        req.totalSize,
+      const [result, transfer] = packStructure(
+        parseTrajFrame0Core(new Uint8Array(req.head), new Uint8Array(req.tail), req.totalSize),
       );
-      const transfer = collectResultBuffers(result);
-      respond(
-        {
-          id: req.id,
-          ok: true,
-          op: "trajFrame0",
-          result: packLabels(result),
-        } satisfies ParseResponse,
-        transfer,
-      );
+      respond({ id: req.id, ok: true, op: "trajFrame0", result } satisfies ParseResponse, transfer);
     } else if (req.op === "trajectoryFrame0") {
       await init(req.wasm);
       // Decode frame 0 from a bounded prefix; throws if the prefix is too small.
@@ -191,14 +188,15 @@ ctx.onmessage = async (e: MessageEvent<ParseRequest | ReadRangeReply>) => {
         req.kind,
         req.expectedNAtoms,
       );
+      const bonds = req.bondSearch && bondsOf(positions, req.bondSearch);
       respond(
         {
           id: req.id,
           ok: true,
           op: "trajectoryFrame0",
-          result: { positions },
+          result: { positions, bonds },
         } satisfies ParseResponse,
-        [positions.buffer],
+        [positions.buffer, ...bondBuffers(bonds)],
       );
     } else if (req.op === "indexStructure") {
       await init(req.wasm);
@@ -208,23 +206,25 @@ ctx.onmessage = async (e: MessageEvent<ParseRequest | ReadRangeReply>) => {
       if ((kind === "traj" || kind === "lammpstrj") && !file) {
         throw new Error("an ASE .traj or a LAMMPS dump is indexed from its File");
       }
-      const { decoder, index, frame0 } =
-        kind === "traj"
-          ? await indexTrajFileCore(file!)
-          : kind === "lammpstrj"
-            ? await indexDumpStructureCore(file!)
-            : file
-              ? await indexStructureFileCore(file, kind)
-              : indexStructureCore(new Uint8Array(req.bytes ?? new ArrayBuffer(0)), kind);
+      const {
+        decoder,
+        index,
+        frame0: parsed,
+      } = kind === "traj"
+        ? await indexTrajFileCore(file!)
+        : kind === "lammpstrj"
+          ? await indexDumpStructureCore(file!)
+          : file
+            ? await indexStructureFileCore(file, kind)
+            : indexStructureCore(new Uint8Array(req.bytes ?? new ArrayBuffer(0)), kind);
       decoders.set(req.trajectoryId, decoder);
-      // Transfer frame 0's backing buffers (positions/elements/bonds/…) zero-copy.
-      const transfer = collectResultBuffers(frame0);
+      const [frame0, transfer] = packStructure(parsed);
       respond(
         {
           id: req.id,
           ok: true,
           op: "indexStructure",
-          result: { index, frame0: packLabels(frame0) },
+          result: { index, frame0 },
         } satisfies ParseResponse,
         transfer,
       );
@@ -266,7 +266,9 @@ ctx.onmessage = async (e: MessageEvent<ParseRequest | ReadRangeReply>) => {
       if (!decoder) throw new Error(`unknown trajectoryId ${req.trajectoryId}`);
       const { positions, vectors, box } = await decodeLazyFrameCore(decoder, req.frame);
       const vectorChannelCount = vectors.length > 0 ? vectors.length / (decoder.n_atoms * 3) : 0;
-      const transfer: Transferable[] = [positions.buffer];
+      const { bondSearch: search } = req;
+      const bonds = search && bondsOf(positions, { ...search, box: box ?? search.box });
+      const transfer: Transferable[] = [positions.buffer, ...bondBuffers(bonds)];
       if (vectors.length > 0) transfer.push(vectors.buffer);
       if (box) transfer.push(box.buffer);
       respond(
@@ -274,7 +276,7 @@ ctx.onmessage = async (e: MessageEvent<ParseRequest | ReadRangeReply>) => {
           id: req.id,
           ok: true,
           op: "decodeFrame",
-          result: { frame: req.frame, positions, vectors, vectorChannelCount, box },
+          result: { frame: req.frame, positions, vectors, vectorChannelCount, box, bonds },
         } satisfies ParseResponse,
         transfer,
       );

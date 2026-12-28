@@ -10,10 +10,21 @@ import type {
   TrajectoryIndexResult,
   LazyTrajectoryKind,
   FileStructureKind,
-  TextFrameKind,
   StructureIndexResult,
 } from "./parseCore";
-import type { FrameIndex } from "./frameIndex";
+import type { FrameIndex, TextFrameKind } from "./frameIndex";
+import type { DistanceBonds } from "./inferBondsJS";
+import type { PackedLabels } from "./labels";
+import type { BondSearch } from "../pipeline/distanceBonds";
+
+/**
+ * A parsed structure as the worker posts it: the labels as one text, and the
+ * bonds it is drawn with if its file lists none (`defaultBondsCore`), so that
+ * the page need not search for them.
+ */
+export interface PackedStructure extends StructureParseResult, PackedLabels {
+  bonds?: DistanceBonds;
+}
 
 /**
  * The WASM module a request initialises the worker with: the `.wasm` URL, the
@@ -123,7 +134,7 @@ export interface IndexStructureRequest {
 /** Response for `indexStructure`: the extra-frame index plus frame 0's snapshot. */
 export interface IndexStructureResult {
   index: StructureIndexResult;
-  frame0: StructureParseResult;
+  frame0: PackedStructure;
 }
 
 /**
@@ -161,11 +172,14 @@ export interface TrajectoryFrame0Request {
   kind: LazyTrajectoryKind;
   bytes: ArrayBuffer;
   expectedNAtoms: number;
+  /** Find the frame's bonds as well. */
+  bondSearch?: BondSearch;
 }
 
-/** Response for `trajectoryFrame0`: frame 0's positions. */
+/** Response for `trajectoryFrame0`: frame 0's positions, and its bonds if asked for. */
 export interface TrajectoryFrame0Result {
   positions: Float32Array;
+  bonds?: DistanceBonds;
 }
 
 /** Request: decode a single frame from a previously-indexed trajectory. */
@@ -174,6 +188,8 @@ export interface DecodeFrameRequest {
   op: "decodeFrame";
   trajectoryId: number;
   frame: number;
+  /** Find the frame's bonds as well, in its own cell if it carries one. */
+  bondSearch?: BondSearch;
 }
 
 /**
@@ -217,6 +233,8 @@ export interface DecodeFrameResult {
   vectorChannelCount: number;
   /** This frame's cell, when the trajectory carries one per frame. */
   box?: Float32Array;
+  /** The frame's bonds, if asked for. */
+  bonds?: DistanceBonds;
 }
 
 export interface ParseResponse {
@@ -235,7 +253,7 @@ export interface ParseResponse {
     | "init"
     | "trajFrame0";
   result?:
-    | StructureParseResult
+    | PackedStructure
     | XTCParseResult
     | TrajectoryIndexResult
     | IndexStructureResult

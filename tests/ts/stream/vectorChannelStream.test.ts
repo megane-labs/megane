@@ -41,7 +41,7 @@ describe("streamedVectorChannels", () => {
     decode.mockClear();
     // Not decoded yet: empty, and the provider goes for it.
     expect(velocity.frames[2].vectors).toHaveLength(0);
-    expect(decode).toHaveBeenCalledExactlyOnceWith(1, 2);
+    expect(decode).toHaveBeenCalledExactlyOnceWith(1, 2, null);
     await decoded();
     expect(Array.from(velocity.frames[2].vectors)).toEqual([2, 0, 0]);
     expect(Array.from(force.frames[2].vectors)).toEqual([2, 1, 0]);
@@ -59,7 +59,7 @@ describe("streamedVectorChannels", () => {
     decode.mockClear();
     expect(velocity.frames[1].vectors).toHaveLength(0);
     await decoded();
-    expect(decode).toHaveBeenCalledExactlyOnceWith(1, 1);
+    expect(decode).toHaveBeenCalledExactlyOnceWith(1, 1, null);
     expect(Array.from(velocity.frames[1].vectors)).toEqual([1, 0, 0]);
   });
 

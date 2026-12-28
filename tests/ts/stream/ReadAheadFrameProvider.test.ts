@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { bondSearch, rememberBonds } from "@/pipeline/distanceBonds";
 import { ReadAheadFrameProvider, type ReadAheadOptions } from "@/stream/ReadAheadFrameProvider";
 import type { Frame, TrajectoryMeta } from "@/types";
 
@@ -26,6 +27,10 @@ class TestProvider extends ReadAheadFrameProvider {
 
   arrive(...ids: number[]): void {
     for (const id of ids) this.deliver(frame(id));
+  }
+
+  arriveAs(frame: Frame): void {
+    this.deliver(frame);
   }
 
   giveUp(id: number): void {
@@ -254,6 +259,25 @@ describe("ReadAheadFrameProvider: frames that arrived", () => {
     const p = new TestProvider({ maxCacheBytes: 50 });
     p.arrive(0, 1, 2);
     expect(p.holds(0, 1, 2)).toEqual([false, true, true]);
+  });
+
+  it("makes room for the bonds that come with the frames", () => {
+    const search = bondSearch({ elements: new Uint8Array(2), nAtoms: 2, box: null });
+    // Four frames of positions (24 bytes), or three with a bond each (32 bytes).
+    const p = new TestProvider({ maxCacheBytes: 100, prefetchAhead: 10 });
+    expect(p.asked()).toEqual([0, 1, 2, 3]);
+    for (const id of [0, 1, 2, 3]) {
+      const withBonds = frame(id);
+      rememberBonds(withBonds.positions, search, { pairs: new Uint32Array(2), shifts: null });
+      p.arriveAs(withBonds);
+    }
+    expect(p.holds(0, 1, 2, 3)).toEqual([false, true, true, true]);
+    expect(p.heldBytes()).toBe(3 * 32);
+    p.getFrame(1);
+    // Reading further ahead would push out frames the player has yet to reach.
+    expect(p.asked()).toEqual([]);
+    p.getFrame(2);
+    expect(p.asked()).toEqual([4]);
   });
 
   it("heldBytes sums the frames in the cache, and clear drops them and the requests", () => {

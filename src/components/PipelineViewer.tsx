@@ -43,11 +43,8 @@ import { deserializePipeline } from "../pipeline/serialize";
 import { executePipeline } from "../pipeline/execute";
 import { applyVectorsForFrame } from "../pipeline/apply";
 import { parseStructureFile } from "../parsers/structure";
-import {
-  useFrameDistanceBonds,
-  hasDistanceBondNode,
-  distanceBondParams,
-} from "../hooks/useFrameDistanceBonds";
+import { useFrameDistanceBonds } from "../hooks/useFrameDistanceBonds";
+import { distanceBondParams } from "../pipeline/distanceBonds";
 import { createPlaybackStore } from "../stores/usePlaybackStore";
 import type { PipelineNodeData, NodeSnapshotData } from "../pipeline/execute";
 import type { SerializedPipeline, LoadStructureParams } from "../pipeline/types";
@@ -194,14 +191,14 @@ export function PipelineViewer({ pipeline, width = "100%", height = 500 }: Pipel
 
   // Memoized so the hook's effect does not refire on unrelated node edits
   // (position, colour, other params) — only when distance-bond mode toggles.
-  const hasDistanceBond = useMemo(() => hasDistanceBondNode(nodes), [nodes]);
   const distanceBond = useMemo(() => distanceBondParams(nodes), [nodes]);
+  const frameProvider = useStore(playbackStore, (s) => s.provider);
   useFrameDistanceBonds({
     rendererRef,
     snapshot: primarySnapshot,
     frame: currentFrameData,
-    enabled: hasDistanceBond,
     bondParams: distanceBond,
+    provider: frameProvider,
   });
 
   // ─── Playback ────────────────────────────────────────────────────

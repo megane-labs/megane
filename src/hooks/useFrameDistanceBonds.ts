@@ -1,9 +1,8 @@
 import { useEffect } from "react";
 import type { RefObject } from "react";
-import type { Node } from "@xyflow/react";
-import { computeFrameDistanceBonds, type DistanceBondParams } from "../pipeline/executors/addBond";
-import type { PipelineNodeData } from "../pipeline/execute";
-import type { AddBondParams } from "../pipeline/types";
+import { computeFrameDistanceBonds } from "../pipeline/executors/addBond";
+import { bondSearch, type DistanceBondParams } from "../pipeline/distanceBonds";
+import type { FrameProvider } from "../pipeline/types";
 import type { Frame, Snapshot } from "../types";
 
 /** The renderer surface the per-frame bond refresh needs. */
@@ -19,28 +18,6 @@ export interface FrameBondRenderer {
   ): void;
 }
 
-/** True when the pipeline holds an `add_bond` node in distance mode. */
-export function hasDistanceBondNode(nodes: ReadonlyArray<Node<PipelineNodeData>>): boolean {
-  return nodes.some(
-    (n) => n.type === "add_bond" && (n.data.params as AddBondParams).bondSource === "distance",
-  );
-}
-
-/**
- * Params of the active distance-bond node — its scale, per-element radii and
- * metal rule (undefined → executor defaults). This is the node's own params
- * object, so the reference only changes when the node does and the function
- * is safe to use as a store selector.
- */
-export function distanceBondParams(
-  nodes: ReadonlyArray<Node<PipelineNodeData>>,
-): DistanceBondParams | undefined {
-  const node = nodes.find(
-    (n) => n.type === "add_bond" && (n.data.params as AddBondParams).bondSource === "distance",
-  );
-  return node ? (node.data.params as AddBondParams) : undefined;
-}
-
 /**
  * Refresh distance-mode bonds for the current playback frame through the
  * `add_bond` executor's `computeFrameDistanceBonds`. Shared by every host
@@ -51,13 +28,19 @@ export function useFrameDistanceBonds(options: {
   rendererRef: RefObject<FrameBondRenderer | null>;
   snapshot: Snapshot | null;
   frame: Frame | null;
-  enabled: boolean;
+  /** The pipeline's `distanceBondParams`; undefined leaves the bonds alone. */
   bondParams: DistanceBondParams | undefined;
+  /** Where the frames come from: told what to search, it may bring them with their bonds. */
+  provider?: FrameProvider | null;
   onBondCount?: (nBonds: number) => void;
 }): void {
-  const { rendererRef, snapshot, frame, enabled, bondParams, onBondCount } = options;
+  const { rendererRef, snapshot, frame, bondParams, provider, onBondCount } = options;
   useEffect(() => {
-    if (!enabled || !snapshot || !frame) return;
+    provider?.setBondSearch?.(bondParams && snapshot ? bondSearch(snapshot, bondParams) : null);
+  }, [provider, snapshot, bondParams]);
+
+  useEffect(() => {
+    if (!bondParams || !snapshot || !frame) return;
     const renderer = rendererRef.current;
     if (!renderer) return;
 
@@ -89,5 +72,5 @@ export function useFrameDistanceBonds(options: {
       result.ghostSourceIndices ?? null,
     );
     onBondCount?.(result.nBonds);
-  }, [enabled, snapshot, frame, bondParams, rendererRef, onBondCount]);
+  }, [snapshot, frame, bondParams, rendererRef, onBondCount]);
 }

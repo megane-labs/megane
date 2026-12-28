@@ -27,11 +27,8 @@ import { OVERLAY_INSET, PERF_HUD_LEFT_DEFAULT, MEASUREMENT_BOTTOM_DEFAULT } from
 import { MoleculeRenderer, isMeganeTestMode } from "../renderer/MoleculeRenderer";
 import { latticeVectors, type ViewAxis } from "../renderer/cameraOrientation";
 import { parserHeapBytes, type StructureParseResult } from "../parsers/structure";
-import {
-  useFrameDistanceBonds,
-  hasDistanceBondNode,
-  distanceBondParams,
-} from "../hooks/useFrameDistanceBonds";
+import { useFrameDistanceBonds } from "../hooks/useFrameDistanceBonds";
+import { distanceBondParams } from "../pipeline/distanceBonds";
 import {
   useMeganeStores,
   useScopedPipelineStore,
@@ -433,14 +430,14 @@ export function MeganeViewer({
   const effectiveOnFpsChange = onFpsChange ?? storeSetFps;
 
   // Per-frame bond recalculation for distance mode
-  const hasDistanceBond = useScopedPipelineStore((s) => hasDistanceBondNode(s.nodes));
   const distanceBond = useScopedPipelineStore((s) => distanceBondParams(s.nodes));
+  const frameProvider = useScopedPlaybackStore((s) => s.provider);
   useFrameDistanceBonds({
     rendererRef,
     snapshot,
     frame,
-    enabled: hasDistanceBond,
     bondParams: distanceBond,
+    provider: frameProvider,
     onBondCount: setBondCount,
   });
 

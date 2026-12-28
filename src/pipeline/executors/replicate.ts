@@ -341,6 +341,10 @@ class ReplicatedFrameProvider implements FrameProvider {
     this.source.setLoopRange?.(start, end);
   }
 
+  setBondSearch(): void {
+    this.source.setBondSearch?.(null);
+  }
+
   getFrame(index: number): Frame | null {
     const frame = this.source.getFrame(index);
     if (!frame) return null;

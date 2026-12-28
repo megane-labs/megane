@@ -30,7 +30,9 @@ import {
   resolveBondRadii,
   type BondRadii,
   type BondRadiusSet,
+  type DistanceBonds,
 } from "./inferBondsJS";
+import { packBonds } from "../pipeline/distanceBonds";
 
 export interface StructureParseResult {
   snapshot: Snapshot;
@@ -356,6 +358,13 @@ export interface TrajectoryIndexResult {
   heterogeneous: boolean;
 }
 
+/** Bonds with the repeat of its second atom each goes to. */
+interface WasmBondTopology {
+  pairs(): Uint32Array;
+  shifts(): Int32Array | undefined;
+  free(): void;
+}
+
 type ParseFn = (text: string) => WasmParseResult;
 type BinaryParseFn = (data: Uint8Array) => WasmParseResult;
 type TrajTextParseFn = (text: string) => WasmXtcResult;
@@ -415,6 +424,12 @@ interface WasmModule extends WasmFrameIndexers {
     metal_metal: boolean,
     vdw_radii: boolean,
   ) => Uint32Array;
+  infer_bond_topology: (
+    positions: Float32Array,
+    elements: Uint8Array,
+    n_atoms: number,
+    box_matrix?: Float32Array,
+  ) => WasmBondTopology;
   parse_top_bonds: (text: string, n_atoms: number) => Uint32Array;
   parse_top_bonds_with_includes: (
     text: string,
@@ -509,6 +524,7 @@ export async function ensureInit(wasmUrl?: string | WebAssembly.Module): Promise
         LammpstrjDecoder: wasm.LammpstrjDecoder,
         StructureFrameDecoder: wasm.StructureFrameDecoder,
         infer_bonds_distance: wasm.infer_bonds_distance,
+        infer_bond_topology: wasm.infer_bond_topology,
         parse_top_bonds: wasm.parse_top_bonds,
         parse_top_bonds_with_includes: wasm.parse_top_bonds_with_includes,
         parse_psf_bonds: wasm.parse_psf_bonds,
@@ -1628,6 +1644,19 @@ export async function inferBondsDistance(
     options.metalMetal ?? false,
     vdw,
   );
+}
+
+/**
+ * The bonds an `add_bond` node with default settings draws in a structure whose
+ * file lists none, or undefined when the file lists its own or nothing bonds.
+ */
+export function defaultBondsCore(snapshot: Snapshot): DistanceBonds | undefined {
+  const { positions, elements, nAtoms, nBonds, nFileBonds, box } = snapshot;
+  if (nBonds === 0 || nFileBonds > 0) return undefined;
+  const found = wasmModule!.infer_bond_topology(positions, elements, nAtoms, box ?? undefined);
+  const bonds = packBonds({ pairs: found.pairs(), shifts: found.shifts() ?? null });
+  found.free();
+  return bonds;
 }
 
 /** Parse GROMACS .top file and extract bond pairs. Main-thread. */

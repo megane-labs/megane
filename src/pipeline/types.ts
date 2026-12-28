@@ -6,6 +6,7 @@
 
 import type { Snapshot, Frame, TrajectoryMeta, BondSource, VectorFrame } from "../types";
 import type { BondRadiusSet } from "../parsers/inferBondsJS";
+import type { BondSearch } from "./distanceBonds";
 
 // ─── Pipeline Data Types ──────────────────────────────────────────────
 
@@ -274,6 +275,14 @@ export interface FrameProvider {
    * where playback wraps.
    */
   setLoopRange?(start: number, end: number): void;
+  /**
+   * Tell the provider how the viewer searches the bonds of a frame (null while
+   * they do not depend on the frame), so that one that gets its frames off the
+   * main thread has them searched there too (see `rememberBonds`). A provider
+   * that changes another's frames passes null on: the other one would search the
+   * positions before the change, for nothing.
+   */
+  setBondSearch?(search: BondSearch | null): void;
 }
 
 /** Bytes of the arrays a frame carries. */

@@ -15,6 +15,7 @@
  */
 
 import type { Frame, TrajectoryMeta } from "../types";
+import type { BondSearch } from "../pipeline/distanceBonds";
 import { frameBytes } from "../pipeline/types";
 import type { DecodedLazyFrame } from "../parsers/parseClient";
 import { ReadAheadFrameProvider, type ReadAheadOptions } from "./ReadAheadFrameProvider";
@@ -39,9 +40,16 @@ const DEFAULT_CACHE_SIZE = 256;
  */
 const DEFAULT_MAX_REQUESTS = 2;
 
+/** Decode one frame of a file, and find its bonds if a search is given. */
+export type FrameDecoder = (
+  trajectoryId: number,
+  frame: number,
+  bondSearch: BondSearch | null,
+) => Promise<DecodedLazyFrame>;
+
 export interface LazyFrameProviderOptions extends Partial<ReadAheadOptions> {
   /** Decode one underlying frame (defaults to the worker `decodeTrajectoryFrame`). */
-  decode?: (trajectoryId: number, frame: number) => Promise<DecodedLazyFrame>;
+  decode?: FrameDecoder;
   /** Dispose the worker decoder (defaults to `disposeTrajectoryLazy`). */
   dispose?: (trajectoryId: number) => void;
   /**
@@ -71,7 +79,7 @@ export class LazyFrameProvider extends ReadAheadFrameProvider {
   private readonly trajectoryId: number;
   /** A structure file's frame 0, which is not decoded. */
   private readonly baseFrame: Frame | null;
-  private readonly decode: (trajectoryId: number, frame: number) => Promise<DecodedLazyFrame>;
+  private readonly decode: FrameDecoder;
   private readonly disposeFn: (trajectoryId: number) => void;
   private onProgress: ((decoded: number, total: number) => void) | null = null;
   private decodedCountHW = 0;
@@ -138,7 +146,7 @@ export class LazyFrameProvider extends ReadAheadFrameProvider {
   private decodeFrame(index: number): void {
     // The decoder knows nothing of a synthetic frame 0.
     const fileFrame = this.baseFrame ? index - 1 : index;
-    this.decode(this.trajectoryId, fileFrame)
+    this.decode(this.trajectoryId, fileFrame, this.bondSearch)
       .then((decoded) => {
         if (this.disposed) return;
         const frame: Frame = {

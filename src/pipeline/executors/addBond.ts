@@ -6,12 +6,8 @@ import type {
   PeriodicBondTopologyData,
   PeriodicImageMap,
 } from "../types";
-import {
-  inferDistanceBonds,
-  DEFAULT_BOND_SCALE,
-  DEFAULT_VDW_BOND_SCALE,
-  type DistanceBondOptions,
-} from "../../parsers/inferBondsJS";
+import type { DistanceBonds } from "../../parsers/inferBondsJS";
+import { bondSearch, findBonds, type DistanceBondParams } from "../distanceBonds";
 import { invert3x3 } from "./mathUtils";
 import { positionsWithPeriodicImages } from "../../logic/periodicImages";
 import { collectDisplaySites, displaySiteKey, type DisplaySite } from "./displaySites";
@@ -61,34 +57,6 @@ function topologyFromPairs(
   return { bondIndices, targetLatticeShifts, bondOrders };
 }
 
-/** The Add Bond params that decide which atoms bond by distance. */
-export type DistanceBondParams = Pick<
-  AddBondParams,
-  "bondRadiusSet" | "bondScale" | "vdwScale" | "bondRadii" | "metalMetalBonds"
->;
-
-/**
- * The scale and options `params` asks `inferDistanceBonds` for: covalent
- * radii at `bondScale` (default 1.3) with the metal rule, or — for
- * `bondRadiusSet: "vdw"` — the legacy van der Waals radii at `vdwScale`
- * (default 0.6).
- */
-export function distanceBondCriterion(params: DistanceBondParams): {
-  scale: number;
-  options: DistanceBondOptions;
-} {
-  if (params.bondRadiusSet === "vdw") {
-    return {
-      scale: params.vdwScale ?? DEFAULT_VDW_BOND_SCALE,
-      options: { radiusSet: "vdw", radii: params.bondRadii },
-    };
-  }
-  return {
-    scale: params.bondScale ?? DEFAULT_BOND_SCALE,
-    options: { radiusSet: "covalent", radii: params.bondRadii, metalMetal: params.metalMetalBonds },
-  };
-}
-
 /** The atoms of a structure or of one trajectory frame, in their cell. */
 interface PlacedAtoms {
   positions: Float32Array;
@@ -101,19 +69,25 @@ interface PlacedAtoms {
  * Bonds between atoms by distance, without moving any of them. Several periodic
  * images of one atom within reach of another are separate bonds.
  */
+function findDistanceBonds(atoms: PlacedAtoms, params?: DistanceBondParams): DistanceBonds {
+  return findBonds(atoms.positions, bondSearch(atoms, params));
+}
+
+/** The topology of a structure's bonds by distance. */
 function inferDistancePeriodicTopology(
   atoms: PlacedAtoms,
   params: DistanceBondParams,
 ): PeriodicBondTopologyData {
-  const { scale, options } = distanceBondCriterion(params);
-  const { positions, elements, nAtoms, box } = atoms;
-  const { pairs, shifts } = inferDistanceBonds(positions, elements, nAtoms, scale, box, options);
-  return {
-    bondIndices: pairs,
-    targetLatticeShifts: shifts ?? new Int32Array((pairs.length / 2) * 3),
-    bondOrders: null,
-  };
+  const { pairs, shifts } = findDistanceBonds(atoms, params);
+  const targetLatticeShifts = new Int32Array((pairs.length / 2) * 3);
+  if (shifts) targetLatticeShifts.set(shifts);
+  return { bondIndices: pairs, targetLatticeShifts, bondOrders: null };
 }
+
+/** Bonds and the repeat of its second atom each goes to; no shifts if all stay in the cell. */
+type PlacedBonds = Omit<PeriodicBondTopologyData, "targetLatticeShifts"> & {
+  targetLatticeShifts: DistanceBonds["shifts"];
+};
 
 /**
  * Draw a periodic topology as ordinary bonds (OVITO-style). A bond that leaves
@@ -126,18 +100,17 @@ function inferDistancePeriodicTopology(
  * dropped rather than left between the real atoms and the ghosts, where it
  * would take the ghosts' indices.
  */
-function renderPeriodicTopology(
-  atoms: PlacedAtoms,
-  topology: PeriodicBondTopologyData,
-): PbcBondResult {
+function renderPeriodicTopology(atoms: PlacedAtoms, topology: PlacedBonds): PbcBondResult {
   const { positions, elements, nAtoms, box } = atoms;
   const { bondIndices, targetLatticeShifts: shifts, bondOrders } = topology;
   const nBonds = bondIndices.length / 2;
   let nCrossing = 0;
-  for (let s = 0; s < nBonds * 3; s += 3) {
-    if (shifts[s] !== 0 || shifts[s + 1] !== 0 || shifts[s + 2] !== 0) nCrossing++;
+  if (shifts) {
+    for (let s = 0; s < nBonds * 3; s += 3) {
+      if (shifts[s] !== 0 || shifts[s + 1] !== 0 || shifts[s + 2] !== 0) nCrossing++;
+    }
   }
-  if (!box || nCrossing === 0) {
+  if (!box || !shifts || nCrossing === 0) {
     return { bondIndices, bondOrders, nBonds, positions: null, elements: null, nAtoms: 0 };
   }
 
@@ -274,10 +247,15 @@ export function computeFrameDistanceBonds(
   elements: Uint8Array,
   nAtoms: number,
   box: Float32Array | null,
-  params: DistanceBondParams = {},
+  params?: DistanceBondParams,
 ): PbcBondResult {
   const atoms: PlacedAtoms = { positions: framePositions, elements, nAtoms, box };
-  return renderPeriodicTopology(atoms, inferDistancePeriodicTopology(atoms, params));
+  const { pairs, shifts } = findDistanceBonds(atoms, params);
+  return renderPeriodicTopology(atoms, {
+    bondIndices: pairs,
+    targetLatticeShifts: shifts,
+    bondOrders: null,
+  });
 }
 
 /**

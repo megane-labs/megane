@@ -27,11 +27,8 @@ import { OVERLAY_INSET } from "./overlayLayout";
 import { MoleculeRenderer, type MeganeCameraState } from "../renderer/MoleculeRenderer";
 import { latticeVectors, type ViewAxis } from "../renderer/cameraOrientation";
 import { useAtomSelection } from "../hooks/useAtomSelection";
-import {
-  useFrameDistanceBonds,
-  hasDistanceBondNode,
-  distanceBondParams,
-} from "../hooks/useFrameDistanceBonds";
+import { useFrameDistanceBonds } from "../hooks/useFrameDistanceBonds";
+import { distanceBondParams } from "../pipeline/distanceBonds";
 import { useViewportStateSync } from "../hooks/useViewportStateSync";
 import { useControlledPlayback } from "../hooks/useControlledPlayback";
 import { createPipelineStore, type PipelineStore } from "../pipeline/store";
@@ -346,13 +343,11 @@ export function WidgetViewer({
 
   // Per-frame bond recalculation for distance mode, on the structure and the
   // frame as drawn.
-  const hasDistanceBond = useStore(pipelineStore, (s) => hasDistanceBondNode(s.nodes));
   const distanceBond = useStore(pipelineStore, (s) => distanceBondParams(s.nodes));
   useFrameDistanceBonds({
     rendererRef,
     snapshot: effectiveSnapshot,
     frame: displayFrame,
-    enabled: hasDistanceBond,
     bondParams: distanceBond,
     onBondCount: setBondCount,
   });

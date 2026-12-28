@@ -1975,6 +1975,45 @@ pub fn infer_bonds_distance(
     Uint32Array::from(&bonds::flatten_pairs(&result)[..])
 }
 
+/// Bonds found by distance, each with the repeat of its second atom that it goes
+/// to: `DistanceBonds` in `src/parsers/inferBondsJS.ts`.
+#[wasm_bindgen]
+pub struct BondTopology(bonds::BondTopology);
+
+#[wasm_bindgen]
+impl BondTopology {
+    /// Atom pairs `[i0, j0, i1, j1, …]` with `i < j`, ordered by `i`, `j` and shift.
+    pub fn pairs(&self) -> Uint32Array {
+        Uint32Array::from(&self.0.pairs[..])
+    }
+
+    /// Per bond, how many of each cell vector (a, b, c) to add to the second
+    /// atom's position to put it next to the first; undefined without a cell
+    /// that atoms can repeat in.
+    pub fn shifts(&self) -> Option<Int32Array> {
+        self.0.shifts.as_deref().map(Int32Array::from)
+    }
+}
+
+/// The bonds of the default criterion, across the faces of the cell too: what
+/// `inferDistanceBonds` in `src/parsers/inferBondsJS.ts` finds without options,
+/// for a worker to hand to the viewer with the structure it parsed.
+#[wasm_bindgen]
+pub fn infer_bond_topology(
+    positions: &[f32],
+    elements: &[u8],
+    n_atoms: u32,
+    box_matrix: Option<Vec<f32>>,
+) -> BondTopology {
+    BondTopology(bonds::infer_bond_topology(
+        positions,
+        elements,
+        n_atoms as usize,
+        &bonds::BondCriterion::default(),
+        box_matrix.as_deref().and_then(|m| m.try_into().ok()),
+    ))
+}
+
 /// Zip per-element radius overrides; a radius without an element (or the
 /// reverse) is ignored.
 fn override_pairs(elements: &[u8], radii: &[f32]) -> Vec<(u8, f32)> {

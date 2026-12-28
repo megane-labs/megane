@@ -40,6 +40,7 @@ import type { ProgressiveFile } from "../hosts/progressiveFile";
 import { beginBackgroundLoad } from "../renderer/backgroundLoad";
 import { LazyFrameProvider } from "../stream/LazyFrameProvider";
 import { streamedVectorChannels } from "../stream/vectorChannelStream";
+import { bondSearch, type DistanceBondParams } from "./distanceBonds";
 import { perfMark } from "../perf";
 import type { Frame, Snapshot, TrajectoryMeta, VectorChannel } from "../types";
 
@@ -85,6 +86,11 @@ export interface StructureTarget {
    * carries. A target without it gets every file parsed whole.
    */
   stream?: (provider: LazyFrameProvider, channels: VectorChannel[]) => void;
+  /**
+   * The pipeline's `distanceBondParams`: a frame that is decoded on demand then
+   * comes with the bonds it is drawn with.
+   */
+  bondParams?: DistanceBondParams;
 }
 
 /** Load a structure file, or one that a host delivers in pieces, into `target`. */
@@ -166,11 +172,16 @@ async function loadRest(
   if (!shown && !heterogeneous && target.isCurrent()) await target.show(frame0);
 
   if (target.isCurrent() && target.stream && !heterogeneous && nFrames > 0) {
-    const { nAtoms, positions } = (shown ?? frame0).snapshot;
+    const { snapshot } = shown ?? frame0;
     const provider = new LazyFrameProvider(
       handle,
-      { nFrames: nFrames + 1, timestepPs: 1.0, nAtoms },
-      { decode: decodeTrajectoryFrame, dispose: disposeTrajectoryLazy, basePositions: positions },
+      { nFrames: nFrames + 1, timestepPs: 1.0, nAtoms: snapshot.nAtoms },
+      {
+        decode: decodeTrajectoryFrame,
+        dispose: disposeTrajectoryLazy,
+        basePositions: snapshot.positions,
+        bondSearch: target.bondParams && bondSearch(snapshot, target.bondParams),
+      },
     );
     target.stream(
       provider,
@@ -224,12 +235,14 @@ export interface TrajectoryTarget {
   show: (frames: Frame[], meta: TrajectoryMeta | null, channels?: VectorChannel[]) => void;
   /** Show the frames `provider` decodes, frame 0 included. */
   stream: (provider: LazyFrameProvider, channels: VectorChannel[]) => void;
+  /** As in {@link StructureTarget}. */
+  bondParams?: DistanceBondParams;
 }
 
 /** Load a trajectory file of the atoms of `structure` into `target`. */
 export async function loadTrajectoryFile(
   file: File,
-  structure: Pick<Snapshot, "nAtoms" | "elements">,
+  structure: Pick<Snapshot, "nAtoms" | "elements" | "box">,
   target: TrajectoryTarget,
 ): Promise<void> {
   const { nAtoms, elements } = structure;
@@ -238,7 +251,8 @@ export async function loadTrajectoryFile(
     // The index of a DCD or NetCDF file is read from its header alone, so
     // there is no wait to bridge with frame 0.
     const fixedLayout = kind === "dcd" || kind === "netcdf";
-    const frame0 = fixedLayout ? null : await decodeTrajectoryFrame0(file, kind, nAtoms);
+    const search = target.bondParams && bondSearch(structure, target.bondParams);
+    const frame0 = fixedLayout ? null : await decodeTrajectoryFrame0(file, kind, nAtoms, search);
     if (!target.isCurrent()) return;
     if (frame0) {
       target.show([{ frameId: 0, nAtoms, positions: frame0 }], {
@@ -261,6 +275,7 @@ export async function loadTrajectoryFile(
           seedFrame0: vectorChannelNames.length > 0 ? null : frame0,
           // Frames that each carry a cell: the seeded frame 0 carries its own too.
           seedBox0: frameCells ? box : null,
+          bondSearch: search,
         },
       );
       target.stream(provider, streamedVectorChannels(provider, vectorChannelNames));

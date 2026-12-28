@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { bondSearch } from "@/pipeline/distanceBonds";
 import { executeWrap } from "@/pipeline/executors/wrap";
 import type {
   FrameProvider,
@@ -233,6 +234,7 @@ describe("executeWrap", () => {
     };
     const listener = vi.fn();
     const setLoopRange = vi.fn();
+    const setBondSearch = vi.fn();
     const stream = wrapped({
       kind: "stream",
       meta,
@@ -240,6 +242,7 @@ describe("executeWrap", () => {
       onFrameReady,
       pending: (index) => index === 1,
       setLoopRange,
+      setBondSearch,
     });
     stream.onFrameReady?.(listener)();
     expect(onFrameReady).toHaveBeenCalledWith(listener);
@@ -247,11 +250,15 @@ describe("executeWrap", () => {
     expect([stream.pending?.(0), stream.pending?.(1)]).toEqual([false, true]);
     stream.setLoopRange?.(2, 5);
     expect(setLoopRange).toHaveBeenCalledExactlyOnceWith(2, 5);
+    // The source has the atoms where they were before the wrap.
+    stream.setBondSearch?.(bondSearch(particle.source));
+    expect(setBondSearch).toHaveBeenCalledExactlyOnceWith(null);
     // A provider that always answers at once has no late frames to pass on.
     const memory = wrapped({ kind: "memory", meta, getFrame: () => null });
     expect(() => memory.onFrameReady?.(listener)()).not.toThrow();
     expect(memory.pending?.(0)).toBe(false);
     expect(() => memory.setLoopRange?.(0, 0)).not.toThrow();
+    expect(() => memory.setBondSearch?.(null)).not.toThrow();
   });
 
   it("wrap prefers a frame's own cell over the snapshot cell", () => {

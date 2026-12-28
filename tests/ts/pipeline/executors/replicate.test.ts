@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { bondSearch } from "@/pipeline/distanceBonds";
 import { executeReplicate } from "@/pipeline/executors/replicate";
 import type {
   FrameProvider,
@@ -244,6 +245,7 @@ describe("executeReplicate", () => {
     const listener = vi.fn();
     const { meta } = base;
     const setLoopRange = vi.fn();
+    const setBondSearch = vi.fn();
     const stream = replicated({
       kind: "stream",
       meta,
@@ -251,6 +253,7 @@ describe("executeReplicate", () => {
       onFrameReady,
       pending: (index) => index === 1,
       setLoopRange,
+      setBondSearch,
     });
     stream.onFrameReady?.(listener)();
     expect(onFrameReady).toHaveBeenCalledWith(listener);
@@ -258,11 +261,15 @@ describe("executeReplicate", () => {
     expect([stream.pending?.(0), stream.pending?.(1)]).toEqual([false, true]);
     stream.setLoopRange?.(2, 5);
     expect(setLoopRange).toHaveBeenCalledExactlyOnceWith(2, 5);
+    // The source has the atoms of one cell only.
+    stream.setBondSearch?.(bondSearch(makeParticle(CUBIC()).source));
+    expect(setBondSearch).toHaveBeenCalledExactlyOnceWith(null);
     // A provider that always answers at once has no late frames to pass on.
     const memory = replicated({ kind: "memory", meta, getFrame: () => null });
     expect(() => memory.onFrameReady?.(listener)()).not.toThrow();
     expect(memory.pending?.(0)).toBe(false);
     expect(() => memory.setLoopRange?.(0, 0)).not.toThrow();
+    expect(() => memory.setBondSearch?.(null)).not.toThrow();
   });
 
   it("scales trajectory meta nAtoms by the image count, preserving nFrames", () => {

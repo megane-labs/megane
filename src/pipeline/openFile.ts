@@ -45,6 +45,7 @@ import { createMinimalStructurePipeline } from "./defaults";
 import { getLayoutedElements } from "./layout";
 import type { PipelineNodeData } from "./execute";
 import type { PipelineStore } from "./store";
+import { distanceBondParams } from "./distanceBonds";
 import { loadStructureFile, loadTrajectoryFile } from "./streamingLoad";
 import type { SerializedPipeline } from "./types";
 import type { BondSource, Frame, Snapshot, TrajectoryMeta, VectorChannel } from "../types";
@@ -511,6 +512,7 @@ export function loadStructure(
   return startLoad(isCurrent, (onShown) =>
     loadStructureFile(source, {
       isCurrent,
+      bondParams: distanceBondParams(api.getState().nodes),
       async show(result) {
         const loaderId = ensureStructureLoader(api, shown ? {} : opts);
         // The graph may be a new one, which does not know of this load yet.
@@ -602,6 +604,7 @@ export function loadTrajectory(
     };
     return loadTrajectoryFile(file, structure, {
       isCurrent,
+      bondParams: distanceBondParams(api.getState().nodes),
       show(frames, meta, channels) {
         frame0 = frames;
         attach((state) => state.setFileFrames(frames, meta), meta, channels);

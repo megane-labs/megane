@@ -243,9 +243,10 @@ export interface DistanceBonds {
   pairs: Uint32Array;
   /**
    * Per bond, how many of each box vector (a, b, c) to add to the second
-   * atom's position to put it next to the first; null without a periodic cell.
+   * atom's position to put it next to the first; null without a periodic cell,
+   * or once packed (`packBonds`) if no bond leaves the cell.
    */
-  shifts: Int32Array | null;
+  shifts: Int32Array | Int8Array | null;
 }
 
 type NumberArray = Uint8Array | Int8Array | Uint32Array | Int32Array | Float32Array;

@@ -39,7 +39,8 @@ import {
   readBlobText,
 } from "./fileBytes";
 import { isCrossOriginAsset } from "../utils/workerAssets";
-import { unpackLabels, type PackedLabels } from "./labels";
+import { unpackLabels } from "./labels";
+import { bondSearch, rememberBonds, type BondSearch } from "../pipeline/distanceBonds";
 import type {
   StructureParseResult,
   XTCParseResult,
@@ -47,13 +48,14 @@ import type {
   TrajectoryIndexResult,
   LazyTrajectoryKind,
   FileStructureKind,
-  TextFrameKind,
 } from "./parseCore";
+import type { TextFrameKind } from "./frameIndex";
 import type {
   ParseRequest,
   ParseResponse,
   DecodeFrameResult,
   IndexStructureResult,
+  PackedStructure,
   RangedFileRef,
   ReadRangeReply,
   ReadRangeRequest,
@@ -207,13 +209,17 @@ function tearDownUnlessRejected(err: unknown): void {
   if (!(err instanceof WorkerReplyError)) tearDown("falling back to synchronous parse");
 }
 
-/** Split the labels a structure result carries as text (see `./labels`). */
-function unpackResultLabels(result: unknown): unknown {
-  if (result && typeof result === "object") {
-    const r = result as { labelsText?: unknown; frame0?: unknown };
-    if (typeof r.labelsText === "string") unpackLabels(result as PackedLabels);
-    if (r.frame0 && typeof r.frame0 === "object") unpackLabels(r.frame0 as PackedLabels);
+/** Unpack the structure that `result` is, or holds as its frame 0 (see {@link PackedStructure}). */
+function unpackResult(result: unknown): unknown {
+  const { snapshot, bonds, frame0 } = (result ?? {}) as Partial<
+    PackedStructure & IndexStructureResult
+  >;
+  if (snapshot) {
+    unpackLabels(result as PackedStructure);
+    if (bonds) rememberBonds(snapshot.positions, bondSearch(snapshot), bonds);
+    delete (result as PackedStructure).bonds;
   }
+  if (frame0) unpackResult(frame0);
   return result;
 }
 
@@ -235,7 +241,7 @@ function getWorker(): Worker {
     pending.delete(e.data.id);
     scheduleIdleRelease();
     if (e.data.ok) {
-      entry.resolve(unpackResultLabels(e.data.result));
+      entry.resolve(unpackResult(e.data.result));
     } else {
       const message = e.data.error ?? "worker parse failed";
       entry.reject(e.data.fatal ? new Error(message) : new WorkerReplyError(message));
@@ -514,6 +520,7 @@ export async function decodeTrajectoryFrame0(
   file: File,
   kind: LazyTrajectoryKind,
   expectedNAtoms: number,
+  bondSearch?: BondSearch | null,
 ): Promise<Float32Array | null> {
   if (workerUnavailable()) return null;
   // Kill switch / A-B knob: `globalThis.__MEGANE_TRAJ_FRAME0__ === false` disables
@@ -523,7 +530,7 @@ export async function decodeTrajectoryFrame0(
   return withGrowingPrefix(file, async (file, size) => {
     const id = nextId++;
     const buffer = await readBlobBuffer(file, 0, size);
-    const { positions } = await send<TrajectoryFrame0Result>(
+    const { positions, bonds } = await send<TrajectoryFrame0Result>(
       {
         id,
         op: "trajectoryFrame0",
@@ -531,26 +538,34 @@ export async function decodeTrajectoryFrame0(
         kind,
         bytes: buffer,
         expectedNAtoms,
+        ...(bondSearch && { bondSearch }),
       },
       [buffer],
     );
+    if (bondSearch && bonds) rememberBonds(positions, bondSearch, bonds);
     return positions;
   });
 }
 
-/** Decode one frame (positions + any vectors) of a previously-indexed trajectory. */
+/**
+ * Decode one frame (positions + any vectors) of a previously-indexed trajectory.
+ * With a `bondSearch` the worker finds the frame's bonds too, and they are kept
+ * with the positions (`rememberBonds`).
+ */
 export async function decodeTrajectoryFrame(
   trajectoryId: number,
   frame: number,
+  bondSearch?: BondSearch | null,
 ): Promise<DecodedLazyFrame> {
   const id = nextId++;
-  const result = await send<DecodeFrameResult>({ id, op: "decodeFrame", trajectoryId, frame }, []);
-  return {
-    positions: result.positions,
-    vectors: result.vectors,
-    vectorChannelCount: result.vectorChannelCount,
-    ...(result.box && { box: result.box }),
-  };
+  const { positions, vectors, vectorChannelCount, box, bonds } = await send<DecodeFrameResult>(
+    { id, op: "decodeFrame", trajectoryId, frame, ...(bondSearch && { bondSearch }) },
+    [],
+  );
+  if (bondSearch && bonds) {
+    rememberBonds(positions, { ...bondSearch, box: box ?? bondSearch.box }, bonds);
+  }
+  return { positions, vectors, vectorChannelCount, ...(box && { box }) };
 }
 
 /** Free a lazy trajectory decoder in the worker (fire-and-forget). */

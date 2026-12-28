@@ -11,6 +11,7 @@ const parsers = vi.hoisted(() => ({
   parseStructurePrefix: vi.fn(),
   indexStructureLazy: vi.fn(),
   decodeTrajectoryFrame0: vi.fn(),
+  decodeTrajectoryFrame: vi.fn(),
   indexTrajectoryLazy: vi.fn(),
   disposeTrajectoryLazy: vi.fn(),
   parseTrajectoryByName: vi.fn(),
@@ -28,8 +29,7 @@ vi.mock("@/parsers/structure", () => ({
 }));
 vi.mock("@/parsers/xtc", () => ({
   decodeTrajectoryFrame0: parsers.decodeTrajectoryFrame0,
-  // Never answers: what these tests look at is which provider is attached.
-  decodeTrajectoryFrame: vi.fn(() => new Promise<never>(() => {})),
+  decodeTrajectoryFrame: parsers.decodeTrajectoryFrame,
   indexTrajectoryLazy: parsers.indexTrajectoryLazy,
   disposeTrajectoryLazy: parsers.disposeTrajectoryLazy,
   shouldUseLazyTrajectory: (_kind: string, size: number) => size >= LARGE,
@@ -40,10 +40,11 @@ vi.mock("@/parsers/trajectoryDispatch", () => ({
 vi.mock("@/parsers/frameSniff", () => ({ mayHaveMoreFrames: parsers.mayHaveMoreFrames }));
 
 import { createPipelineStore } from "@/pipeline/store";
+import { bondSearch } from "@/pipeline/distanceBonds";
 import { loadStructure } from "@/pipeline/openFile";
 import type { StructureParseResult } from "@/parsers/structure";
 import type { SerializedPipeline } from "@/pipeline/types";
-import type { VectorChannel } from "@/types";
+import type { Snapshot, VectorChannel } from "@/types";
 
 const large = (name: string) => new File(["x".repeat(LARGE)], name);
 const small = (name: string) => new File(["x"], name);
@@ -143,6 +144,8 @@ async function openSmallStructure() {
 beforeEach(() => {
   for (const parser of Object.values(parsers)) parser.mockReset();
   parsers.mayHaveMoreFrames.mockResolvedValue(true);
+  // Never answers: what these tests look at is which provider is attached.
+  parsers.decodeTrajectoryFrame.mockReturnValue(new Promise<never>(() => {}));
   store = createPipelineStore();
 });
 
@@ -394,6 +397,36 @@ describe("openFile with a large structure file", () => {
       onStreaming: (meta) => seen.push(`streaming ${meta.nFrames}`),
     }).done;
     expect(seen.at(-1)).toBe("streaming 5");
+  });
+});
+
+describe("openFile with a large file and bonds that depend on the frame", () => {
+  const bondParams = { bondSource: "distance", bondScale: 1.5 } as const;
+
+  /** Has the graph bond by distance, and gives the search in `snapshot`. */
+  function bondByDistance(snapshot: Snapshot) {
+    state().updateNodeParams(node("add_bond").id, bondParams);
+    return bondSearch(snapshot, bondParams);
+  }
+
+  it("has them found where a structure's frames are decoded", async () => {
+    const frame0 = structure(3);
+    parsers.parseStructurePrefix.mockResolvedValue(frame0);
+    parsers.indexStructureLazy.mockResolvedValue(structureIndex(1, 9));
+    const search = bondByDistance(frame0.snapshot);
+    await state().openFile(large("run.xyz"));
+    expect(parsers.decodeTrajectoryFrame.mock.calls[0]).toEqual([1, 0, search]);
+  });
+
+  it("has them found where a trajectory's frames are decoded, frame 0 included", async () => {
+    const { snapshot } = await openSmallStructure();
+    const search = bondByDistance(snapshot);
+    parsers.decodeTrajectoryFrame0.mockResolvedValue(new Float32Array(9));
+    parsers.indexTrajectoryLazy.mockResolvedValue(trajectoryIndex(2, 200));
+    const file = large("run.xtc");
+    await state().openFile(file);
+    expect(parsers.decodeTrajectoryFrame0).toHaveBeenCalledWith(file, "xtc", 3, search);
+    expect(parsers.decodeTrajectoryFrame.mock.calls[0]).toEqual([2, 1, search]);
   });
 });
 

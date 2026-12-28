@@ -19,6 +19,7 @@
  */
 
 import type { Frame, TrajectoryMeta } from "../types";
+import { rememberedBytes, type BondSearch } from "../pipeline/distanceBonds";
 import { frameBytes, type FrameProvider } from "../pipeline/types";
 import { nextPlaybackFrame, type PlaybackBounds } from "../logic/playbackLoop";
 import { frameCacheCapacity } from "./frameCacheCapacity";
@@ -29,8 +30,9 @@ export interface ReadAheadOptions {
   /** Most frames the cache keeps. */
   maxCacheSize: number;
   /**
-   * Most bytes of positions the cache keeps (default 32 MiB); see
-   * `frameCacheCapacity`. The cache always keeps at least two frames.
+   * Most bytes of frames the cache keeps (default 32 MiB), with the vectors and
+   * the bonds that came with them; see `frameCacheCapacity`. The cache always
+   * keeps at least two frames.
    */
   maxCacheBytes?: number;
   /** Frames read ahead of the requested one; never more than the cache holds. */
@@ -42,6 +44,8 @@ export interface ReadAheadOptions {
    * stops waiting for it. Not needed when every request is sure to end.
    */
   answerTimeoutMs?: number;
+  /** The search to start with, for the frames fetched before `setBondSearch` is called. */
+  bondSearch?: BondSearch | null;
 }
 
 export abstract class ReadAheadFrameProvider implements FrameProvider {
@@ -57,9 +61,14 @@ export abstract class ReadAheadFrameProvider implements FrameProvider {
   /** Frames that did not come when last asked for, so playback does not wait for them. */
   private readonly failed = new Set<number>();
   private readonly frameListeners = new Set<(frame: Frame) => void>();
+  /** The search for the bonds a frame is drawn with, if they depend on the frame. */
+  protected bondSearch: BondSearch | null;
   private readonly maxCacheSize: number;
-  private readonly prefetchAhead: number;
-  private readonly maxRequests: number;
+  private readonly maxCacheBytes: number | undefined;
+  /** How many frames the cache has room for, going by the last one that arrived. */
+  private capacity: number;
+  private readonly maxPrefetchAhead: number;
+  private readonly maxRequests: number | undefined;
   private readonly answerTimeoutMs: number;
   private bounds: PlaybackBounds;
   /** The frame `getFrame` was last asked for, and whether playback led to it. */
@@ -72,15 +81,13 @@ export abstract class ReadAheadFrameProvider implements FrameProvider {
 
   constructor(meta: TrajectoryMeta, opts: ReadAheadOptions) {
     this.meta = meta;
-    this.maxCacheSize = frameCacheCapacity(meta.nAtoms, opts.maxCacheSize, opts.maxCacheBytes);
-    // A window wider than the cache would evict the frames it fetches before
-    // the playhead reaches them, and fetch them again.
-    this.prefetchAhead = Math.min(
-      opts.prefetchAhead ?? DEFAULT_PREFETCH_AHEAD,
-      this.maxCacheSize - 1,
-    );
-    this.maxRequests = opts.maxRequests ?? this.prefetchAhead + 1;
+    this.maxCacheSize = opts.maxCacheSize;
+    this.maxCacheBytes = opts.maxCacheBytes;
+    this.capacity = this.capacityFor(meta.nAtoms * 3 * Float32Array.BYTES_PER_ELEMENT);
+    this.maxPrefetchAhead = opts.prefetchAhead ?? DEFAULT_PREFETCH_AHEAD;
+    this.maxRequests = opts.maxRequests;
     this.answerTimeoutMs = opts.answerTimeoutMs ?? Infinity;
+    this.bondSearch = opts.bondSearch ?? null;
     this.bounds = { totalFrames: meta.nFrames, loopStart: 0, loopEnd: meta.nFrames - 1 };
   }
 
@@ -127,6 +134,10 @@ export abstract class ReadAheadFrameProvider implements FrameProvider {
     this.bounds = { ...this.bounds, loopStart: start, loopEnd: end };
   }
 
+  setBondSearch(search: BondSearch | null): void {
+    this.bondSearch = search;
+  }
+
   /** Call `listener` with every frame that arrives from now on. */
   onFrameReady(listener: (frame: Frame) => void): () => void {
     this.frameListeners.add(listener);
@@ -136,7 +147,7 @@ export abstract class ReadAheadFrameProvider implements FrameProvider {
   /** Bytes of the frames in the cache. */
   heldBytes(): number {
     let bytes = 0;
-    for (const frame of this.cache.values()) bytes += frameBytes(frame);
+    for (const frame of this.cache.values()) bytes += bytesOf(frame);
     return bytes;
   }
 
@@ -160,8 +171,9 @@ export abstract class ReadAheadFrameProvider implements FrameProvider {
     this.inflight.delete(id);
     this.failed.delete(id);
     this.cache.delete(id);
+    this.capacity = this.capacityFor(bytesOf(frame));
     for (const oldest of this.cache.keys()) {
-      if (this.cache.size < this.maxCacheSize) break;
+      if (this.cache.size < this.capacity) break;
       this.cache.delete(oldest);
     }
     this.cache.set(id, frame);
@@ -185,6 +197,19 @@ export abstract class ReadAheadFrameProvider implements FrameProvider {
     this.queue = [];
   }
 
+  /** How many frames of `bytes` bytes the cache has room for. */
+  private capacityFor(bytes: number): number {
+    return frameCacheCapacity(bytes, this.maxCacheSize, this.maxCacheBytes);
+  }
+
+  /**
+   * How many frames are read ahead. A window wider than the cache would evict
+   * the frames it fetches before the playhead reaches them, and fetch them again.
+   */
+  private get prefetchAhead(): number {
+    return Math.min(this.maxPrefetchAhead, this.capacity - 1);
+  }
+
   /** The frames the player visits after `index`, as many as are read ahead. */
   private framesAfter(index: number): number[] {
     const frames: number[] = [];
@@ -202,10 +227,16 @@ export abstract class ReadAheadFrameProvider implements FrameProvider {
 
   /** Ask for the most urgent frames in the queue, up to `maxRequests` on their way. */
   private fetchQueued(): void {
-    const batch = this.queue.splice(0, this.maxRequests - this.inflight.size);
+    const room = (this.maxRequests ?? this.prefetchAhead + 1) - this.inflight.size;
+    const batch = this.queue.splice(0, room);
     if (batch.length === 0) return;
     if (this.inflight.size === 0) this.silentSince = Date.now();
     for (const index of batch) this.inflight.add(index);
     this.fetchFrames(batch);
   }
+}
+
+/** Bytes a frame takes in the cache, with the bonds that came with it. */
+function bytesOf(frame: Frame): number {
+  return frameBytes(frame) + rememberedBytes(frame.positions);
 }

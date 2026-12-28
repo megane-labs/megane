@@ -7,6 +7,12 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import type {
+  DecodeFrameResult,
+  PackedStructure,
+  TrajectoryFrame0Result,
+} from "@/parsers/parseMessages";
+import { bondSearch, type BondSearch } from "@/pipeline/distanceBonds";
 
 const { wasmMock } = vi.hoisted(() => {
   function mockStructResult(nAtoms: number, nFrames = 0) {
@@ -86,6 +92,12 @@ const { wasmMock } = vi.hoisted(() => {
     parse_netcdf_file: () => mockXtcResult(4, 2),
     parse_lammpstrj_file: () => mockXtcResult(4, 2),
     infer_bonds_distance: () => new Uint32Array(),
+    // One bond, to the next repeat along a when there is a cell.
+    infer_bond_topology: (_p: Float32Array, _e: Uint8Array, _n: number, box?: Float32Array) => ({
+      pairs: () => new Uint32Array([0, 1]),
+      shifts: () => box && new Int32Array([1, 0, 0]),
+      free: () => {},
+    }),
     parse_top_bonds: () => new Uint32Array(),
     parse_top_bonds_with_includes: () => new Uint32Array(),
     parse_psf_bonds: () => new Uint32Array(),
@@ -380,6 +392,30 @@ describe("parse.worker onmessage", () => {
     expect(result.labels).toBeNull();
     expect(result.labelsText).toBe("HOH1\nHOH1\nHOH1");
     spy.mockRestore();
+  });
+
+  it("posts a structure with the bonds it is drawn with, unless its file lists some", async () => {
+    const { handler, posts } = await loadWorker();
+    const empty = { ...wasmMock.parse_pdb(), box_origin: () => new Float32Array(0) };
+    const parse = vi.spyOn(wasmMock, "parse_pdb");
+    for (const counts of [
+      { n_bonds: 1, has_box: true },
+      { n_bonds: 1 },
+      { n_bonds: 1, n_file_bonds: 1 },
+      { n_bonds: 0 },
+    ]) {
+      parse.mockReturnValueOnce({ ...empty, ...counts });
+      const request = { id: 1, op: "structure", ext: ".pdb", text: "ATOM" };
+      await handler({ data: { ...request, wasm: undefined } });
+    }
+    parse.mockRestore();
+    const pairs = new Uint32Array([0, 1]);
+    expect(posts.map((post) => (post.result as PackedStructure).bonds)).toEqual([
+      { pairs, shifts: new Int8Array([1, 0, 0]) },
+      { pairs, shifts: null },
+      undefined,
+      undefined,
+    ]);
   });
 
   it("parses a trajectory request and posts an ok response", async () => {
@@ -727,6 +763,58 @@ describe("parse.worker onmessage", () => {
     // The frame's velocities ride along, as a dump's vectors do.
     expect(frame.vectors[0]).toBe(-1);
     expect(frame.vectorChannelCount).toBe(1);
+  });
+
+  describe("bonds of a frame", () => {
+    // Two carbons 1.5 Å apart across the faces of a cell of edge 11.
+    const across = new Float32Array([0.5, 1, 1, 10, 1, 1, 5, 5, 5]);
+    const cube = (edge: number) => new Float32Array([edge, 0, 0, 0, edge, 0, 0, 0, edge]);
+    const searchIn = (box: Float32Array | null) =>
+      bondSearch({ elements: new Uint8Array([6, 6, 6]), nAtoms: 3, box });
+    const bond = { pairs: new Uint32Array([0, 1]), shifts: new Int8Array([-1, 0, 0]) };
+
+    it("are found on request, in the frame's own cell if it carries one", async () => {
+      const { handler, posts } = await loadWorker();
+      let cell = cube(11);
+      vi.spyOn(wasmMock.BinaryFrameLayout.prototype, "decode").mockImplementation(() => ({
+        positions: () => across.slice(),
+        cell: () => cell,
+        time: 0,
+        vectors: () => new Float32Array(0),
+        free: () => {},
+      }));
+      const { file } = recordingFile(32);
+      const open = { op: "indexTrajectoryFile", kind: "netcdf", trajectoryId: 610, file };
+      await handler({ data: { id: 61, ...open, wasm: undefined, expectedNAtoms: 3 } });
+      const bondsOf = async (search?: BondSearch) => {
+        const request = { op: "decodeFrame", trajectoryId: 610, frame: 1, bondSearch: search };
+        await handler({ data: { id: 62, ...request } });
+        return (posts[posts.length - 1].result as DecodeFrameResult).bonds;
+      };
+      expect(await bondsOf(searchIn(cube(20)))).toEqual(bond);
+      expect(await bondsOf(searchIn(null))).toEqual(bond);
+      expect(await bondsOf()).toBeUndefined();
+      cell = new Float32Array(0);
+      expect(await bondsOf(searchIn(cube(11)))).toEqual(bond);
+      expect((await bondsOf(searchIn(cube(20))))!.pairs).toHaveLength(0);
+      vi.restoreAllMocks();
+    });
+
+    it("come with the frame 0 of a trajectory's first bytes", async () => {
+      const { handler, posts } = await loadWorker();
+      vi.spyOn(wasmMock, "decode_trajectory_frame0").mockImplementation(() => across.slice());
+      const request = { op: "trajectoryFrame0", kind: "xtc", bytes: new ArrayBuffer(4) };
+      for (const search of [searchIn(cube(11)), undefined]) {
+        await handler({
+          data: { id: 63, ...request, wasm: undefined, expectedNAtoms: 3, bondSearch: search },
+        });
+      }
+      vi.restoreAllMocks();
+      expect(posts.map((post) => (post.result as TrajectoryFrame0Result).bonds)).toEqual([
+        bond,
+        undefined,
+      ]);
+    });
   });
 
   it("fails an XTC index scan that stops making progress", async () => {
