@@ -49,19 +49,22 @@ const LAZY_STRUCTURE_KIND: Record<string, FileStructureKind> = {
   ".extxyz": "xyz",
   ".pdb": "pdb",
   ".traj": "traj",
+  ".lammpstrj": "lammpstrj",
+  ".dump": "lammpstrj",
+  ".trj": "lammpstrj",
 };
+
+function structureKind(name: string): FileStructureKind | undefined {
+  return LAZY_STRUCTURE_KIND[structureExtFromFileName(name)];
+}
 
 /**
  * Which lazy reader takes a structure file, or null when it is parsed whole.
  * One that turns out to hold a single frame (`mayHaveMoreFrames`) is, too.
  */
 export function lazyStructureKind(name: string, size: number): FileStructureKind | null {
-  const kind = LAZY_STRUCTURE_KIND[structureExtFromFileName(name)];
+  const kind = structureKind(name);
   return kind && shouldUseLazyStructure(kind, size) ? kind : null;
-}
-
-function isAseTraj(name: string): boolean {
-  return structureExtFromFileName(name) === ".traj";
 }
 
 /** Where {@link loadStructureFile} puts what it reads. */
@@ -101,7 +104,7 @@ async function loadPieces(source: ProgressiveFile, target: StructureTarget): Pro
   const { name, size, head, tail } = source;
   // The first bytes of a .traj hold its frame 0 whatever the file's size, so
   // they are worth reading even when the file is too small to stream.
-  const kind = lazyStructureKind(name, size) ?? (isAseTraj(name) ? "traj" : null);
+  const kind = lazyStructureKind(name, size) ?? (structureKind(name) === "traj" ? "traj" : null);
   const frame0 = kind && (await parseStructureHead(head, tail, size, kind));
   if (!target.isCurrent()) return;
   if (!frame0) {
@@ -204,9 +207,9 @@ async function loadWhole(
 ): Promise<void> {
   const result = await parseStructureFile(file);
   if (!target.isCurrent()) return;
-  // A .traj keeps the frame 0 on screen (the same atoms, cell and bonds), so
-  // the camera is not fitted again under the user.
-  const keep = shown && isAseTraj(file.name);
+  // The frame 0 on screen stays, so the camera is not fitted again under the
+  // user. Only a PDB's can lack something: bonds from records far from it.
+  const keep = shown && structureKind(file.name) !== "pdb";
   await target.show(keep ? { ...result, snapshot: shown.snapshot } : result);
 }
 

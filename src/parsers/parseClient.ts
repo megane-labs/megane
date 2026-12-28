@@ -39,8 +39,8 @@ import type {
   TrajectoryKind,
   TrajectoryIndexResult,
   LazyTrajectoryKind,
-  LazyStructureKind,
   FileStructureKind,
+  TextFrameKind,
 } from "./parseCore";
 import type {
   ParseRequest,
@@ -151,7 +151,7 @@ export function shouldUseLazyTrajectory(_kind: LazyTrajectoryKind, fileSize: num
   return shouldUseLazy(fileSize);
 }
 
-/** Whether to lazily decode a multi-frame structure file's extra frames (XYZ / PDB / .traj). */
+/** Whether to lazily decode a multi-frame structure file's extra frames (XYZ / PDB / .traj / dump). */
 export function shouldUseLazyStructure(_kind: FileStructureKind, fileSize: number): boolean {
   return shouldUseLazy(fileSize);
 }
@@ -610,7 +610,7 @@ export async function parseStructurePrefix(
 function sendStructurePrefix(
   rawHead: string,
   rawTail: string,
-  kind: LazyStructureKind,
+  kind: TextFrameKind,
   isWholeFile: boolean,
 ): Promise<StructureParseResult> {
   const head = isWholeFile ? rawHead : rawHead.slice(0, rawHead.lastIndexOf("\n") + 1);
@@ -627,17 +627,17 @@ function sendStructurePrefix(
  * Parse frame 0 of a large file from just its first bytes (`head`) and last
  * bytes (`tail`), `totalSize` long in all — what a host that delivers a file
  * in pieces has before the rest arrives (see `src/hosts/progressiveFile.ts`).
- * `kind` picks the reader: the multi-frame XYZ / PDB prefix parse (PDB takes
- * its trailing CONECT records from `tail`), or the ASE `.traj` reader, which
- * finds frame 0 through the offset table in `tail`. The tail must start at or
- * after the head's end. Returns `null` when the worker is unavailable or the
- * chunks do not hold frame 0; the caller then waits for the whole file.
+ * `kind` picks the reader: the prefix parse of a multi-frame text file (PDB
+ * takes its trailing CONECT records from `tail`), or the ASE `.traj` reader,
+ * which finds frame 0 through the offset table in `tail`. The tail must start
+ * at or after the head's end. Returns `null` when the worker is unavailable or
+ * the chunks do not hold frame 0; the caller then waits for the whole file.
  */
 export async function parseStructureHead(
   head: Uint8Array,
   tail: Uint8Array,
   totalSize: number,
-  kind: LazyStructureKind | "traj",
+  kind: FileStructureKind,
 ): Promise<StructureParseResult | null> {
   if (workerUnavailable()) return null;
   try {

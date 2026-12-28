@@ -83,6 +83,22 @@ describe("mayHaveMoreFrames of an XYZ", () => {
   });
 });
 
+describe("mayHaveMoreFrames of a LAMMPS dump", () => {
+  const atoms = Array.from({ length: 40 }, (_, i) => `${i + 1} 1 ${(i / 7).toFixed(5)} 0.5 0.5\n`);
+  const header =
+    "ITEM: TIMESTEP\n100\nITEM: NUMBER OF ATOMS\n40\n" +
+    "ITEM: BOX BOUNDS pp pp pp\n0 9\n0 9\n0 9\nITEM: ATOMS id type x y z\n";
+  const frame = header + atoms.join("");
+
+  it("goes by the size of the first frame, whatever comes before its atoms", async () => {
+    expect(await sniff(frame, "lammpstrj")).toBe(false);
+    expect(await sniff(`ITEM: UNITS\nmetal\n${frame}`, "lammpstrj")).toBe(false);
+    expect(await sniff(frame.replaceAll("\n", "\r\n"), "lammpstrj")).toBe(false);
+    expect(await sniff(frame + frame, "lammpstrj")).toBe(true);
+    expect(await sniff(header, "lammpstrj")).toBe(true);
+  });
+});
+
 describe("mayHaveMoreFrames of a .traj", () => {
   const trajFile = (nItems: bigint, littleEndian: boolean) => {
     const bytes = new Uint8Array(48);

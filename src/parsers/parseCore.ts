@@ -367,7 +367,7 @@ export type LazyTrajectoryKind = "xtc" | "lammpstrj" | "dcd" | "netcdf";
 export type LazyStructureKind = "xyz" | "pdb";
 
 /** Multi-frame structure formats the worker streams from their File: the text ones and ASE `.traj`. */
-export type FileStructureKind = LazyStructureKind | "traj";
+export type FileStructureKind = TextFrameKind | "traj";
 
 /** Lightweight structure-frame index (from `indexStructureCore`) — no bulk coordinates. */
 export interface StructureIndexResult {
@@ -1277,6 +1277,26 @@ function textFileDecoder(
 }
 
 /**
+ * Whether the last frame of an XYZ or a LAMMPS dump holds other elements than
+ * its frame 0. The index counts a frame's atoms without reading them, so a run
+ * that changes what they are looks like one that only moves them. A last frame
+ * that does not parse (the file ends in the middle of a line) counts as the
+ * same. (The PDB parser takes every model's elements from model 0.)
+ */
+function hasOtherElements(
+  lastFrame: string,
+  kind: "xyz" | "lammpstrj",
+  frame0: StructureParseResult,
+): boolean {
+  try {
+    const { elements } = parseStructurePrefixCore(lastFrame, kind, true).snapshot;
+    return frame0.snapshot.elements.some((element, atom) => element !== elements[atom]);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * {@link indexStructureCore} for a multi-frame XYZ / PDB that stays in its
  * File: the extra-frame index comes from windows of the file, frame 0 from
  * just the bytes that hold it (a PDB's model 0 plus the records after the
@@ -1312,6 +1332,10 @@ export async function indexStructureFileCore(
       text += decode(await read(file, indexer.tail_start, file.size));
     }
     const frame0 = parseStructurePrefixCore(text, kind, true);
+    if (kind === "xyz" && index.nFrames > 0 && !index.heterogeneous) {
+      const lastFrame = await read(file, indexer.offsets()[index.nFrames - 1], file.size);
+      index.heterogeneous = hasOtherElements(decode(lastFrame), kind, frame0);
+    }
     return { decoder, index, frame0 };
   } finally {
     indexer.free();
@@ -1426,6 +1450,52 @@ export async function indexDumpFileCore(
       frameCells: indexer.varying_cells,
     };
     return { decoder: textFileDecoder(file, "lammpstrj", indexer, read), index };
+  } finally {
+    indexer.free();
+  }
+}
+
+/**
+ * {@link indexStructureFileCore} for a LAMMPS dump opened on its own: its first
+ * frame is the structure, the others are read when they are decoded. Requires
+ * `ensureInit` first.
+ */
+export async function indexDumpStructureCore(
+  file: Blob,
+  read: BlobRangeReader = readBlobRange,
+  window = TEXT_INDEX_WINDOW,
+): Promise<{
+  decoder: FileFrameDecoder;
+  index: StructureIndexResult;
+  frame0: StructureParseResult;
+}> {
+  const indexer = await scanTextFile(file, "lammpstrj", read, window);
+  try {
+    const offsets = indexer.offsets();
+    const last = offsets.length - 1;
+    const frameText = async (frame: number): Promise<string> => {
+      const end = frame < last ? offsets[frame + 1] : file.size;
+      return new TextDecoder().decode(await read(file, offsets[frame], end));
+    };
+    const frame0 = parseStructurePrefixCore(await frameText(0), "lammpstrj", true);
+    const index: StructureIndexResult = {
+      nAtoms: indexer.n_atoms,
+      nFrames: last,
+      heterogeneous:
+        indexer.heterogeneous ||
+        (last > 0 && hasOtherElements(await frameText(last), "lammpstrj", frame0)),
+    };
+    const frames = textFileDecoder(file, "lammpstrj", indexer, read);
+    const decoder: FileFrameDecoder = {
+      n_atoms: frames.n_atoms,
+      async decodeFrame(frame) {
+        // The structure parser offers no velocities or forces of a dump.
+        const { positions, box } = await frames.decodeFrame(frame + 1);
+        return { positions, vectors: new Float32Array(0), box };
+      },
+      free: frames.free,
+    };
+    return { decoder, index, frame0 };
   } finally {
     indexer.free();
   }
@@ -1555,16 +1625,22 @@ export function indexStructureCore(
 
 /**
  * Parse ONLY frame 0 from a bounded PREFIX of a large multi-frame structure file
- * (XYZ / PDB) — for size-independent first paint. Throws (caught upstream so the
- * caller grows the prefix or falls back to a full read) if frame 0 is not fully
- * contained in the prefix. `isWholeFile` is true when the prefix covers the whole
- * file. Requires `ensureInit` first.
+ * (XYZ / PDB / LAMMPS dump) — for size-independent first paint. Throws (caught
+ * upstream so the caller grows the prefix or falls back to a full read) if frame
+ * 0 is not fully contained in the prefix. `isWholeFile` is true when the prefix
+ * covers the whole file. Requires `ensureInit` first.
  */
 export function parseStructurePrefixCore(
   text: string,
-  kind: LazyStructureKind,
+  kind: TextFrameKind,
   isWholeFile: boolean,
 ): StructureParseResult {
+  if (kind === "lammpstrj") {
+    const header = "ITEM: TIMESTEP";
+    const next = text.indexOf(header, text.indexOf(header) + 1);
+    if (next < 0 && !isWholeFile) throw new Error("the prefix ends inside frame 0");
+    return parseStructureCore({ ext: ".lammpstrj", text: next < 0 ? text : text.slice(0, next) });
+  }
   return parseWithFn(() => wasmModule!.parse_structure_prefix(text, kind, isWholeFile), "");
 }
 

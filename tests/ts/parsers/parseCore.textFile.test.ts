@@ -1,10 +1,10 @@
 // @vitest-environment node
 /**
  * The file-backed lazy decoders for multi-frame text files
- * (`indexStructureFileCore` for XYZ / PDB, `indexDumpFileCore` for LAMMPS
- * dumps) against the real WASM module: same index, frame 0 and frames as the
- * decoders that hold the whole file in WASM memory, whatever window the scan
- * reads, while reading only the bytes each step needs.
+ * (`indexStructureFileCore` for XYZ / PDB, `indexDumpFileCore` and
+ * `indexDumpStructureCore` for LAMMPS dumps) against the real WASM module: same
+ * index, frame 0 and frames as the readers that hold the whole file, whatever
+ * window the scan reads, while reading only the bytes each step needs.
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { readFileSync } from "fs";
@@ -15,7 +15,10 @@ import {
   indexStructureFileCore,
   indexTrajectoryCore,
   indexDumpFileCore,
+  indexDumpStructureCore,
   decodeLazyFrameCore,
+  parseStructureCore,
+  parseStructurePrefixCore,
   parseTrajectoryCore,
   TEXT_INDEX_WINDOW,
   readAheadReader,
@@ -147,6 +150,19 @@ describe("indexStructureFileCore", () => {
     got.decoder.free();
   });
 
+  it("reports an XYZ whose atoms change their element, though not their number", async () => {
+    const text = xyzText(1) + xyzText(2).replaceAll("O ", "S ");
+    expect(parseStructureCore({ ext: ".xyz", text }).meta?.variesTopology).toBe(true);
+    const { index } = await indexStructureFileCore(new Blob([text]), "xyz");
+    expect(index).toEqual({ nAtoms: 3, nFrames: 2, heterogeneous: true });
+  });
+
+  it("streams an XYZ whose last line is cut off", async () => {
+    const text = xyzText(4).slice(0, -8); // ends in "H 0.300 0."
+    const { index } = await indexStructureFileCore(new Blob([text]), "xyz");
+    expect(index).toEqual({ nAtoms: 3, nFrames: 3, heterogeneous: false });
+  });
+
   it("grows the window for a line longer than it", async () => {
     const bytes = enc.encode(xyzText(3).replace("frame 1", "frame 1 " + "x".repeat(300)));
     const { index } = await indexStructureFileCore(new Blob([bytes]), "xyz", undefined, 16);
@@ -233,6 +249,82 @@ describe("indexDumpFileCore", () => {
     const file = new Blob([readFileSync(join(ROOT, "tests/fixtures/hetero_atoms.lammpstrj"))]);
     const { index } = await indexDumpFileCore(file, 2);
     expect(index.heterogeneous).toBe(true);
+  });
+});
+
+describe("indexDumpStructureCore", () => {
+  const eagerParse = (text: string) => parseStructureCore({ ext: ".lammpstrj", text });
+
+  it("gives the structure and the frames of the whole parse", async () => {
+    const text = dumpText(6);
+    const eager = eagerParse(text);
+    for (const window of [TEXT_INDEX_WINDOW, 100]) {
+      const { decoder, index, frame0 } = await indexDumpStructureCore(
+        new Blob([text]),
+        undefined,
+        window,
+      );
+      expect(index).toEqual({ nAtoms: 4, nFrames: 5, heterogeneous: false });
+      expect(frame0).toEqual({ ...eager, frames: [], meta: null });
+      expect(frame0.snapshot.boxOrigin).toEqual(new Float32Array([-1, 0, 0]));
+      for (const frame of [0, 4]) {
+        const { positions, vectors, box } = await decodeLazyFrameCore(decoder, frame);
+        expect(positions).toEqual(eager.frames[frame].positions);
+        // A dump opened as a structure offers no velocities, whole or streamed.
+        expect(vectors).toHaveLength(0);
+        expect(box).toBeUndefined();
+      }
+      await expect(decoder.decodeFrame(5)).rejects.toThrow(/out of range/);
+      decoder.free();
+    }
+  });
+
+  it("gives every frame its own box when the box changes, as the whole parse does", async () => {
+    const text = dumpText(3).replace("-1.0 9.0", "-1.0 7.0");
+    const eager = eagerParse(text);
+    expect(eager.frames.map((f) => f.box?.[0])).toEqual([10, 10]);
+    const { decoder, index } = await indexDumpStructureCore(new Blob([text]));
+    expect(index.heterogeneous).toBe(false);
+    for (let f = 0; f < 2; f++) {
+      expect((await decodeLazyFrameCore(decoder, f)).box).toEqual(eager.frames[f].box);
+    }
+  });
+
+  it("reports atoms that change their number or their type", async () => {
+    const fewer = new Blob([readFileSync(join(ROOT, "tests/fixtures/hetero_atoms.lammpstrj"))]);
+    expect((await indexDumpStructureCore(fewer)).index.heterogeneous).toBe(true);
+    const text = dumpText(2) + dumpText(1).replaceAll(" 1 ", " 2 ");
+    expect(eagerParse(text).meta?.variesTopology).toBe(true);
+    expect((await indexDumpStructureCore(new Blob([text]))).index.heterogeneous).toBe(true);
+  });
+
+  it("drops a last frame cut off in its atom lines, as the whole parse does", async () => {
+    const text = dumpText(3).split("\n").slice(0, -3).join("\n") + "\n";
+    expect(eagerParse(text).frames).toHaveLength(1);
+    const { index } = await indexDumpStructureCore(new Blob([text]));
+    expect(index).toEqual({ nAtoms: 4, nFrames: 1, heterogeneous: false });
+  });
+
+  it("parses the only frame of a dump once", async () => {
+    const bytes = enc.encode(dumpText(1));
+    const { read, reads } = recordingReader(bytes);
+    const { index } = await indexDumpStructureCore(new Blob([bytes]), read);
+    expect(index).toEqual({ nAtoms: 4, nFrames: 0, heterogeneous: false });
+    const whole = [0, bytes.length];
+    expect(reads).toEqual([whole, whole]); // to find its frames, and to parse the one
+  });
+
+  it("reads frame 0 from the file's first bytes once they hold it", () => {
+    const text = dumpText(3);
+    const second = text.indexOf("ITEM: TIMESTEP", 1);
+    const whole = { ...eagerParse(text), frames: [], meta: null };
+    const cut = text.slice(0, second + "ITEM: TIMESTEP\n10\n".length);
+    expect(parseStructurePrefixCore(cut, "lammpstrj", false)).toEqual(whole);
+    // Not a frame the file ends in, as far as these bytes tell.
+    expect(() => parseStructurePrefixCore(text.slice(0, second), "lammpstrj", false)).toThrow(
+      /ends inside frame 0/,
+    );
+    expect(parseStructurePrefixCore(text.slice(0, second), "lammpstrj", true)).toEqual(whole);
   });
 });
 

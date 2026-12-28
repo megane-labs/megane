@@ -18,6 +18,7 @@ import {
   indexTrajectoryCore,
   indexXtcFileCore,
   indexDumpFileCore,
+  indexDumpStructureCore,
   indexBinaryTrajectoryFileCore,
   indexStructureCore,
   indexStructureFileCore,
@@ -44,9 +45,9 @@ function respond(response: ParseResponse, transfer?: Transferable[]): void {
 
 // Persistent lazy per-frame decoders (trajectory OR multi-frame structure),
 // keyed by a client-allocated id and freed on `disposeTrajectory`. One indexed
-// from its File (XTC / LAMMPS dump via `indexTrajectoryFile`, XYZ / PDB via
-// `indexStructure` with a file) reads each frame from the file; one built from
-// bytes holds the whole file in WASM memory for its lifetime.
+// from its File (XTC / LAMMPS dump via `indexTrajectoryFile`, XYZ / PDB / LAMMPS
+// dump via `indexStructure` with a file) reads each frame from the file; one
+// built from bytes holds the whole file in WASM memory for its lifetime.
 const decoders = new Map<number, LazyFrameDecoder>();
 
 /** The WASM module would not start: no request can succeed in this worker. */
@@ -153,13 +154,17 @@ ctx.onmessage = async (e: MessageEvent<ParseRequest>) => {
       await init(req.wasm);
       // One request: build the persistent decoder (index) AND parse frame 0.
       const { kind, file } = req;
-      if (kind === "traj" && !file) throw new Error("an ASE .traj is indexed from its File");
+      if ((kind === "traj" || kind === "lammpstrj") && !file) {
+        throw new Error("an ASE .traj or a LAMMPS dump is indexed from its File");
+      }
       const { decoder, index, frame0 } =
         kind === "traj"
           ? await indexTrajFileCore(file!)
-          : file
-            ? await indexStructureFileCore(file, kind)
-            : indexStructureCore(new Uint8Array(req.bytes ?? new ArrayBuffer(0)), kind);
+          : kind === "lammpstrj"
+            ? await indexDumpStructureCore(file!)
+            : file
+              ? await indexStructureFileCore(file, kind)
+              : indexStructureCore(new Uint8Array(req.bytes ?? new ArrayBuffer(0)), kind);
       decoders.set(req.trajectoryId, decoder);
       // Transfer frame 0's backing buffers (positions/elements/bonds/…) zero-copy.
       const transfer = collectResultBuffers(frame0);

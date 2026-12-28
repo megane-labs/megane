@@ -121,6 +121,10 @@ describe("useNodeLoadHandlers — double-parse fix", () => {
     ["big.xyz", "xyz"],
     ["md.traj", "traj"],
     ["models.pdb", "pdb"],
+    ["md.lammpstrj", "lammpstrj"],
+    ["md.dump", "lammpstrj"],
+    ["md.trj", "lammpstrj"],
+    ["dump.melt.100", "lammpstrj"],
   ])(
     "routes a large multi-frame %s to the lazy loader without an eager parse",
     async (name, kind) => {

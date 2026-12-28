@@ -6,10 +6,10 @@
  * and a 73 MB trajectory took ~5 s to cross under code-server before parsing
  * could even start. For a file larger than {@link PROGRESSIVE_HEAD_BYTES} +
  * {@link PROGRESSIVE_TAIL_BYTES} it now posts the head and the tail first and
- * the middle after: frame 0 of a multi-frame XYZ / multi-MODEL PDB is in the
- * head (a PDB's CONECT records are in the tail), and an ASE `.traj` keeps
- * frame 0 in the head and the offset table that locates it in the tail
- * (`parseStructureHead`). The extension host mirrors the two sizes
+ * the middle after: frame 0 of a multi-frame XYZ, a multi-MODEL PDB or a
+ * LAMMPS dump is in the head (a PDB's CONECT records are in the tail), and an
+ * ASE `.traj` keeps frame 0 in the head and the offset table that locates it in
+ * the tail (`parseStructureHead`). The extension host mirrors the two sizes
  * (`vscode-megane/src/extension.ts`); a unit test pins them together.
  */
 

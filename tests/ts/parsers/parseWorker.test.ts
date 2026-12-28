@@ -617,20 +617,46 @@ describe("parse.worker onmessage", () => {
     expect(posts[2].ok).toBe(true);
   });
 
-  it("refuses to index an ASE .traj without its File", async () => {
+  it.each(["traj", "lammpstrj"])("refuses to index a .%s without its File", async (kind) => {
     const { handler, posts } = await loadWorker();
     await handler({
       data: {
         id: 48,
         op: "indexStructure",
         wasm: undefined,
-        kind: "traj",
+        kind,
         trajectoryId: 480,
         bytes: new ArrayBuffer(130),
       },
     });
     expect(posts[0].ok).toBe(false);
     expect(posts[0].error).toMatch(/from its File/);
+  });
+
+  it("indexes a LAMMPS dump opened as a structure: frame 0, and the frames after it", async () => {
+    const { handler, posts } = await loadWorker();
+    const { file, reads } = recordingFile(30);
+    await handler({
+      data: {
+        id: 48,
+        op: "indexStructure",
+        wasm: undefined,
+        kind: "lammpstrj",
+        trajectoryId: 480,
+        file,
+      },
+    });
+    expect(posts[0].error).toBeUndefined();
+    const { index, frame0 } = posts[0].result as {
+      index: object;
+      frame0: { snapshot: { nAtoms: number } };
+    };
+    expect(index).toEqual({ nAtoms: 3, nFrames: 1, heterogeneous: false });
+    expect(frame0.snapshot.nAtoms).toBe(3);
+
+    await handler({ data: { id: 49, op: "decodeFrame", trajectoryId: 480, frame: 0 } });
+    expect((posts[1].result as { positions: Float32Array }).positions).toHaveLength(9);
+    expect(reads[reads.length - 1]).toEqual([20, 30]);
   });
 
   it("indexes a LAMMPS dump from its File, with its vector channels", async () => {

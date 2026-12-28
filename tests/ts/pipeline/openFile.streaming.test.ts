@@ -199,17 +199,22 @@ describe("openFile with a large structure file", () => {
     expect(channel.frames[0]).toBe(frame0.vectorChannels[0].frames[0]);
   });
 
-  it("parses a file whose frames differ in their atoms whole", async () => {
-    parsers.parseStructurePrefix.mockResolvedValue(structure(3));
-    parsers.indexStructureLazy.mockResolvedValue(structureIndex(4, 2, { heterogeneous: true }));
-    const whole = wholeStructure(3, 2);
-    parsers.parseStructureFile.mockResolvedValue(whole);
-    await state().openFile(large("reaction.xyz"));
-    expect(parsers.disposeTrajectoryLazy).toHaveBeenCalledWith(4);
-    expect(state().structureFrames).toBe(whole.frames);
-    expect(state().structureProvider).toBeNull();
-    expect(shownStructure()).toBe(whole.snapshot);
-  });
+  it.each(["reaction.xyz", "deposition.lammpstrj", "poses.pdb"])(
+    "parses a file whose frames differ in their atoms whole (%s)",
+    async (name) => {
+      const frame0 = structure(3);
+      parsers.parseStructurePrefix.mockResolvedValue(frame0);
+      parsers.indexStructureLazy.mockResolvedValue(structureIndex(4, 2, { heterogeneous: true }));
+      const whole = wholeStructure(3, 2);
+      parsers.parseStructureFile.mockResolvedValue(whole);
+      await state().openFile(large(name));
+      expect(parsers.disposeTrajectoryLazy).toHaveBeenCalledWith(4);
+      expect(state().structureFrames).toBe(whole.frames);
+      expect(state().structureProvider).toBeNull();
+      // The structure on screen stays, except a PDB's: it may have lacked bonds.
+      expect(shownStructure()).toBe(name.endsWith(".pdb") ? whole.snapshot : frame0.snapshot);
+    },
+  );
 
   it("parses the file whole when the worker does not answer", async () => {
     parsers.parseStructurePrefix.mockResolvedValue(null);

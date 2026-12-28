@@ -20,7 +20,10 @@ export const SNIFF_BYTES = 1024 * 1024;
 const FIRST_MODEL_OR_ATOM = /^(?:(MODEL)(?:\s|$)|ATOM {2}|HETATM)/m;
 
 // The lines before the first frame's atoms, with their number.
-const XYZ_FRAME_HEADER = /^\s*(\d+)[^\n]*\n[^\n]*\n/;
+const FRAME_HEADER = {
+  xyz: /^\s*(\d+)[^\n]*\n[^\n]*\n/,
+  lammpstrj: /^ITEM: NUMBER OF ATOMS\s+(\d+)[^]*?^ITEM: ATOMS[^\n]*\n/m,
+};
 
 /**
  * True unless `head` proves a PDB file is single-model. The format puts a MODEL
@@ -57,5 +60,5 @@ export async function mayHaveMoreFrames(file: Blob, kind: FileStructureKind): Pr
   const head = await readBlobText(file, 0, SNIFF_BYTES);
   return kind === "pdb"
     ? pdbHeadMayHaveModels(head)
-    : hasRoomForMoreFrames(head, file.size, XYZ_FRAME_HEADER);
+    : hasRoomForMoreFrames(head, file.size, FRAME_HEADER[kind]);
 }

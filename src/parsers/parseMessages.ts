@@ -9,8 +9,8 @@ import type {
   TrajectoryKind,
   TrajectoryIndexResult,
   LazyTrajectoryKind,
-  LazyStructureKind,
   FileStructureKind,
+  TextFrameKind,
   StructureIndexResult,
 } from "./parseCore";
 
@@ -75,8 +75,8 @@ export interface IndexTrajectoryFileRequest {
 /**
  * Request: build a lazy structure-frame decoder (scans extra frames) AND parse
  * frame 0 in the same round-trip. Given the File, the worker reads it in
- * windows and per frame (`indexStructureFileCore`, `indexTrajFileCore`); given
- * bytes, it holds them (XYZ / PDB only: an ASE .traj needs its File).
+ * windows and per frame (`indexStructureFileCore`, `indexDumpStructureCore`,
+ * `indexTrajFileCore`); given bytes, it holds them (XYZ / PDB only).
  */
 export interface IndexStructureRequest {
   id: number;
@@ -106,7 +106,7 @@ export interface StructurePrefixRequest {
   id: number;
   op: "structurePrefix";
   wasm: WasmSource;
-  kind: LazyStructureKind;
+  kind: TextFrameKind;
   text: string;
   isWholeFile: boolean;
 }
