@@ -16,12 +16,17 @@ vi.mock("@megane/parsers/structure", async (importOriginal) => ({
 }));
 vi.mock("@megane/parsers/trajectoryDispatch", () => ({ parseTrajectoryByName: vi.fn() }));
 
-const viewer = vi.hoisted(() => ({ stores: null as MeganeStores | null }));
+type OpenedInEditor = (file: File, preParsed?: unknown) => void;
+const viewer = vi.hoisted(() => ({
+  stores: null as MeganeStores | null,
+  onUploadStructure: null as OpenedInEditor | null,
+}));
 vi.mock("@megane/components/MeganeViewer", async () => {
   const { useMeganeStores } = await import("@megane/stores/MeganeProvider");
   return {
-    MeganeViewer: () => {
+    MeganeViewer: (props: { onUploadStructure: OpenedInEditor }) => {
       viewer.stores = useMeganeStores();
+      viewer.onUploadStructure = props.onUploadStructure;
       return null;
     },
   };
@@ -130,6 +135,19 @@ describe("MeganePipelineDocWidget opening a pipeline", () => {
   it("shows a pipeline without a structure once it is open", async () => {
     mount([viewport]);
     await expectState("ready");
+  });
+
+  it("loads a file opened in the editor unless its node has parsed it", async () => {
+    const { arrive } = mount([structureNode, viewport]);
+    await arrive("water.gro");
+    await expectState("ready");
+    const file = new File(["x"], "opened.xyz");
+    viewer.onUploadStructure!(file, { snapshot: {} });
+    expect(parseStructureFile).toHaveBeenCalledTimes(1); // the document's own
+    viewer.onUploadStructure!(file);
+    await waitFor(() => expect(parseStructureFile).toHaveBeenLastCalledWith(file));
+    const params = () => viewer.stores!.pipeline.getState().nodes[0].data.params;
+    await waitFor(() => expect(params()).toMatchObject({ fileName: "opened.xyz" }));
   });
 
   it("leaves a tab alone that was closed before its files arrived", async () => {

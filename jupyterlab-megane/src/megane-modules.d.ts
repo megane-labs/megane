@@ -41,7 +41,7 @@ declare module "@megane/components/MeganeViewer" {
    * Mirror of `MeganeViewer`'s props, without the deprecated legacy
    * bond/label/vector source callbacks the viewer never calls — so passing
    * one from this host is a type error. `preParsed` is a
-   * `StructureParseResult`, left opaque because this host never reads it.
+   * `StructureParseResult`, left opaque because this host only checks for it.
    */
   export interface MeganeViewerProps {
     playing?: boolean;

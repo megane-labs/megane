@@ -21,7 +21,12 @@ vi.mock("@megane/hosts/progressiveFile", async (importOriginal) => {
   };
 });
 
-vi.mock("@megane/components/MeganeViewer", () => ({ MeganeViewer: vi.fn(() => null) }));
+const { MeganeViewer } = vi.hoisted(() => ({
+  MeganeViewer: vi.fn(
+    (_props: { onUploadStructure: (f: File, preParsed?: unknown) => void }) => null,
+  ),
+}));
+vi.mock("@megane/components/MeganeViewer", () => ({ MeganeViewer }));
 vi.mock("@megane/hooks/useMeganeLocal", () => ({ useMeganeLocal: () => local }));
 const { useTemplateData } = vi.hoisted(() => ({ useTemplateData: vi.fn() }));
 vi.mock("@megane/hooks/useTemplateData", () => ({ useTemplateData }));
@@ -151,6 +156,17 @@ describe("MeganeDocWidget standalone load path", () => {
     mount("data/1crn.pdb");
     await settledState();
     expect(useTemplateData).toHaveBeenCalledWith(local);
+  });
+
+  it("loads a file opened in the editor unless its node has parsed it", async () => {
+    mount("data/1crn.pdb");
+    await settledState();
+    const { onUploadStructure } = MeganeViewer.mock.lastCall![0];
+    const file = new File(["x"], "opened.xyz");
+    onUploadStructure(file, { snapshot: {} });
+    expect(loadFile).toHaveBeenCalledTimes(1); // the document's own
+    onUploadStructure(file);
+    expect(loadFile).toHaveBeenLastCalledWith(file);
   });
 
   it("loads a trajectory-only file through loadXtc", async () => {

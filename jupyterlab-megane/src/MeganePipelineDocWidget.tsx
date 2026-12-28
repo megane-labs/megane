@@ -98,8 +98,9 @@ function DocBody({
   }, [parseAndLoad]);
 
   const handleUploadStructure = useCallback(
-    (file: File) => {
-      void pipelineApi.getState().openFile(file, { mode: "merge" });
+    (file: File, preParsed?: unknown) => {
+      // A file the Load Structure node has parsed itself is on screen already.
+      if (!preParsed) void pipelineApi.getState().openFile(file, { mode: "merge" });
     },
     [pipelineApi],
   );

@@ -160,8 +160,9 @@ function DocBody({
   }, [parseAndLoad]);
 
   const handleUploadStructure = useCallback(
-    (file: File) => {
-      local.loadFile(file);
+    (file: File, preParsed?: unknown) => {
+      // A file the Load Structure node has parsed itself is on screen already.
+      if (!preParsed) local.loadFile(file);
     },
     [local],
   );
