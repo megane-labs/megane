@@ -7,7 +7,7 @@ import type {
   PeriodicImageMap,
 } from "../types";
 import type { DistanceBonds } from "../../parsers/inferBondsJS";
-import { bondSearch, findBonds, type DistanceBondParams } from "../distanceBonds";
+import { bondSearch, findBonds, rememberBonds, type DistanceBondParams } from "../distanceBonds";
 import { invert3x3 } from "./mathUtils";
 import { positionsWithPeriodicImages } from "../../logic/periodicImages";
 import { collectDisplaySites, displaySiteKey, type DisplaySite } from "./displaySites";
@@ -66,22 +66,25 @@ interface PlacedAtoms {
 }
 
 /**
- * Bonds between atoms by distance, without moving any of them. Several periodic
- * images of one atom within reach of another are separate bonds.
+ * The topology of a structure's bonds by distance, without moving any atom.
+ * Several periodic images of one atom within reach of another are separate
+ * bonds. They are kept with the structure's positions, so that running the
+ * pipeline for a change to another node does not search again.
  */
-function findDistanceBonds(atoms: PlacedAtoms, params?: DistanceBondParams): DistanceBonds {
-  return findBonds(atoms.positions, bondSearch(atoms, params));
-}
-
-/** The topology of a structure's bonds by distance. */
 function inferDistancePeriodicTopology(
   atoms: PlacedAtoms,
   params: DistanceBondParams,
 ): PeriodicBondTopologyData {
-  const { pairs, shifts } = findDistanceBonds(atoms, params);
+  const search = bondSearch(atoms, params);
+  const bonds = findBonds(atoms.positions, search);
+  rememberBonds(atoms.positions, search, bonds);
+  const { pairs, shifts } = bonds;
   const targetLatticeShifts = new Int32Array((pairs.length / 2) * 3);
   if (shifts) targetLatticeShifts.set(shifts);
-  return { bondIndices: pairs, targetLatticeShifts, bondOrders: null };
+  // A new view of the kept array each time. A viewer paused on a trajectory frame
+  // shows that frame's bonds and loads the structure's again when it is handed an
+  // array it has not seen (`applyBondSettings`).
+  return { bondIndices: pairs.subarray(), targetLatticeShifts, bondOrders: null };
 }
 
 /** Bonds and the repeat of its second atom each goes to; no shifts if all stay in the cell. */
@@ -250,7 +253,7 @@ export function computeFrameDistanceBonds(
   params?: DistanceBondParams,
 ): PbcBondResult {
   const atoms: PlacedAtoms = { positions: framePositions, elements, nAtoms, box };
-  const { pairs, shifts } = findDistanceBonds(atoms, params);
+  const { pairs, shifts } = findBonds(framePositions, bondSearch(atoms, params));
   return renderPeriodicTopology(atoms, {
     bondIndices: pairs,
     targetLatticeShifts: shifts,

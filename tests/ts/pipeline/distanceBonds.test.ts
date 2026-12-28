@@ -152,7 +152,7 @@ describe("packBonds", () => {
   });
 });
 
-describe("the Add Bond executor with bonds from a worker", () => {
+describe("the Add Bond executor", () => {
   function particle(source: Snapshot): ParticleData {
     return {
       type: "particle",
@@ -164,14 +164,26 @@ describe("the Add Bond executor with bonds from a worker", () => {
     } as unknown as ParticleData;
   }
 
-  function addBond(source: Snapshot): BondData {
-    const params: AddBondParams = { type: "add_bond", bondSource: "distance" };
-    return executeAddBond(params, new Map([["particle", [particle(source)]]])).get(
-      "bond",
-    ) as BondData;
+  function structure({ positions, search }: ReturnType<typeof atoms>): Snapshot {
+    return {
+      ...search,
+      positions,
+      nBonds: 0,
+      nFileBonds: 0,
+      bonds: new Uint32Array(0),
+      bondOrders: null,
+      boxOrigin: null,
+    } as unknown as Snapshot;
   }
 
-  it("draws a frame's bonds the same, searched here or there", () => {
+  function addBond(source: Snapshot, params: Partial<AddBondParams> = {}): BondData {
+    return executeAddBond(
+      { type: "add_bond", bondSource: "distance", ...params },
+      new Map([["particle", [particle(source)]]]),
+    ).get("bond") as BondData;
+  }
+
+  it("draws a frame's bonds the same if a worker searched them", () => {
     const { positions, search } = atoms();
     const { elements, nAtoms, box } = search;
     const drawn = computeFrameDistanceBonds(positions, elements, nAtoms, box);
@@ -187,17 +199,9 @@ describe("the Add Bond executor with bonds from a worker", () => {
     }
   });
 
-  it("gives a structure the same topology", () => {
+  it("gives a structure the same topology if a worker searched its bonds", () => {
     const { positions, search } = atoms();
-    const snapshot = {
-      ...search,
-      positions,
-      nBonds: 0,
-      nFileBonds: 0,
-      bonds: new Uint32Array(0),
-      bondOrders: null,
-      boxOrigin: null,
-    } as unknown as Snapshot;
+    const snapshot = structure({ positions, search });
     const here = addBond(snapshot);
     expect(here.periodicTopology!.targetLatticeShifts).toEqual(new Int32Array([0, 0, 0, -1, 0, 0]));
 
@@ -209,5 +213,24 @@ describe("the Add Bond executor with bonds from a worker", () => {
       expect(infer).not.toHaveBeenCalled();
       infer.mockRestore();
     }
+  });
+
+  it("searches a structure's bonds once for all runs of the pipeline", () => {
+    const snapshot = structure(atoms());
+    const infer = vi.spyOn(kernel, "inferDistanceBonds");
+    const first = addBond(snapshot);
+    // The next run gets the structure from the node before it, with other labels say.
+    expect(addBond({ ...snapshot })).toEqual(first);
+    expect(infer).toHaveBeenCalledTimes(1);
+    // Another criterion is another search.
+    expect(addBond(snapshot, { bondScale: 0.5 })).toBeUndefined();
+    expect(addBond(snapshot)).toEqual(first);
+    expect(infer).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps nothing with a frame, which is shown once", () => {
+    const { positions, search } = atoms();
+    computeFrameDistanceBonds(positions, search.elements, search.nAtoms, search.box);
+    expect(rememberedBytes(positions)).toBe(0);
   });
 });

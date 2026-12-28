@@ -6,7 +6,9 @@
  * that has just read some positions does it right there and hands the bonds over
  * with them (`rememberBonds`). The executor asks for the bonds of the positions
  * it was given (`findBonds`) and need not know who found them: a search nobody
- * has done, or only with other settings, runs on the spot.
+ * has done, or only with other settings, runs on the spot. It keeps what it
+ * found for a structure, whose bonds every run of the pipeline asks for, but
+ * not for a frame, which is one of many and shown once.
  */
 
 import {
@@ -101,10 +103,10 @@ export function bondBuffers(bonds: DistanceBonds | undefined): Transferable[] {
   return [bonds?.pairs, bonds?.shifts].flatMap((array) => (array ? [array.buffer] : []));
 }
 
-/** The bonds a worker found, held as long as the positions they are for. */
+/** Bonds already found, held as long as the positions they are for. */
 const remembered = new WeakMap<Float32Array, { search: BondSearch; bonds: DistanceBonds }>();
 
-/** Keep the bonds `searchBonds(positions, search)` found elsewhere. */
+/** Keep the bonds `searchBonds(positions, search)` found, here or in a worker. */
 export function rememberBonds(
   positions: Float32Array,
   search: BondSearch,
