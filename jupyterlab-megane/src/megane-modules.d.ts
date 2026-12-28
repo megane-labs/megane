@@ -97,7 +97,6 @@ declare module "@megane/hosts/progressiveFile" {
     tail: Uint8Array;
     file: Promise<File>;
   }
-  export function shouldDeliverProgressively(size: number): boolean;
 }
 
 declare module "@megane/hooks/useTemplateData" {

@@ -94,10 +94,10 @@ async function readRange(
 }
 
 /**
- * Read a file from the Jupyter server the way the VS Code extension host
- * delivers one: a file larger than its head + tail ({@link progressivePiecesFor})
- * comes as those first and last bytes (two HTTP range requests), then the
- * middle (a third), so the viewer can draw frame 0 of an ASE `.traj` or a
+ * Read a file from the Jupyter server, a large one in pieces: a file larger
+ * than its head + tail ({@link progressivePiecesFor}) comes as those first and
+ * last bytes (two HTTP range requests), then the middle (a third), so the
+ * viewer can draw frame 0 of an ASE `.traj` or a
  * multi-frame XYZ / PDB while the rest is still on its way. Over a remote
  * server that is the difference between waiting for the whole file and
  * waiting for a few megabytes of it.

@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, afterAll, beforeEach, afterEach, vi } from "vitest";
 import { webcrypto } from "crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 interface FakeProvider {
   openCustomDocument: (
@@ -246,14 +247,14 @@ import {
   handOffForeignPrefixFile,
   readFileHead,
   PIPELINE_COMPANION_FILE_PARAMS,
-  readPipelineCompanions,
-  toArrayBuffer,
-  documentMessages,
-  PROGRESSIVE_HEAD_BYTES,
-  PROGRESSIVE_TAIL_BYTES,
+  openPipelineCompanions,
 } from "../../../vscode-megane/src/extension";
+import { INLINE_BYTES } from "../../../vscode-megane/src/hostFiles";
 import { COMPANION_FILE_PARAMS } from "../../../src/pipeline/companionFiles";
-import * as progressiveFile from "../../../src/hosts/progressiveFile";
+
+/** For the tests of files that are really on disk. */
+const dir = mkdtempSync(join(tmpdir(), "megane-extension-"));
+afterAll(() => rmSync(dir, { recursive: true }));
 
 const VscodeUri = (vscode as unknown as { Uri: { file: (p: string) => FakeUri } }).Uri;
 
@@ -274,7 +275,7 @@ function makeWebviewPanel(): {
   fireViewStateChange: (active: boolean) => void;
 } {
   let onMessage: ((m: unknown) => void) | undefined;
-  let onDispose: (() => void) | undefined;
+  const onDispose: (() => void)[] = [];
   let onViewStateChange: ((e: { webviewPanel: FakeWebviewPanel }) => void) | undefined;
   const webview: FakeWebview = {
     options: undefined,
@@ -291,7 +292,7 @@ function makeWebviewPanel(): {
     webview,
     active: true,
     onDidDispose: vi.fn((handler: () => void) => {
-      onDispose = handler;
+      onDispose.push(handler);
       return { dispose: vi.fn() };
     }),
     onDidChangeViewState: vi.fn((handler: (e: { webviewPanel: FakeWebviewPanel }) => void) => {
@@ -306,8 +307,8 @@ function makeWebviewPanel(): {
       onMessage(msg);
     },
     fireDispose: () => {
-      if (!onDispose) throw new Error("onDidDispose not registered");
-      onDispose();
+      if (onDispose.length === 0) throw new Error("onDidDispose not registered");
+      for (const handler of onDispose) handler();
     },
     fireViewStateChange: (active: boolean) => {
       if (!onViewStateChange) throw new Error("onDidChangeViewState not registered");
@@ -423,48 +424,47 @@ describe("MeganeEditorProvider — structureViewer", () => {
     expect(options.localResourceRoots[0].path).toBe("/ext/media");
   });
 
-  it("posts a large document as head + tail first, then the middle, in that order", async () => {
+  it("announces a large document and gives its bytes on request until the tab closes", async () => {
     const provider = getProvider("megane.structureViewer");
-    const size = PROGRESSIVE_HEAD_BYTES + PROGRESSIVE_TAIL_BYTES + 5;
-    const data = new Uint8Array(size);
-    data[0] = 11; // head
-    data[PROGRESSIVE_HEAD_BYTES] = 22; // middle
-    data[size - 1] = 33; // tail
-    mockState.readFile.mockResolvedValueOnce(data);
-
-    const doc = { uri: VscodeUri.file("/work/big.traj"), dispose: vi.fn() };
-    const { panel, fireMessage } = makeWebviewPanel();
-    await provider.resolveCustomEditor(doc, panel, {});
+    const document = join(dir, "run.traj");
+    writeFileSync(document, new Uint8Array(INLINE_BYTES).fill(7));
+    const { panel, fireMessage, fireDispose } = makeWebviewPanel();
+    const { postMessage } = panel.webview;
+    await provider.resolveCustomEditor(
+      { uri: VscodeUri.file(document), dispose: vi.fn() },
+      panel,
+      {},
+    );
     fireMessage({ type: "ready" });
+    expect(postMessage.mock.calls).toEqual([
+      [
+        {
+          type: "loadFile",
+          filename: "run.traj",
+          fileId: 1,
+          size: INLINE_BYTES,
+          topBytes: null,
+          topFilename: null,
+        },
+      ],
+    ]);
+    expect(mockState.readFile).not.toHaveBeenCalled();
 
-    const [first, second] = panel.webview.postMessage.mock.calls.map((c) => c[0]) as [
-      { type: string; size: number; headBytes: ArrayBuffer; tailBytes: ArrayBuffer },
-      { type: string; middleBytes: ArrayBuffer },
-    ];
-    expect(first.type).toBe("loadFile");
-    expect(first).not.toHaveProperty("contentBytes");
-    expect(first.size).toBe(size);
-    expect(first.headBytes.byteLength).toBe(PROGRESSIVE_HEAD_BYTES);
-    expect(new Uint8Array(first.headBytes)[0]).toBe(11);
-    expect(first.tailBytes.byteLength).toBe(PROGRESSIVE_TAIL_BYTES);
-    expect(new Uint8Array(first.tailBytes)[PROGRESSIVE_TAIL_BYTES - 1]).toBe(33);
-    expect(second.type).toBe("loadFileRest");
-    expect(second.middleBytes.byteLength).toBe(5);
-    expect(new Uint8Array(second.middleBytes)[0]).toBe(22);
-  });
+    const range = { type: "readFileRange", fileId: 1, start: 2, end: 5 };
+    fireMessage({ ...range, requestId: 8 });
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(2));
+    const { bytes, ...reply } = postMessage.mock.calls[1][0] as { bytes: ArrayBuffer };
+    expect(reply).toEqual({ type: "hostFileReply", requestId: 8 });
+    expect(Array.from(new Uint8Array(bytes))).toEqual([7, 7, 7]);
 
-  it("documentMessages splits only files larger than head + tail, with sizes pinned to the webview's", () => {
-    // The webview reassembles with src/hosts/progressiveFile.ts: same sizes.
-    expect(PROGRESSIVE_HEAD_BYTES).toBe(progressiveFile.PROGRESSIVE_HEAD_BYTES);
-    expect(PROGRESSIVE_TAIL_BYTES).toBe(progressiveFile.PROGRESSIVE_TAIL_BYTES);
-    const edge = new Uint8Array(PROGRESSIVE_HEAD_BYTES + PROGRESSIVE_TAIL_BYTES);
-    const one = documentMessages(edge, "a.xyz", null, null);
-    expect(one).toHaveLength(1);
-    expect(one[0]).toMatchObject({ type: "loadFile", filename: "a.xyz" });
-    expect(progressiveFile.shouldDeliverProgressively(edge.byteLength)).toBe(false);
-    const big = new Uint8Array(edge.byteLength + 1);
-    expect(documentMessages(big, "a.xyz", null, null)).toHaveLength(2);
-    expect(progressiveFile.shouldDeliverProgressively(big.byteLength)).toBe(true);
+    fireDispose();
+    fireMessage({ ...range, requestId: 9 });
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(3));
+    expect(postMessage.mock.calls[2][0]).toEqual({
+      type: "hostFileReply",
+      requestId: 9,
+      error: "this file is not open in this tab",
+    });
   });
 
   it("posts loadFile payload (file bytes as ArrayBuffer + filename, no wasm bytes) when the webview signals ready", async () => {
@@ -1118,7 +1118,7 @@ describe("MeganePipelineEditorProvider — pipelineViewer", () => {
       nodeId: string;
       nodeType: string;
       filename: string;
-      content: ArrayBuffer;
+      contentBytes: ArrayBuffer;
     }>;
     wasmBytes?: unknown;
   };
@@ -1167,8 +1167,45 @@ describe("MeganePipelineEditorProvider — pipelineViewer", () => {
     ]);
     expect(mockState.readFile.mock.calls[1][0].fsPath).toBe("/work/struct.pdb");
     expect(mockState.readFile.mock.calls[2][0].fsPath).toBe("/work/traj.xtc");
-    expect(new TextDecoder().decode(payload.companionFiles[0].content)).toBe("ATOM 1");
-    expect(new Uint8Array(payload.companionFiles[1].content)).toEqual(new Uint8Array([9, 8, 7]));
+    expect(new TextDecoder().decode(payload.companionFiles[0].contentBytes)).toBe("ATOM 1");
+    expect(new Uint8Array(payload.companionFiles[1].contentBytes)).toEqual(
+      new Uint8Array([9, 8, 7]),
+    );
+  });
+
+  it("sends a structure with its bytes and only announces its trajectory", async () => {
+    const [structure, trajectory] = [join(dir, "w.gro"), join(dir, "w.xtc")];
+    writeFileSync(structure, "GRO");
+    writeFileSync(trajectory, "XTC frames");
+    const nodes = [
+      { id: "s", type: "load_structure", fileName: "w.gro" },
+      { id: "t", type: "load_trajectory", fileName: "w.xtc" },
+    ];
+    mockState.readFile
+      .mockResolvedValueOnce(pipelineBytes({ version: 3, nodes, edges: [] }))
+      .mockResolvedValueOnce(new Uint8Array([71, 82, 79]));
+    const { panel, fireMessage, fireDispose } = makeWebviewPanel();
+    const { postMessage } = panel.webview;
+    const doc = { uri: VscodeUri.file(join(dir, "w.megane.json")), dispose: vi.fn() };
+    await getProvider("megane.pipelineViewer").resolveCustomEditor(doc, panel, {});
+    fireMessage({ type: "ready" });
+    const payload = postMessage.mock.calls[0][0] as CompanionPayload;
+    expect(payload.companionFiles).toEqual([
+      {
+        nodeId: "s",
+        nodeType: "load_structure",
+        filename: "w.gro",
+        contentBytes: expect.any(ArrayBuffer),
+      },
+      { nodeId: "t", nodeType: "load_trajectory", filename: "w.xtc", fileId: 1, size: 10 },
+    ]);
+    expect(mockState.readFile.mock.calls[1][0].fsPath).toBe(structure);
+
+    fireMessage({ type: "readFileRange", requestId: 0, fileId: 1, start: 4, end: 10 });
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledTimes(2));
+    const { bytes } = postMessage.mock.calls[1][0] as { bytes: ArrayBuffer };
+    expect(new TextDecoder().decode(new Uint8Array(bytes))).toBe("frames");
+    fireDispose();
   });
 
   it("sends a binary load_structure companion (ASE .traj) as untouched bytes, not decoded text", async () => {
@@ -1185,8 +1222,8 @@ describe("MeganePipelineEditorProvider — pipelineViewer", () => {
     );
     expect(payload.companionFiles).toHaveLength(1);
     expect(payload.companionFiles[0].filename).toBe("water.traj");
-    expect(payload.companionFiles[0].content).toBeInstanceOf(ArrayBuffer);
-    expect(new Uint8Array(payload.companionFiles[0].content)).toEqual(traj);
+    expect(payload.companionFiles[0].contentBytes).toBeInstanceOf(ArrayBuffer);
+    expect(new Uint8Array(payload.companionFiles[0].contentBytes)).toEqual(traj);
     expect(mockState.readFile.mock.calls[1][0].fsPath).toBe("/work/data/water.traj");
   });
 
@@ -1210,7 +1247,7 @@ describe("MeganePipelineEditorProvider — pipelineViewer", () => {
       ["ab", "add_bond", "f.top"],
     ]);
     payload.companionFiles.forEach((c, i) => {
-      expect(new Uint8Array(c.content)).toEqual(new Uint8Array([i]));
+      expect(new Uint8Array(c.contentBytes)).toEqual(new Uint8Array([i]));
     });
   });
 
@@ -1249,7 +1286,7 @@ describe("MeganePipelineEditorProvider — pipelineViewer", () => {
     await vi.waitFor(() => expect(panel.webview.postMessage).toHaveBeenCalledTimes(2));
     expect(mockState.readFile).toHaveBeenCalledTimes(4);
     const contents = panel.webview.postMessage.mock.calls.map((c) =>
-      Array.from(new Uint8Array((c[0] as CompanionPayload).companionFiles[0].content)),
+      Array.from(new Uint8Array((c[0] as CompanionPayload).companionFiles[0].contentBytes)),
     );
     expect(contents).toEqual([[1], [2]]);
   });
@@ -1383,55 +1420,33 @@ describe("pipeline companion helpers", () => {
     expect(PIPELINE_COMPANION_FILE_PARAMS).toEqual(COMPANION_FILE_PARAMS);
   });
 
-  it("toArrayBuffer returns the backing buffer when the view covers all of it", () => {
-    const data = new Uint8Array([1, 2, 3]);
-    expect(toArrayBuffer(data)).toBe(data.buffer);
-  });
-
-  it("toArrayBuffer copies out only the viewed bytes of a pooled buffer", () => {
-    const pool = new Uint8Array([0, 0, 7, 8, 9, 0]);
-    const view = pool.subarray(2, 5);
-    const out = toArrayBuffer(view);
-    expect(out).not.toBe(pool.buffer);
-    expect(new Uint8Array(out)).toEqual(new Uint8Array([7, 8, 9]));
-  });
-
-  it("readPipelineCompanions defaults to the workspace filesystem", async () => {
-    mockState.readFile.mockResolvedValueOnce(new Uint8Array([5]));
-    const out = await readPipelineCompanions(
-      {
-        version: 3,
-        nodes: [{ id: "s", type: "load_structure", fileName: "x.traj" }],
-        edges: [],
-      },
-      "/w",
-    );
-    expect(out).toHaveLength(1);
-    expect(mockState.readFile.mock.calls[0][0].fsPath).toBe("/w/x.traj");
-  });
-
-  it("readPipelineCompanions accepts an injected reader", async () => {
-    const reader = vi.fn(async () => new Uint8Array([1, 2]));
-    const out = await readPipelineCompanions(
+  it("openPipelineCompanions asks for the bytes of structures only", async () => {
+    const open = vi.fn(async (uri: { fsPath: string }) => ({
+      filename: uri.fsPath.slice("/w/".length),
+      fileId: open.mock.calls.length,
+      size: 100,
+    }));
+    const out = await openPipelineCompanions(
       {
         version: 3,
         nodes: [
+          { id: "s", type: "load_structure", fileName: "x.traj" },
           { id: "g", type: "load_volumetric", fileName: "grid.cube" },
           { id: "x", type: "viewport" },
         ],
         edges: [],
       },
       "/w",
-      reader,
+      { open },
     );
-    expect(reader).toHaveBeenCalledTimes(1);
+    const calls = open.mock.calls as unknown as [{ fsPath: string }, number][];
+    expect(calls.map(([uri, inlineBelow]) => [uri.fsPath, inlineBelow])).toEqual([
+      ["/w/x.traj", INLINE_BYTES],
+      ["/w/grid.cube", 0],
+    ]);
     expect(out).toEqual([
-      {
-        nodeId: "g",
-        nodeType: "load_volumetric",
-        filename: "grid.cube",
-        content: expect.any(ArrayBuffer),
-      },
+      { nodeId: "s", nodeType: "load_structure", filename: "x.traj", fileId: 1, size: 100 },
+      { nodeId: "g", nodeType: "load_volumetric", filename: "grid.cube", fileId: 2, size: 100 },
     ]);
   });
 });
@@ -2084,13 +2099,15 @@ describe("Open from remote (pickFile)", () => {
   it("shows the open dialog beside the document and posts the file back", async () => {
     const picked = VscodeUri.file("/work/run/traj.xtc");
     mockState.showOpenDialog.mockResolvedValueOnce([picked]);
-    mockState.readFile.mockResolvedValueOnce(new Uint8Array([9, 8, 7]));
+    const file = { filename: "traj.xtc", fileId: 4, size: 100 };
+    const files = { open: vi.fn(async () => file) };
     const webview = { postMessage: vi.fn() };
 
     await handlePickFileMessage(
       { id: 3, kind: "trajectory", extensions: [".xtc", ".dcd"] },
       VscodeUri.file("/work/sample.pdb") as never,
       webview as never,
+      files,
     );
 
     const options = mockState.showOpenDialog.mock.calls[0][0] as {
@@ -2101,21 +2118,17 @@ describe("Open from remote (pickFile)", () => {
     expect(options.canSelectMany).toBe(false);
     expect(options.defaultUri.path).toBe("/work/sample.pdb/..");
     expect(options.filters).toEqual({ "Trajectory files": ["xtc", "dcd"], "All files": ["*"] });
-    expect(mockState.readFile).toHaveBeenCalledWith(picked);
-    const reply = webview.postMessage.mock.calls[0][0] as {
-      type: string;
-      id: number;
-      filename: string;
-      contentBytes: ArrayBuffer;
-    };
-    expect(reply).toMatchObject({ type: "pickFileResult", id: 3, filename: "traj.xtc" });
-    expect(Array.from(new Uint8Array(reply.contentBytes))).toEqual([9, 8, 7]);
+    expect(files.open).toHaveBeenCalledWith(picked);
+    expect(webview.postMessage.mock.calls).toEqual([[{ type: "pickFileResult", id: 3, file }]]);
   });
 
   it("answers a cancelled dialog with no file", async () => {
     mockState.showOpenDialog.mockResolvedValueOnce(undefined);
     const webview = { postMessage: vi.fn() };
-    await handlePickFileMessage({ id: 1 }, VscodeUri.file("/w/a.pdb") as never, webview as never);
+    const files = { open: vi.fn() };
+    const uri = VscodeUri.file("/w/a.pdb") as never;
+    await handlePickFileMessage({ id: 1 }, uri, webview as never, files);
+    expect(files.open).not.toHaveBeenCalled();
     const options = mockState.showOpenDialog.mock.calls[0][0] as {
       filters: Record<string, string[]>;
     };
@@ -2125,12 +2138,13 @@ describe("Open from remote (pickFile)", () => {
 
   it("reports a read failure", async () => {
     mockState.showOpenDialog.mockResolvedValueOnce([VscodeUri.file("/w/b.pdb")]);
-    mockState.readFile.mockRejectedValueOnce(new Error("EACCES"));
+    const files = { open: vi.fn().mockRejectedValueOnce(new Error("EACCES")) };
     const webview = { postMessage: vi.fn() };
     await handlePickFileMessage(
       { id: 2, kind: "structure", extensions: [".pdb"] },
       VscodeUri.file("/w/a.pdb") as never,
       webview as never,
+      files,
     );
     expect(webview.postMessage).toHaveBeenCalledWith({
       type: "pickFileResult",
@@ -2142,7 +2156,8 @@ describe("Open from remote (pickFile)", () => {
   it("reports a non-Error failure as text", async () => {
     mockState.showOpenDialog.mockRejectedValueOnce("boom");
     const webview = { postMessage: vi.fn() };
-    await handlePickFileMessage({ id: 5 }, VscodeUri.file("/w/a.pdb") as never, webview as never);
+    const uri = VscodeUri.file("/w/a.pdb") as never;
+    await handlePickFileMessage({ id: 5 }, uri, webview as never, { open: vi.fn() });
     expect(webview.postMessage).toHaveBeenCalledWith({
       type: "pickFileResult",
       id: 5,

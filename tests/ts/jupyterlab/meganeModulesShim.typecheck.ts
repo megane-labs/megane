@@ -92,12 +92,6 @@ export type MeganeModulesShimChecks = [
   // Helpers the DocWidgets call to read and parse a document fast.
   Assert<Equal<typeof shimDecodeBase64, typeof realDecodeBase64>>,
   Assert<Equal<shimProgressive.ProgressiveFile, realProgressive.ProgressiveFile>>,
-  Assert<
-    Equal<
-      typeof shimProgressive.shouldDeliverProgressively,
-      typeof realProgressive.shouldDeliverProgressively
-    >
-  >,
   Assert<Equal<typeof shimFileFromBytes, typeof realFileFromBytes>>,
   Assert<Equal<typeof shimPrewarm, typeof realPrewarm>>,
   Assert<Equal<typeof shimPerfMark, typeof realPerfMark>>,

@@ -2,7 +2,9 @@
  * VSCode webview entry point for megane.
  *
  * The extension host posts either a single structure file or a pipeline
- * (.megane.json + companion files) into the webview. Both flows are funneled
+ * (.megane.json + companion files) into the webview. A large file is only
+ * announced: its bytes stay with the extension host, and the parsers ask for
+ * the parts they read (`src/hosts/hostFiles.ts`). Both flows are funneled
  * through the canonical `usePipelineStore.openFile` ingestion path so the
  * pipeline graph stays in sync with whatever was opened — exactly the same
  * contract the webapp drag-drop and the JupyterLab DocWidget use.
@@ -20,10 +22,6 @@ import { useTemplateData } from "../../src/hooks/useTemplateData";
 import { usePipelineStore } from "../../src/pipeline/store";
 import { usePlaybackStore } from "../../src/stores/usePlaybackStore";
 import type { SerializedPipeline } from "../../src/pipeline/types";
-import {
-  companionFilesFromPayload,
-  type CompanionFilePayload,
-} from "../../src/pipeline/companionFiles";
 import type { MeganeCameraState } from "../../src/renderer/MoleculeRenderer";
 import type { SelectionState, Measurement } from "../../src/types";
 import { useTour } from "../../src/tour/useTour";
@@ -32,8 +30,8 @@ import { ErrorBoundary } from "../../src/components/ErrorBoundary";
 import { setRemoteFileSource } from "../../src/remote/fileSource";
 import { createMessageFileSource } from "../../src/remote/messageFiles";
 import { classifyStandaloneFile } from "../../src/hosts/classifyStandaloneFile";
+import { createHostFiles, type HostFilePayload } from "../../src/hosts/hostFiles";
 import { fileFromBytes } from "../../src/parsers/fileBytes";
-import { receiveProgressiveFile } from "../../src/hosts/progressiveFile";
 import { perfMark } from "../../src/perf";
 import { prewarmParseWorker } from "../../src/parsers/structure";
 import "../../src/styles/megane.css";
@@ -45,11 +43,16 @@ prewarmParseWorker();
 // Acquire VS Code API
 const vscode = acquireVsCodeApi();
 
+// Reads the files the extension host keeps for this tab.
+const hostFiles = createHostFiles((request) => vscode.postMessage(request));
+
 // Under VS Code Remote / code-server the webview's own file dialog shows the
 // user's computer, not the workspace's machine; the extension host flags that
 // and answers "Open from remote..." with VS Code's open dialog instead.
 if ((globalThis as { __MEGANE_REMOTE_FILES__?: boolean }).__MEGANE_REMOTE_FILES__) {
-  setRemoteFileSource(createMessageFileSource((message) => vscode.postMessage(message)));
+  setRemoteFileSource(
+    createMessageFileSource((message) => vscode.postMessage(message), hostFiles.open),
+  );
 }
 
 // Route blob downloads through the extension host. A synthetic `<a download>`
@@ -92,17 +95,14 @@ function App() {
   }, []);
 
   useEffect(() => {
-    // Completes a large document whose head and tail came first (loadFile).
-    let deliverMiddle: ((middle: Uint8Array) => void) | null = null;
     const handler = (event: MessageEvent) => {
       const message = event.data;
+      if (hostFiles.receive(message)) return;
 
       if (message.type === "loadFile") {
         perfMark("megane:open:start");
-        const { filename, topBytes, topFilename } = message;
-        // Bytes arrive as ArrayBuffers (structured clone): all of them in
-        // `contentBytes`, or for a large file the head and tail here and the
-        // middle in a following `loadFileRest` (src/hosts/progressiveFile.ts).
+        const file = hostFiles.open(message as HostFilePayload);
+        const { topBytes, topFilename } = message;
         // The WASM URL is provided by the HTML (window.__MEGANE_WASM_URL__).
         const topFile: File | undefined =
           topBytes && topFilename
@@ -113,32 +113,15 @@ function App() {
         // first; the shared classifier (also used by the JupyterLab DocWidget)
         // decides which, and words the actionable error. The user recovers via
         // the always-mounted pipeline editor.
-        const classification = classifyStandaloneFile(filename);
+        const classification = classifyStandaloneFile(file.name);
         if (classification.errorMessage) {
           setError(classification.errorMessage);
           return;
         }
-        let loadPromise: Promise<void>;
-        if (message.headBytes) {
-          const received = receiveProgressiveFile(
-            filename,
-            message.size as number,
-            new Uint8Array(message.headBytes as ArrayBuffer),
-            new Uint8Array(message.tailBytes as ArrayBuffer),
-            fileFromBytes,
-          );
-          deliverMiddle = received.deliverMiddle;
-          loadPromise =
-            classification.kind === "trajectory-only"
-              ? received.file.file.then((file) => local.loadXtc(file))
-              : local.loadFileProgressive(received.file, topFile);
-        } else {
-          const file = fileFromBytes(new Uint8Array(message.contentBytes as ArrayBuffer), filename);
-          loadPromise =
-            classification.kind === "trajectory-only"
-              ? local.loadXtc(file)
-              : local.loadFile(file, topFile);
-        }
+        const loadPromise =
+          classification.kind === "trajectory-only"
+            ? local.loadXtc(file)
+            : local.loadFile(file, topFile);
         loadPromise
           .then(() => {
             perfMark("megane:open:loaded");
@@ -150,13 +133,6 @@ function App() {
             const hint = classification.loadFailureHint ? ` ${classification.loadFailureHint}` : "";
             setError(`Failed to load file: ${base}${hint}`);
           });
-        return;
-      }
-
-      if (message.type === "loadFileRest") {
-        perfMark("megane:open:rest");
-        deliverMiddle?.(new Uint8Array(message.middleBytes as ArrayBuffer));
-        deliverMiddle = null;
         return;
       }
 
@@ -173,16 +149,18 @@ function App() {
       if (message.type === "loadPipeline") {
         const { pipeline, companionFiles } = message as {
           pipeline: SerializedPipeline;
-          companionFiles: CompanionFilePayload[];
+          companionFiles: (HostFilePayload & { nodeType: string })[];
         };
         // The WASM URL is provided by the HTML (window.__MEGANE_WASM_URL__).
 
         perfMark("megane:open:start");
+        // Show the structure as soon as it is parsed; its trajectory may still
+        // be loading.
+        const stopWaiting = usePipelineStore.subscribe((state) => {
+          if (Object.keys(state.nodeSnapshots).length > 0) setLoaded(true);
+        });
         (async () => {
-          // Companions arrive as raw bytes (ArrayBuffers, structured clone) so
-          // binary formats such as ASE .traj survive; the shared parsers pick
-          // text() or arrayBuffer() by extension.
-          const companions = companionFilesFromPayload(companionFiles);
+          const companions = companionFiles.map((payload) => hostFiles.open(payload));
 
           // Re-stringify the pipeline payload into a File so the canonical
           // openFile entry point sees the same .megane.json contract that
@@ -203,14 +181,16 @@ function App() {
             await local.loadFile(companions[firstStructure]);
           }
           perfMark("megane:open:loaded");
-
-          setLoaded(true);
-        })().catch((err) => {
-          console.error("Failed to load pipeline:", err);
-          // Surface the viewer anyway so the user can recover via node file
-          // pickers rather than facing a permanent loading screen.
-          setLoaded(true);
-        });
+        })()
+          .catch((err) => {
+            console.error("Failed to load pipeline:", err);
+          })
+          .finally(() => {
+            stopWaiting();
+            // Also after a failure, so the user can recover via node file
+            // pickers rather than facing a permanent loading screen.
+            setLoaded(true);
+          });
       }
     };
 

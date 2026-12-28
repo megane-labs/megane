@@ -337,7 +337,7 @@ the same PR. The full per-host registration checklist lives in the
 | **Picking / selection** | `src/renderer/Picking.ts` (screen-space helpers), `src/renderer/SelectionController.ts` (picking against the live view, selection overlays) |
 | **Element data** | `src/constants.ts` (colors, vdW radii for display, covalent radii and metals for bond inference) |
 | **Color schemes** | `src/colorSchemes.ts` (by element/residue/chain/B-factor/property, illustrative) |
-| **File parsing (TS side)** | `src/parsers/` (`structure.ts` facade, `parseCore.ts` WASM dispatch, `parse.worker.ts`, `fileNames.ts`) |
+| **File parsing (TS side)** | `src/parsers/` (`structure.ts` facade, `parseCore.ts` WASM dispatch, `parse.worker.ts`, `frameIndex.ts` finding a file's frames, `fileBytes.ts` files whose bytes a host holds, `fileNames.ts`) |
 | **WASM parsers** | `crates/megane-core/`, `crates/megane-wasm/` |
 | **Python bindings** | `crates/megane-python/`, `python/megane/` |
 | **Pipeline store** | `src/pipeline/store.ts` (Zustand) |

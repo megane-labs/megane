@@ -4,10 +4,13 @@
  * An XTC, a LAMMPS dump, a multi-frame XYZ and a multi-model PDB do not say
  * where their frames start: the file has to be read through once. The result
  * is plain data, so that pass can run where the file is while the frames are
- * decoded somewhere else. `parseCore.ts` has the decoding half.
+ * decoded somewhere else: the parse worker scans a File the browser holds, and
+ * the VS Code extension host scans the file on its own disk and sends the
+ * index to the webview, which then fetches only the frames it shows.
+ * `parseCore.ts` has the decoding half.
  *
- * The WASM module is a parameter and nothing is imported, so a host can use
- * this module without the rest of the parsers.
+ * The WASM module is a parameter and nothing is imported, so the extension
+ * host bundles this module without the rest of the parsers.
  */
 
 /** Reads the bytes `[start, end)` of a file into a buffer the caller owns. */
