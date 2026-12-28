@@ -708,7 +708,7 @@ export class MoleculeRenderer {
       bondOrders,
     };
     this.snapshot = updated;
-    this.bondRenderer.loadSnapshot({ ...updated, positions });
+    this.bondRenderer.loadBonds({ ...updated, positions });
     if (this.bondScale !== 1.0) {
       this.bondRenderer.setScale(this.bondScale, updated);
     }
@@ -722,8 +722,8 @@ export class MoleculeRenderer {
    * `imageMap` says which atom and lattice shift each ghost copies, so
    * trajectory frames move the ghosts too (see `BondData.imageMap`).
    * `ghostSources` names the atom each ghost copies when there is no image
-   * map (`BondData.ghostSourceIndices`, `processPbcBonds`); either one lets
-   * a bond stub take the copied atom's current color.
+   * map (`BondData.ghostSourceIndices`); either one lets a bond stub take the
+   * copied atom's current color.
    */
   updateBondsExt(
     bonds: Uint32Array,
@@ -775,7 +775,7 @@ export class MoleculeRenderer {
       positions: pos,
       elements: elems,
     };
-    this.bondRenderer.loadSnapshot(extSnap);
+    this.bondRenderer.loadBonds(extSnap);
     if (this.bondScale !== 1.0) {
       this.bondRenderer.setScale(this.bondScale, this.snapshot);
     }

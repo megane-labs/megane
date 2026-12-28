@@ -95,8 +95,13 @@ export function resizeTypedArray<T extends Float32Array | Uint8Array | Uint8Clam
  */
 export function markInstancesDirty(attr: THREE.BufferAttribute, count: number): void {
   if (count <= 0) return;
+  // Three.js clears the ranges when it uploads them, so any still listed are
+  // waiting. Include them: a mesh that writes only what changed would never
+  // upload instances left out here.
+  let end = count * attr.itemSize;
+  for (const range of attr.updateRanges) end = Math.max(end, range.start + range.count);
   attr.clearUpdateRanges();
-  attr.addUpdateRange(0, count * attr.itemSize);
+  attr.addUpdateRange(0, end);
   attr.needsUpdate = true;
 }
 

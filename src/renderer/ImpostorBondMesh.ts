@@ -19,7 +19,6 @@ import {
   getRadius,
   BALL_STICK_ATOM_SCALE,
   BOND_RADIUS,
-  BOND_SINGLE,
   BOND_DOUBLE,
   BOND_TRIPLE,
   BOND_AROMATIC,
@@ -42,6 +41,13 @@ import {
 } from "./instanceCapacity";
 
 const TEX_MAX_WIDTH = 4096;
+
+/** Element colors as they are stored per instance: the four bytes of an RGBA8 color in one number. */
+const ELEMENT_COLORS = (() => {
+  const bytes = new Uint8ClampedArray(256 * COLOR_STRIDE);
+  for (let z = 0; z < 256; z++) writeColor(bytes, z, ...getColor(z));
+  return new Uint32Array(bytes.buffer);
+})();
 
 export class ImpostorBondMesh {
   readonly mesh: THREE.Mesh;
@@ -183,39 +189,42 @@ export class ImpostorBondMesh {
   }
 
   loadSnapshot(snapshot: Snapshot, colorCtx?: ColorContext): void {
+    this.loadBonds(snapshot);
+    const { elements } = snapshot;
+    if (!colorCtx) {
+      this.paint((atom) => ELEMENT_COLORS[elements[atom] ?? 0]);
+      return;
+    }
+    const bytes = new Uint8ClampedArray(COLOR_STRIDE);
+    const packed = new Uint32Array(bytes.buffer);
+    this.paint((atom) => {
+      writeColor(bytes, 0, ...getAtomColorForScheme(atom, snapshot, colorCtx));
+      return packed[0];
+    });
+  }
+
+  /**
+   * Load the bonds of `snapshot` and the positions they are drawn at, leaving
+   * their colors to the caller (`recomputeColorsFromAtomBuffer`).
+   *
+   * Distance bonds are loaded for every frame of a trajectory, and most of them
+   * are the same from one frame to the next, so this writes and uploads only
+   * what differs from the bonds loaded before.
+   */
+  loadBonds(snapshot: Snapshot): void {
     const { nAtoms, nBonds, positions, elements, bonds, bondOrders } = snapshot;
     this.nAtoms = nAtoms;
-
-    // Resize position texture
-    this.positionTexWidth = Math.min(nAtoms, TEX_MAX_WIDTH);
-    this.positionTexHeight = Math.max(1, Math.ceil(nAtoms / this.positionTexWidth));
-    this.positionTexData = new Float32Array(this.positionTexWidth * this.positionTexHeight * 4);
+    this.fitPositionTexture(nAtoms);
     this.copyPositionsToTexData(positions);
-    this.seedAtomRadiiFromElements(elements);
-
-    this.positionTex.dispose();
-    this.positionTex = new THREE.DataTexture(
-      this.positionTexData,
-      this.positionTexWidth,
-      this.positionTexHeight,
-      THREE.RGBAFormat,
-      THREE.FloatType,
-    );
-    this.positionTex.minFilter = THREE.NearestFilter;
-    this.positionTex.magFilter = THREE.NearestFilter;
-    this.positionTex.generateMipmaps = false;
+    this.seedAtomRadii(elements);
     this.positionTex.needsUpdate = true;
-    this.bondMaterial.uniforms.uPositionTex.value = this.positionTex;
-    this.bondMaterial.uniforms.uPositionTexWidth.value = this.positionTexWidth;
 
     // Count total visual instances
-    let totalInstances = 0;
-    for (let i = 0; i < nBonds; i++) {
-      const order = bondOrders ? bondOrders[i] : BOND_SINGLE;
-      if (order === BOND_DOUBLE) totalInstances += 2;
-      else if (order === BOND_TRIPLE) totalInstances += 3;
-      else if (order === BOND_AROMATIC) totalInstances += 2;
-      else totalInstances += 1;
+    let totalInstances = nBonds;
+    for (let i = 0; bondOrders && i < nBonds; i++) {
+      const order = bondOrders[i];
+      if (order === BOND_DOUBLE || order === BOND_AROMATIC) totalInstances += 1;
+      else if (order === BOND_TRIPLE) totalInstances += 2;
     }
 
     // Fit the buffers to the topology: grow when it does not fit, shrink when
@@ -223,98 +232,97 @@ export class ImpostorBondMesh {
     const capacity = nextInstanceCapacity(this.capacity, totalInstances);
     if (capacity !== null) this.resize(capacity);
 
-    let idx = 0;
+    // Existing GL buffers are re-uploaded in place. Recreating the
+    // InstancedBufferAttributes here would orphan the previous GL buffers
+    // (Three.js only frees them on the attribute's own dispose event), and
+    // when bondSource="distance" this runs every frame — that path exhausted
+    // GPU memory and triggered WebGL context loss.
+    if (bondOrders) this.writeBondsByOrder(bonds, bondOrders, nBonds);
+    else this.writeSingleBonds(bonds, nBonds);
+    this.geo.instanceCount = totalInstances;
 
+    // Reset per-bond override mode when loading new bonds
+    this.bondMaterial.uniforms.uUsePerBondOverrides.value = 0;
+    // Re-apply a persistent hide mask onto the freshly built topology.
+    this._compositeRadius();
+  }
+
+  /** Fill the instance buffers with one plain cylinder per bond. */
+  private writeSingleBonds(bonds: Uint32Array, nBonds: number): void {
+    const { atomABuf, atomBBuf, offsetXBuf, offsetYBuf, baseRadiusBuf, dashedBuf } = this;
+    const { opacityBuf, logicalBondIdx } = this;
+    const radius = Math.fround(BOND_RADIUS);
+    let newAtoms = false;
+    let newStyle = false;
+    for (let i = 0; i < nBonds; i++) {
+      const a = bonds[i * 2];
+      const b = bonds[i * 2 + 1];
+      if (atomABuf[i] !== a || atomBBuf[i] !== b) {
+        atomABuf[i] = a;
+        atomBBuf[i] = b;
+        newAtoms = true;
+      }
+      if (
+        offsetXBuf[i] !== 0 ||
+        offsetYBuf[i] !== 0 ||
+        dashedBuf[i] !== 0 ||
+        opacityBuf[i] !== 1 ||
+        baseRadiusBuf[i] !== radius
+      ) {
+        offsetXBuf[i] = 0;
+        offsetYBuf[i] = 0;
+        dashedBuf[i] = 0;
+        opacityBuf[i] = 1;
+        baseRadiusBuf[i] = radius;
+        newStyle = true;
+      }
+      logicalBondIdx[i] = i;
+    }
+    if (newAtoms) {
+      markInstancesDirty(this.atomAAttr, nBonds);
+      markInstancesDirty(this.atomBAttr, nBonds);
+    }
+    if (newStyle) this.markStyleDirty(nBonds);
+  }
+
+  /** Fill the instance buffers with the cylinders each bond's order calls for. */
+  private writeBondsByOrder(bonds: Uint32Array, bondOrders: Uint8Array, nBonds: number): void {
+    let idx = 0;
     for (let i = 0; i < nBonds; i++) {
       const ai = bonds[i * 2];
       const bi = bonds[i * 2 + 1];
-      const order = bondOrders ? bondOrders[i] : BOND_SINGLE;
-
-      // Split coloring: atomA color on the A half, atomB color on the B half.
-      const [ar, ag, ab] = colorCtx
-        ? getAtomColorForScheme(ai, snapshot, colorCtx)
-        : getColor(elements[ai]);
-      const [br, bg, bb] = colorCtx
-        ? getAtomColorForScheme(bi, snapshot, colorCtx)
-        : getColor(elements[bi]);
-
+      const add = (offsetX: number, offsetY: number, radius: number, dashed: number): void => {
+        this.atomABuf[idx] = ai;
+        this.atomBBuf[idx] = bi;
+        this.offsetXBuf[idx] = offsetX;
+        this.offsetYBuf[idx] = offsetY;
+        this.baseRadiusBuf[idx] = radius;
+        this.dashedBuf[idx] = dashed;
+        this.opacityBuf[idx] = 1.0;
+        this.logicalBondIdx[idx] = i;
+        idx++;
+      };
+      const order = bondOrders[i];
       if (order === BOND_DOUBLE) {
-        for (const sign of [-1, 1]) {
-          this.setTopology(
-            idx,
-            ai,
-            bi,
-            sign * DOUBLE_BOND_OFFSET,
-            0,
-            DOUBLE_BOND_RADIUS,
-            ar,
-            ag,
-            ab,
-            br,
-            bg,
-            bb,
-            0,
-          );
-          this.logicalBondIdx[idx] = i;
-          this.opacityBuf[idx] = 1.0;
-          idx++;
-        }
+        add(-DOUBLE_BOND_OFFSET, 0, DOUBLE_BOND_RADIUS, 0);
+        add(DOUBLE_BOND_OFFSET, 0, DOUBLE_BOND_RADIUS, 0);
       } else if (order === BOND_TRIPLE) {
-        const angles = [0, (2 * Math.PI) / 3, (4 * Math.PI) / 3];
-        for (const angle of angles) {
-          const ox = Math.cos(angle) * TRIPLE_BOND_OFFSET;
-          const oy = Math.sin(angle) * TRIPLE_BOND_OFFSET;
-          this.setTopology(idx, ai, bi, ox, oy, TRIPLE_BOND_RADIUS, ar, ag, ab, br, bg, bb, 0);
-          this.logicalBondIdx[idx] = i;
-          this.opacityBuf[idx] = 1.0;
-          idx++;
+        for (const angle of [0, (2 * Math.PI) / 3, (4 * Math.PI) / 3]) {
+          const offsetX = Math.cos(angle) * TRIPLE_BOND_OFFSET;
+          const offsetY = Math.sin(angle) * TRIPLE_BOND_OFFSET;
+          add(offsetX, offsetY, TRIPLE_BOND_RADIUS, 0);
         }
       } else if (order === BOND_AROMATIC) {
-        // Solid bond
-        this.setTopology(idx, ai, bi, 0, 0, AROMATIC_BOND_RADIUS, ar, ag, ab, br, bg, bb, 0);
-        this.logicalBondIdx[idx] = i;
-        this.opacityBuf[idx] = 1.0;
-        idx++;
-        // Dashed offset bond
-        this.setTopology(
-          idx,
-          ai,
-          bi,
-          DOUBLE_BOND_OFFSET,
-          0,
-          AROMATIC_DASH_RADIUS,
-          ar,
-          ag,
-          ab,
-          br,
-          bg,
-          bb,
-          1,
-        );
-        this.logicalBondIdx[idx] = i;
-        this.opacityBuf[idx] = 1.0;
-        idx++;
+        // A solid stick and a dashed one beside it
+        add(0, 0, AROMATIC_BOND_RADIUS, 0);
+        add(DOUBLE_BOND_OFFSET, 0, AROMATIC_DASH_RADIUS, 1);
       } else {
-        // Single bond
-        this.setTopology(idx, ai, bi, 0, 0, BOND_RADIUS, ar, ag, ab, br, bg, bb, 0);
-        this.logicalBondIdx[idx] = i;
-        this.opacityBuf[idx] = 1.0;
-        idx++;
+        add(0, 0, BOND_RADIUS, 0);
       }
     }
-
-    // Reset per-bond override mode when loading a new snapshot
-    this.bondMaterial.uniforms.uUsePerBondOverrides.value = 0;
-
-    // Re-upload existing GL buffers in place. Recreating the
-    // InstancedBufferAttributes here would orphan the previous GL buffers
-    // (Three.js only frees them on the attribute's own dispose event), and
-    // when bondSource="distance" loadSnapshot runs every frame — that path
-    // exhausted GPU memory and triggered WebGL context loss.
-    this.markAttributesDirty(idx);
-    this.geo.instanceCount = idx;
-    // Re-apply a persistent hide mask onto the freshly built topology.
-    this._compositeRadius();
+    markInstancesDirty(this.atomAAttr, idx);
+    markInstancesDirty(this.atomBAttr, idx);
+    this.markStyleDirty(idx);
   }
 
   updatePositions(positions: Float32Array, _bonds: Uint32Array, _nBonds: number): void {
@@ -324,95 +332,57 @@ export class ImpostorBondMesh {
 
   /**
    * Recompute per-instance bond colors from a caller-supplied per-atom RGBA8
-   * buffer (`ImpostorAtomMesh.getColorBuffer`, length === `nAtoms * 4`). The fan-out for double / triple
-   * / aromatic bonds is reproduced exactly as `loadSnapshot` did, so a single
-   * call replaces the GPU color buffer in place.
+   * buffer (`ImpostorAtomMesh.getColorBuffer`, length === `nAtoms * 4`): every
+   * cylinder of a bond takes its two atoms' colors, one on each half.
    *
    * Used after `ImpostorAtomMesh.applyColorOverrides` has updated atom colors
    * — this propagates the updated palette to bonds without re-uploading the
-   * topology buffers.
+   * topology buffers — and after `loadBonds`.
    */
   recomputeColorsFromAtomBuffer(
     atomColors: Uint8ClampedArray,
     snapshot: Snapshot,
     ghostSources: ArrayLike<number> | null = null,
   ): void {
-    const { nBonds, bonds, bondOrders, elements } = snapshot;
+    const { elements } = snapshot;
     // The atom color buffer only covers real atoms. PBC half-bonds reference
     // ghost atoms appended past that range (index >= nRealAtoms); reading them
     // from `atomColors` yields undefined → black. A ghost is a periodic copy of
     // a real atom, so it takes that atom's current color when `ghostSources`
     // names it (entry k is the source of ghost nRealAtoms + k): a recolored
     // atom recolors the far half of every bond stub that reaches its copy.
-    // Without a source, the ghost's element color (set by `processPbcBonds`
-    // on the extended `elements` array) keeps the stub from going black.
+    // Without a source, the ghost's element color (from the extended `elements`
+    // array the add_bond executor appends it to) keeps the stub from going black.
     const nRealAtoms = atomColors.length / COLOR_STRIDE;
-    const ghost = new Uint8ClampedArray(COLOR_STRIDE);
-    const writeEndpoint = (out: Uint8ClampedArray, idx: number, atom: number): void => {
-      let src = atomColors;
-      let from = atom * COLOR_STRIDE;
-      if (atom >= nRealAtoms) {
-        const source = ghostSources?.[atom - nRealAtoms];
-        if (source !== undefined && source < nRealAtoms) {
-          from = source * COLOR_STRIDE;
-        } else {
-          const [r, g, b] = getColor(elements[atom]);
-          writeColor(ghost, 0, r, g, b);
-          src = ghost;
-          from = 0;
-        }
-      }
-      const o = idx * COLOR_STRIDE;
-      out[o] = src[from];
-      out[o + 1] = src[from + 1];
-      out[o + 2] = src[from + 2];
-    };
-    let idx = 0;
-    for (let i = 0; i < nBonds; i++) {
-      const ai = bonds[i * 2];
-      const bi = bonds[i * 2 + 1];
-      const order = bondOrders ? bondOrders[i] : BOND_SINGLE;
-
-      let perBond = 1;
-      if (order === BOND_DOUBLE || order === BOND_AROMATIC) perBond = 2;
-      else if (order === BOND_TRIPLE) perBond = 3;
-
-      for (let k = 0; k < perBond; k++) {
-        writeEndpoint(this.colorABuf, idx, ai);
-        writeEndpoint(this.colorBBuf, idx, bi);
-        idx++;
-      }
-    }
-    markInstancesDirty(this.colorAAttr, idx);
-    markInstancesDirty(this.colorBAttr, idx);
+    const colors = new Uint32Array(atomColors.buffer, atomColors.byteOffset, nRealAtoms);
+    this.paint((atom) => {
+      const source = atom < nRealAtoms ? atom : ghostSources?.[atom - nRealAtoms];
+      return source !== undefined && source < nRealAtoms
+        ? colors[source]
+        : ELEMENT_COLORS[elements[atom] ?? 0];
+    });
   }
 
-  private setTopology(
-    idx: number,
-    ai: number,
-    bi: number,
-    offsetX: number,
-    offsetY: number,
-    radius: number,
-    ar: number,
-    ag: number,
-    ab: number,
-    br: number,
-    bg: number,
-    bb: number,
-    dashed: number,
-  ): void {
-    this.atomABuf[idx] = ai;
-    this.atomBBuf[idx] = bi;
-    this.offsetXBuf[idx] = offsetX;
-    this.offsetYBuf[idx] = offsetY;
-
-    writeColor(this.colorABuf, idx, ar, ag, ab);
-    writeColor(this.colorBBuf, idx, br, bg, bb);
-
-    this.baseRadiusBuf[idx] = radius;
-    this.radiusBuf[idx] = this.uniformRadius ?? radius;
-    this.dashedBuf[idx] = dashed;
+  /** Give both halves of every visual bond the color of the atom at that end. */
+  private paint(colorOf: (atom: number) => number): void {
+    const { atomABuf, atomBBuf } = this;
+    const count = this.geo.instanceCount;
+    // One number per RGBA8 color instead of a byte at a time.
+    const colorsA = new Uint32Array(this.colorABuf.buffer);
+    const colorsB = new Uint32Array(this.colorBBuf.buffer);
+    let changed = false;
+    for (let v = 0; v < count; v++) {
+      const a = colorOf(atomABuf[v]);
+      const b = colorOf(atomBBuf[v]);
+      if (colorsA[v] !== a || colorsB[v] !== b) {
+        colorsA[v] = a;
+        colorsB[v] = b;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    markInstancesDirty(this.colorAAttr, count);
+    markInstancesDirty(this.colorBAttr, count);
   }
 
   /**
@@ -437,17 +407,45 @@ export class ImpostorBondMesh {
 
   /** Write the effective radius buffer, zeroing bonds with a hidden endpoint. */
   private _compositeRadius(): void {
+    const { atomABuf, atomBBuf, baseRadiusBuf, radiusBuf, hiddenAtomMask: mask } = this;
     const count = this.geo.instanceCount;
-    const mask = this.hiddenAtomMask;
+    const uniform = this.uniformRadius === null ? null : Math.fround(this.uniformRadius);
+    let changed = false;
     for (let v = 0; v < count; v++) {
-      const base = this.uniformRadius ?? this.baseRadiusBuf[v];
-      if (mask && (mask[this.atomABuf[v]] === 1 || mask[this.atomBBuf[v]] === 1)) {
-        this.radiusBuf[v] = 0;
-      } else {
-        this.radiusBuf[v] = base;
+      const hidden = mask !== null && (mask[atomABuf[v]] === 1 || mask[atomBBuf[v]] === 1);
+      const radius = hidden ? 0 : (uniform ?? baseRadiusBuf[v]);
+      if (radiusBuf[v] !== radius) {
+        radiusBuf[v] = radius;
+        changed = true;
       }
     }
-    markInstancesDirty(this.radiusAttr, count);
+    if (changed) markInstancesDirty(this.radiusAttr, count);
+  }
+
+  /**
+   * Give the position texture room for `nAtoms` texels. It is kept while they
+   * fit: the ghost atoms of cell-crossing bonds come and go from frame to frame.
+   */
+  private fitPositionTexture(nAtoms: number): void {
+    const texels = nextInstanceCapacity(this.positionTexWidth * this.positionTexHeight, nAtoms, 1);
+    if (texels === null) return;
+    this.positionTexWidth = Math.min(texels, TEX_MAX_WIDTH);
+    this.positionTexHeight = Math.ceil(texels / this.positionTexWidth);
+    this.positionTexData = new Float32Array(this.positionTexWidth * this.positionTexHeight * 4);
+
+    this.positionTex.dispose();
+    this.positionTex = new THREE.DataTexture(
+      this.positionTexData,
+      this.positionTexWidth,
+      this.positionTexHeight,
+      THREE.RGBAFormat,
+      THREE.FloatType,
+    );
+    this.positionTex.minFilter = THREE.NearestFilter;
+    this.positionTex.magFilter = THREE.NearestFilter;
+    this.positionTex.generateMipmaps = false;
+    this.bondMaterial.uniforms.uPositionTex.value = this.positionTex;
+    this.bondMaterial.uniforms.uPositionTexWidth.value = this.positionTexWidth;
   }
 
   private copyPositionsToTexData(positions: Float32Array): void {
@@ -461,25 +459,24 @@ export class ImpostorBondMesh {
       data[i4] = positions[i3];
       data[i4 + 1] = positions[i3 + 1];
       data[i4 + 2] = positions[i3 + 2];
-      // data[i4 + 3] is the atom's sphere radius, written by
-      // seedAtomRadiiFromElements / setAtomRadii — never clobber it here, this
-      // runs every frame while radii only change when the atoms are restyled.
+      // data[i4 + 3] is the atom's sphere radius, written by seedAtomRadii /
+      // setAtomRadii — never clobber it here, this runs every frame while
+      // radii only change when the atoms are restyled.
     }
   }
 
   /**
-   * Fill the radius channel with each atom's default ball-and-stick radius.
-   * Runs on every topology rebuild so PBC ghost atoms — which live past the
-   * real-atom range and are drawn by a separate boundary renderer — get a
-   * sensible trim radius; setAtomRadii then overwrites the real atoms with
-   * whatever the atom impostor actually has on screen.
+   * Fill the radius channel on a topology rebuild: the real atoms get whatever
+   * the atom impostor has on screen (`setAtomRadii`), the atoms past them —
+   * PBC ghosts, which a separate boundary renderer draws — their default
+   * ball-and-stick radius.
    */
-  private seedAtomRadiiFromElements(elements: Uint8Array): void {
+  private seedAtomRadii(elements: Uint8Array): void {
     const data = this.positionTexData;
-    for (let i = 0; i < this.nAtoms; i++) {
+    this.writeAtomRadiiToTexData();
+    for (let i = Math.min(this.nAtoms, this.nAtomRadii); i < this.nAtoms; i++) {
       data[i * 4 + 3] = getRadius(elements[i]) * BALL_STICK_ATOM_SCALE;
     }
-    this.writeAtomRadiiToTexData();
   }
 
   /**
@@ -579,15 +576,10 @@ export class ImpostorBondMesh {
     dispose(this.opacityAttr);
   }
 
-  /** Re-upload the first `count` instances of every topology attribute. */
-  private markAttributesDirty(count: number): void {
-    markInstancesDirty(this.atomAAttr, count);
-    markInstancesDirty(this.atomBAttr, count);
+  /** Re-upload how the first `count` instances are drawn, apart from atoms, color and radius. */
+  private markStyleDirty(count: number): void {
     markInstancesDirty(this.offsetXAttr, count);
     markInstancesDirty(this.offsetYAttr, count);
-    markInstancesDirty(this.colorAAttr, count);
-    markInstancesDirty(this.colorBAttr, count);
-    markInstancesDirty(this.radiusAttr, count);
     markInstancesDirty(this.dashedAttr, count);
     markInstancesDirty(this.opacityAttr, count);
   }

@@ -87,7 +87,11 @@ describe("markInstancesDirty", () => {
     markInstancesDirty(a, 4);
     expect(a.version).toBe(before + 1);
     expect(a.updateRanges).toEqual([{ start: 0, count: 12 }]);
-    // A later mark replaces the range rather than accumulating ranges.
+    // A smaller mark before that upload must not drop the instances past it.
+    markInstancesDirty(a, 2);
+    expect(a.updateRanges).toEqual([{ start: 0, count: 12 }]);
+    // Three.js clears the ranges it uploaded; the next mark starts over.
+    a.clearUpdateRanges();
     markInstancesDirty(a, 2);
     expect(a.updateRanges).toEqual([{ start: 0, count: 6 }]);
   });
