@@ -650,14 +650,21 @@ export class MoleculeRenderer {
     return { ...this.drawnSnapshot()!, positions };
   }
 
-  /** Redraw the simulation cell for a heterogeneous per-frame cell. */
+  /**
+   * Redraw the simulation cell for a heterogeneous per-frame cell. It stays
+   * hidden if the pipeline hides the structure's; the pipeline has no say over a
+   * cell that only the frames have, which is always shown.
+   */
   private updateFrameCell(box: Float32Array, origin?: Float32Array | null): void {
     if (!box.some((v) => v !== 0)) return;
+    const ownCell = this.snapshot?.box?.some((v) => v !== 0) ?? false;
+    const hidden = ownCell && this.cellRenderer !== null && !this.hasCell();
     if (!this.cellRenderer) {
       this.cellRenderer = new CellRenderer();
       this.scene.add(this.cellRenderer.mesh);
     }
     this.cellRenderer.loadBox(box, origin);
+    if (hidden) this.cellRenderer.setVisible(false);
     try {
       if (!this.cellAxesRenderer) {
         this.cellAxesRenderer = new CellAxesRenderer();

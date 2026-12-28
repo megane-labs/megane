@@ -12,6 +12,7 @@
 
 import { describe, it, expect } from "vitest";
 import { MoleculeRenderer } from "@/renderer/MoleculeRenderer";
+import { CellRenderer } from "@/renderer/CellRenderer";
 import { ImpostorAtomMesh } from "@/renderer/ImpostorAtomMesh";
 import { ImpostorBondMesh } from "@/renderer/ImpostorBondMesh";
 import { executeAddBond } from "@/pipeline/executors/addBond";
@@ -73,7 +74,7 @@ function setup() {
   internals.bondRenderer = bond;
   internals.snapshot = snapshot;
   // A frame with its own cell redraws the cell outline and axes inset.
-  internals.cellRenderer = { loadBox: () => undefined };
+  internals.cellRenderer = new CellRenderer();
   internals.cellAxesRenderer = { loadBox: () => undefined };
   return { renderer, snapshot, bond, internals };
 }
