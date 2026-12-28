@@ -64,19 +64,21 @@ function DocBody({
 
         // Resolve every file-bearing node's referenced file (structure,
         // trajectory, topology, grid, spectrum, vectors) under the pipeline
-        // file's directory and pull them through the Jupyter Contents service
-        // in parallel. We delegate the rest (deserialize, parse,
-        // setNodeSnapshot) to the shared `openFile` entry point.
-        const companions = await fetchPipelineCompanions(contents, request, pipeline, dir);
-        if (token.cancelled) return;
-
+        // file's directory and pull them through the Jupyter Contents service.
+        // We delegate the rest (deserialize, parse, setNodeSnapshot) to the
+        // shared `openFile` entry point, which draws the structures and then
+        // attaches each other file as it arrives.
         const meganeFile = new File([pipelineText], basename(context.path), {
           type: "application/json",
         });
-        await pipelineApi.getState().openFile(meganeFile, { companions });
-
-        if (token.cancelled) return;
-        setState("ready");
+        const showViewer = () => {
+          if (!token.cancelled) setState("ready");
+        };
+        await pipelineApi.getState().openFile(meganeFile, {
+          companions: fetchPipelineCompanions(contents, request, pipeline, dir),
+          onStructuresShown: showViewer,
+        });
+        showViewer(); // a pipeline without a structure
       } catch (err) {
         if (token.cancelled) return;
         // The error takes the viewer's place: free what was loaded before it.

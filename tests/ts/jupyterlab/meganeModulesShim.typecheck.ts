@@ -39,6 +39,8 @@ import type { perfMark as realPerfMark } from "@/perf";
 import type { perfMark as shimPerfMark } from "@megane/perf";
 import type { isForeignLammpsPrefixFile as realIsForeign } from "@/hosts/lammpsPrefixFiles";
 import type { isForeignLammpsPrefixFile as shimIsForeign } from "@megane/hosts/lammpsPrefixFiles";
+import type { PendingFile as RealPendingFile } from "@/pipeline/openFile";
+import type { PendingFile as ShimPendingFile } from "@megane/pipeline/openFile";
 import type * as realStores from "@/stores/meganeStores";
 import type * as shimStores from "@megane/stores/meganeStores";
 import type * as realProvider from "@/stores/MeganeProvider";
@@ -107,6 +109,8 @@ export type MeganeModulesShimChecks = [
   Assert<Equal<typeof shimPerfMark, typeof realPerfMark>>,
   // The LAMMPS data.* / dump.* hand-off check.
   Assert<Equal<typeof shimIsForeign, typeof realIsForeign>>,
+  // A pipeline's files, on their way from the server.
+  Assert<Equal<ShimPendingFile, RealPendingFile>>,
   // Each tab's stores: what the host passes and reads, and what it hands on.
   Assert<Assignable<typeof realStores.createMeganeStores, typeof shimStores.createMeganeStores>>,
   Assert<Assignable<realStores.MeganeStores, shimStores.MeganeStores>>,

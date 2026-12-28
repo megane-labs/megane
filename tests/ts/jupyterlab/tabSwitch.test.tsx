@@ -5,8 +5,7 @@ import type { StructureParseResult } from "@megane/parsers/structure";
 
 // Every Megane tab in JupyterLab keeps its viewer mounted while another tab is
 // in front, and each has its own stores: what was opened in one, its edits and
-// the frames it streams are untouched by the others. They used to take turns
-// in one shared store, which lost the frames of a large file on the way.
+// the frames it streams are untouched by the others.
 
 const parsers = vi.hoisted(() => ({
   parseStructureFile: vi.fn(),

@@ -124,6 +124,13 @@ declare module "@megane/pipeline/companionFiles" {
   export function companionFileName(node: { type?: unknown }): string | null;
 }
 
+declare module "@megane/pipeline/openFile" {
+  export interface PendingFile {
+    name: string;
+    file: Promise<File | null>;
+  }
+}
+
 declare module "@megane/parsers/fileBytes" {
   export function fileFromBytes(bytes: Uint8Array, name: string, options?: FilePropertyBag): File;
 }
@@ -151,7 +158,11 @@ declare module "@megane/stores/meganeStores" {
       getState(): {
         openFile(
           file: File,
-          opts?: { mode?: "replace" | "merge"; companions?: File[] },
+          opts?: {
+            mode?: "replace" | "merge";
+            companions?: import("@megane/pipeline/openFile").PendingFile[];
+            onStructuresShown?: () => void;
+          },
         ): Promise<void>;
         reset(): void;
       };
