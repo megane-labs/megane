@@ -2000,6 +2000,9 @@ export class MoleculeRenderer {
     this.cameraController.dispose();
     this.renderer?.domElement.removeEventListener("webglcontextrestored", this.onContextRestored);
     this.renderer?.dispose();
+    // The browser keeps an unreferenced context, and all its graphics memory,
+    // until it next collects garbage.
+    this.renderer?.forceContextLoss();
     if (this.container && this.renderer?.domElement.parentNode) {
       this.container.removeChild(this.renderer.domElement);
     }

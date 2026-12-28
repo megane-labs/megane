@@ -229,7 +229,7 @@ describe("MoleculeRenderer.dispose after a failed mount", () => {
     container.appendChild(canvas);
     const dispose = vi.fn();
     internals.container = container;
-    internals.renderer = { domElement: canvas, dispose };
+    internals.renderer = { domElement: canvas, dispose, forceContextLoss: vi.fn() };
     expect(() => r.dispose()).not.toThrow();
     expect(dispose).toHaveBeenCalledTimes(1);
     expect(canvas.parentNode).toBeNull();

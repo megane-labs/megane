@@ -213,6 +213,10 @@ export class CellAxesRenderer {
         }
       }
       if (child instanceof THREE.Sprite) {
+        // three.js has one geometry for all sprites, and it keeps every
+        // WebGLRenderer that drew one alive until the geometry is disposed. A
+        // viewer that still shows it uploads its four corners again.
+        child.geometry.dispose();
         child.material.map?.dispose();
         child.material.dispose();
       }

@@ -91,4 +91,14 @@ describe("text sprites", () => {
     disposeTextSprite(sprite);
     expect(dispose).toHaveBeenCalled();
   });
+
+  it("lets go of the renderers that drew the sprite", () => {
+    stubCanvas2D();
+    const sprite = makeTextSprite();
+    const release = vi.fn();
+    sprite.geometry.addEventListener("dispose", release);
+    disposeTextSprite(sprite);
+    expect(release).toHaveBeenCalled();
+    sprite.geometry.removeEventListener("dispose", release);
+  });
 });
