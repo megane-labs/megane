@@ -60,6 +60,8 @@ export class KernelFrameProvider extends ReadAheadFrameProvider {
     if (type !== FRAMES_MESSAGE || epoch !== this.epoch) return;
     for (const buffer of buffers) {
       const frame = decodeFrame(ownBuffer(buffer));
+      // Another view may have asked for it, and its bonds may take a while.
+      this.expect(frame.frameId);
       const search = this.bondSearch && {
         ...this.bondSearch,
         ...frameAtoms(frame, this.bondSearch),

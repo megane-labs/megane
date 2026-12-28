@@ -177,6 +177,12 @@ export abstract class ReadAheadFrameProvider implements FrameProvider {
     return this.cache.get(index) ?? null;
   }
 
+  /** Take frame `index` to be on its way: it need not be asked for. */
+  protected expect(index: number): void {
+    if (this.inflight.size === 0) this.silentSince = Date.now();
+    this.inflight.add(index);
+  }
+
   /** Keep a frame that arrived, asked for or not, and tell the listeners. */
   protected deliver(frame: Frame): void {
     const id = frame.frameId;
@@ -249,8 +255,7 @@ export abstract class ReadAheadFrameProvider implements FrameProvider {
     if (count < (this.queue[0] === this.lastIndex ? 1 : this.minReadAhead)) return;
     const batch = this.queue.splice(0, count);
     if (!this.continuesPlayback) this.lastJump = batch[0];
-    if (this.inflight.size === 0) this.silentSince = Date.now();
-    for (const index of batch) this.inflight.add(index);
+    for (const index of batch) this.expect(index);
     this.fetchFrames(batch);
   }
 }

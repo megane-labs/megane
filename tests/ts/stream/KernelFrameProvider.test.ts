@@ -93,6 +93,15 @@ describe("KernelFrameProvider", () => {
     expect(requested()).toEqual([[1, 2, 3, 4, 5, 6, 8, 9]]);
   });
 
+  it("does not ask for a frame of another view's whose bonds are still searched for", () => {
+    const provider = open();
+    vi.mocked(findFrameBonds).mockImplementationOnce(() => {});
+    answer(provider, [7]);
+    provider.getFrame(1);
+    expect(requested()).toEqual([[1, 2, 3, 4, 5, 6, 8]]);
+    expect(provider.pending(7)).toBe(true);
+  });
+
   it("has a frame's bonds found before it hands the frame out", () => {
     const provider = open();
     const elements = new Uint8Array([6, 8]);
