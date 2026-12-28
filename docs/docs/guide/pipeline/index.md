@@ -192,7 +192,7 @@ The **Bond query** field in the Filter node accepts expressions to select bonds.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `bond_index` | number | 0-based sequential bond index |
+| `bond_index` | number | 0-based bond index: a file's own bonds in file order, bonds found by distance by atom index (lower atom first) |
 | `atom_index` | number | Atom endpoint index |
 | `element` | string | Element symbol of an atom endpoint (e.g., `"C"`, `"O"`) |
 | `molecule_id` | number | 0-based molecule ID of the bond's endpoints (both endpoints always share the same ID) |

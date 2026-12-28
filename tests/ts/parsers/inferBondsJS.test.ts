@@ -892,6 +892,22 @@ describe("inferDistanceBonds — every repeat of a periodic cell", () => {
     }
   }
 
+  it("finds the same bonds whatever was searched before", () => {
+    // The working arrays are kept between calls: a crowded cell with heavy
+    // atoms leaves them full, and too small ones have to grow.
+    const search = (cell: string, mixture: string, n: number): string[] => {
+      const box = new Float32Array(boxes[cell]);
+      const atoms = scatter(n, box, n, mixtures[mixture]);
+      return listed(inferDistanceBonds(atoms.positions, atoms.elements, n, 1.3, box));
+    };
+    const small = search("triclinic", "organic", 40);
+    expect(small.length).toBeGreaterThan(0);
+    const large = search("cube", "a few wide atoms", 6000);
+    expect(large.length).toBeGreaterThan(5 * 6000);
+    expect(search("triclinic", "organic", 40)).toEqual(small);
+    expect(search("cube", "a few wide atoms", 6000)).toEqual(large);
+  });
+
   it("gives each atom of silicon's primitive cell its four neighbours", () => {
     const h = 5.431 / 2;
     const box = new Float32Array([0, h, h, h, 0, h, h, h, 0]);

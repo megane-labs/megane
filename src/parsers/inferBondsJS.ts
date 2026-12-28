@@ -248,22 +248,61 @@ export interface DistanceBonds {
   shifts: Int32Array | null;
 }
 
+type NumberArray = Uint8Array | Int8Array | Uint32Array | Int32Array | Float32Array;
+
+/**
+ * Arrays the search works in, kept from one call to the next. While a trajectory
+ * plays it runs for every frame, and a browser takes longer to hand out fresh
+ * memory than the search takes to use it. They are held weakly: once the calls
+ * stop, the next full garbage collection takes them.
+ */
+class WorkMemory {
+  private static kept: WeakRef<WorkMemory> | null = null;
+  private readonly arrays = new Map<string, NumberArray>();
+
+  static current(): WorkMemory {
+    let memory = WorkMemory.kept?.deref();
+    if (!memory) {
+      memory = new WorkMemory();
+      WorkMemory.kept = new WeakRef(memory);
+    }
+    return memory;
+  }
+
+  /** The array called `name`, with room for `length` numbers and holding what was last in it. */
+  take<T extends NumberArray>(
+    name: string,
+    ArrayType: new (length: number) => T,
+    length: number,
+  ): T {
+    const kept = this.arrays.get(name) as T | undefined;
+    if (kept && kept.length >= length) return kept;
+    // Some headroom: the numbers of cells and of border atoms vary by frame.
+    const fresh = new ArrayType(Math.ceil(length * 1.25));
+    this.arrays.set(name, fresh);
+    return fresh;
+  }
+}
+
 /** Bonds as the scans find them, in no particular order. */
 class FoundBonds {
   count = 0;
   /** Per bond: its two atoms and the box vectors (a, b, c) the second one was moved by. */
   data: Int32Array;
 
-  constructor(nAtoms: number) {
-    this.data = new Int32Array(Math.max(64, nAtoms) * 5);
+  constructor(
+    private readonly memory: WorkMemory,
+    nAtoms: number,
+  ) {
+    this.data = memory.take("found", Int32Array, nAtoms * 5);
   }
 
   add(i: number, j: number, a: number, b: number, c: number): void {
     const at = this.count++ * 5;
-    if (at === this.data.length) {
-      const data = new Int32Array(at * 2);
-      data.set(this.data);
-      this.data = data;
+    if (at + 5 > this.data.length) {
+      const { data } = this;
+      this.data = this.memory.take("found", Int32Array, at * 2 + 5);
+      this.data.set(data);
     }
     const { data } = this;
     data[at] = i;
@@ -288,6 +327,7 @@ interface ScanInput {
   plan: DistanceScanPlan;
   /** The cell whose repeats count too, or null. */
   box: Float32Array | null;
+  memory: WorkMemory;
 }
 
 /**
@@ -352,21 +392,25 @@ function fillGrid(
   dims: AtomGrid["dims"],
   joined: AtomGrid["joined"],
 ): AtomGrid {
-  const { nAtoms, coords, elements, box } = input;
+  const { nAtoms, coords, elements, box, memory } = input;
   const { scanRadii } = input.plan;
   // Counting sort: a border cell holds as many entries as the cell it repeats.
-  const start = new Uint32Array(cellIndex(dims[0], dims[1], dims[2], dims[1], dims[2]) + 2);
+  const nCells = cellIndex(dims[0], dims[1], dims[2], dims[1], dims[2]) + 1;
+  const start = memory.take("start", Uint32Array, nCells + 1).fill(0, 0, nCells + 1);
   for (let i = 0; i < nAtoms; i++) start[cellOf[i] + 1]++;
   eachBorderCell({ dims, joined }, (border, inner) => {
     start[border + 1] = start[inner + 1];
   });
-  for (let c = 1; c < start.length; c++) start[c] += start[c - 1];
-  const nEntries = start[start.length - 1];
-  const entries = new Float32Array(nEntries * 4);
-  const atoms = new Uint32Array(nEntries);
-  const cells = new Uint32Array(nEntries);
-  const moves = new Int8Array(nEntries * 3);
-  const next = start.slice();
+  const next = memory.take("next", Uint32Array, nCells);
+  for (let c = 0; c < nCells; c++) {
+    next[c] = start[c];
+    start[c + 1] += start[c];
+  }
+  const nEntries = start[nCells];
+  const entries = memory.take("entries", Float32Array, nEntries * 4);
+  const atoms = memory.take("atoms", Uint32Array, nEntries);
+  const cells = memory.take("cells", Uint32Array, nEntries);
+  const moves = memory.take("moves", Int8Array, nEntries * 3).fill(0, 0, nEntries * 3);
   for (let i = 0; i < nAtoms; i++) {
     const c = cellOf[i];
     const at = next[c]++;
@@ -468,14 +512,14 @@ function scanColumn(
 
 /** Add the bonds between atoms in the same or adjacent cells of `grid`. */
 function scanAdjacentCells(input: ScanInput, grid: AtomGrid, found: FoundBonds): void {
-  const { elements, metals, scale } = input;
+  const { elements, metals, scale, memory } = input;
   const { atoms, moves } = grid;
-  let hits = new Uint32Array(4096);
+  let hits = memory.take("hits", Uint32Array, 4096);
   for (let x = 0; x < grid.dims[0]; x++) {
     for (let y = 0; y < grid.dims[1]; y++) {
       let n = scanColumn(grid, x, y, scale, hits);
       if (n > hits.length) {
-        hits = new Uint32Array(n * 2);
+        hits = memory.take("hits", Uint32Array, n);
         n = scanColumn(grid, x, y, scale, hits);
       }
       for (let k = 0; k < n; k += 2) {
@@ -506,12 +550,12 @@ function scanWithinReach(
   toCells: readonly number[],
   found: FoundBonds,
 ): void {
-  const { nAtoms, coords, elements, radii, scale, metals, box } = input;
+  const { nAtoms, coords, elements, radii, scale, metals, box, memory } = input;
   const { start, entries, atoms, dims } = grid;
   const [nx, ny, nz] = dims;
   // Cells per Å across each pair of opposite faces.
   const cellsPerA = [0, 1, 2].map((k) => Math.hypot(toCells[k], toCells[k + 3], toCells[k + 6]));
-  const searched = new Uint8Array(nAtoms);
+  const searched = memory.take("searched", Uint8Array, nAtoms).fill(0, 0, nAtoms);
   for (let s = 0; s < search.length; s++) searched[search[s]] = 1;
   const lo = [0, 0, 0];
   const hi = [0, 0, 0];
@@ -564,10 +608,15 @@ function scanWithinReach(
  * the list does not depend on where the atoms fell in the grid. `wraps` are the
  * box vectors taken off each atom before the scan (null without a cell).
  */
-function orderBonds(found: FoundBonds, nAtoms: number, wraps: Int32Array | null): DistanceBonds {
+function orderBonds(
+  found: FoundBonds,
+  nAtoms: number,
+  wraps: Int32Array | null,
+  memory: WorkMemory,
+): DistanceBonds {
   const { count, data } = found;
   // Counting sort by the lower atom; its few partners are inserted in order.
-  const next = new Uint32Array(nAtoms + 1);
+  const next = memory.take("first", Uint32Array, nAtoms + 1).fill(0, 0, nAtoms + 1);
   for (let k = 0; k < count * 5; k += 5) next[Math.min(data[k], data[k + 1]) + 1]++;
   for (let i = 0; i < nAtoms; i++) next[i + 1] += next[i];
   const pairs = new Uint32Array(count * 2);
@@ -630,10 +679,13 @@ export function inferDistanceBonds(
   options: DistanceBondOptions = {},
 ): DistanceBonds {
   const inverse = box && isPhysicalCell(box, nAtoms) ? invert3x3(box) : null;
-  const wraps = inverse && new Int32Array(nAtoms * 3);
-  const found = new FoundBonds(nAtoms);
-  if (nAtoms < 2 || !(scale > 0) || !Number.isFinite(scale)) return orderBonds(found, 0, wraps);
+  if (nAtoms < 2 || !(scale > 0) || !Number.isFinite(scale)) {
+    return { pairs: new Uint32Array(0), shifts: inverse && new Int32Array(0) };
+  }
 
+  const memory = WorkMemory.current();
+  const wraps = inverse && memory.take("wraps", Int32Array, nAtoms * 3);
+  const found = new FoundBonds(memory, nAtoms);
   const radii = bondRadiusTable(options.radii, options.radiusSet);
   const plan = planDistanceScan(elements, nAtoms, scale, radii);
   const input: ScanInput = {
@@ -645,8 +697,9 @@ export function inferDistanceBonds(
     metals: options.radiusSet === "vdw" || options.metalMetal === true ? NO_METALS : METALS,
     plan,
     box: inverse && box,
+    memory,
   };
-  const cellOf = new Uint32Array(nAtoms);
+  const cellOf = memory.take("cellOf", Uint32Array, nAtoms);
   let dims: [number, number, number];
   let joined: [boolean, boolean, boolean] = [true, true, true];
   let toCells: number[];
@@ -664,9 +717,12 @@ export function inferDistanceBonds(
     const shrink = Math.cbrt((dims[0] * dims[1] * dims[2]) / maxCells(nAtoms));
     if (shrink > 1) dims = dims.map((n) => Math.max(1, Math.floor(n / shrink))) as typeof dims;
     toCells = Array.from({ length: 12 }, (_, m) => (m < 9 ? inverse[m] * dims[m % 3] : 0));
-    input.coords = moveIntoCell(positions, box!, inverse, dims, wraps!, cellOf);
+    input.coords = memory.take("coords", Float32Array, nAtoms * 3);
+    moveIntoCell(positions, nAtoms, box!, inverse, dims, input.coords, wraps!, cellOf);
     // In a cell thinner than the cutoff, bonds reach past the adjacent repeats.
-    if (Math.min(...spacings) < plan.cellSize) search = cellOf.map((_, i) => i);
+    if (Math.min(...spacings) < plan.cellSize) {
+      search = new Uint32Array(nAtoms).map((_, i) => i);
+    }
   } else {
     const { cellSize } = plan;
     const [lo, hi] = bounds(positions, nAtoms);
@@ -688,7 +744,7 @@ export function inferDistanceBonds(
   const grid = fillGrid(input, cellOf, dims, joined);
   if (search.length < nAtoms) scanAdjacentCells(input, grid, found);
   if (search.length > 0) scanWithinReach(input, grid, search, toCells, found);
-  return orderBonds(found, nAtoms, wraps);
+  return orderBonds(found, nAtoms, wraps, memory);
 }
 
 /**
@@ -703,8 +759,8 @@ function isPhysicalCell(box: Float32Array, nAtoms: number): boolean {
 }
 
 /**
- * Positions with every atom moved by whole box vectors into the home cell. The
- * vectors taken off go to `wraps`, its grid cell to `cellOf`.
+ * Move every atom by whole box vectors into the home cell. Its position there
+ * goes to `coords`, the vectors taken off to `wraps`, its grid cell to `cellOf`.
  *
  * The scan compares coordinates that differ by the box vectors of a border
  * cell, so they have to lie in the home cell; a crystal's symmetry copies or a
@@ -712,17 +768,18 @@ function isPhysicalCell(box: Float32Array, nAtoms: number): boolean {
  */
 function moveIntoCell(
   positions: Float32Array,
+  nAtoms: number,
   box: Float32Array,
   inverse: Float32Array,
   dims: AtomGrid["dims"],
+  coords: Float32Array,
   wraps: Int32Array,
   cellOf: Uint32Array,
-): Float32Array {
+): void {
   const [b0, b1, b2, b3, b4, b5, b6, b7, b8] = box;
   const [i0, i1, i2, i3, i4, i5, i6, i7, i8] = inverse;
   const [nx, ny, nz] = dims;
-  const coords = new Float32Array(cellOf.length * 3);
-  for (let i = 0, k = 0; i < cellOf.length; i++, k += 3) {
+  for (let i = 0, k = 0; i < nAtoms; i++, k += 3) {
     const x = positions[k];
     const y = positions[k + 1];
     const z = positions[k + 2];
@@ -745,7 +802,6 @@ function moveIntoCell(
     const cz = Math.min(((fz - c) * nz) | 0, nz - 1);
     cellOf[i] = cellIndex(cx, cy, cz, ny, nz);
   }
-  return coords;
 }
 
 /**
