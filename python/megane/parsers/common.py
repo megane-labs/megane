@@ -261,11 +261,11 @@ def trajectory_from_structure_result(
 ) -> InMemoryTrajectory:
     """Build an :class:`InMemoryTrajectory` from a PyO3 ``PyStructure`` result.
 
-    Handles both *uniform* multi-frame structures (rectangular ``frame_positions``
-    fast path) and *heterogeneous* ones whose extra frames vary in atom count,
-    cell, or elements (flat, jagged buffers sliced by ``frame_atom_offsets``).
-    Frame 0 lives in ``positions``/``elements``/``box_3x3`` and is prepended so
-    all frames are playable. Shared by every structure-lane trajectory loader
+    Handles both *uniform* multi-frame structures (rectangular ``frames`` fast
+    path) and *heterogeneous* ones whose extra frames vary in atom count, cell,
+    or elements (flat, jagged buffers sliced by ``frame_atom_offsets``, to which
+    frame 0, in ``positions``/``elements``/``box_3x3``, is prepended so all
+    frames are playable). Shared by every structure-lane trajectory loader
     (.traj, multi-frame XYZ, multi-MODEL PDB) so the unpacking stays in one place.
 
     Args:
@@ -326,16 +326,10 @@ def trajectory_from_structure_result(
             cells=cells,
         )
 
-    # Uniform fast path: rectangular reshape + concatenate.
-    if extra > 0:
-        extras = np.asarray(result.frame_positions, dtype=np.float32).reshape(extra, n_atoms, 3)
-        frames = np.concatenate([positions.reshape(1, n_atoms, 3), extras], axis=0)
-    else:
-        frames = positions.reshape(1, n_atoms, 3).copy()
-
+    # Uniform fast path: the parser's own array of all frames.
     return InMemoryTrajectory(
-        _frames=frames,
-        n_frames=frames.shape[0],
+        _frames=np.asarray(result.frames, dtype=np.float32),
+        n_frames=extra + 1,
         n_atoms=n_atoms,
         timestep_ps=timestep_ps,
         box=box_3x3,
