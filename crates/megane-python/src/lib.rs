@@ -1,10 +1,12 @@
-use megane_core::formats::{StructureFormat, TrajectoryFormat};
+use megane_core::formats::{FormatInput, StructureFormat, TrajectoryFormat};
 use megane_core::parser::ParsedStructure;
+use megane_core::reader::TextSource;
 use megane_core::trajectory::VectorChannel;
 use numpy::ndarray::{Array1, Array2, Array3};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::types::PySlice;
 
 /// Vector channels as handed to Python: `[(name, [(n, 3) array per frame])]`.
@@ -305,6 +307,43 @@ impl PyStructure {
     }
 }
 
+/// What a parser takes: the contents of a file or, for a text format, the file
+/// itself, opened for reading text. A parser that reads such a file front to
+/// back never holds the whole of it.
+#[derive(FromPyObject)]
+enum FileInput<'py> {
+    Text(PyBackedStr),
+    Bytes(PyBackedBytes),
+    File { read: Bound<'py, PyAny> },
+}
+
+impl FileInput<'_> {
+    /// Call `parse` with the input. Its error becomes a `ValueError`; what the
+    /// file raises while it is read stays as it is.
+    fn parse<T>(self, parse: impl FnOnce(FormatInput) -> Result<T, String>) -> PyResult<T> {
+        let mut raised = None;
+        let parsed = match &self {
+            FileInput::Text(text) => parse((&**text).into()),
+            FileInput::Bytes(data) => parse((&**data).into()),
+            FileInput::File { read } => {
+                let mut read_part = |text: &mut String, len: usize| {
+                    let part: PyResult<PyBackedStr> =
+                        read.call1((len,)).and_then(|part| part.extract());
+                    part.map(|part| text.push_str(&part)).map_err(|e| {
+                        raised = Some(e);
+                        String::new()
+                    })
+                };
+                parse(FormatInput::Text(TextSource::Parts(&mut read_part)))
+            }
+        };
+        match raised {
+            Some(e) => Err(e),
+            None => parsed.map_err(PyValueError::new_err),
+        }
+    }
+}
+
 /// Generates one `#[pyfunction]` structure parser per
 /// `megane_core::for_each_structure_format!` entry (`parse_pdb`, `parse_gro`,
 /// …) plus `add_structure_parsers`, which registers them all on the module.
@@ -315,10 +354,8 @@ macro_rules! py_structure_parsers {
         $(
             $(#[doc = $doc])*
             #[pyfunction]
-            fn $binding(py: Python<'_>, $arg: $ty) -> PyResult<PyStructure> {
-                let data = StructureFormat::$variant
-                    .parse($arg.into())
-                    .map_err(PyValueError::new_err)?;
+            fn $binding(py: Python<'_>, $arg: FileInput<'_>) -> PyResult<PyStructure> {
+                let data = $arg.parse(|input| StructureFormat::$variant.parse(input))?;
                 PyStructure::from_parsed(py, data)
             }
         )*
@@ -340,10 +377,8 @@ macro_rules! py_trajectory_parsers {
         $(
             $(#[doc = $doc])*
             #[pyfunction]
-            fn $py(py: Python<'_>, $arg: $ty) -> PyResult<PyTrajectoryData> {
-                let traj = TrajectoryFormat::$variant
-                    .parse($arg.into())
-                    .map_err(PyValueError::new_err)?;
+            fn $py(py: Python<'_>, $arg: FileInput<'_>) -> PyResult<PyTrajectoryData> {
+                let traj = $arg.parse(|input| TrajectoryFormat::$variant.parse(input))?;
                 py_trajectory_from_data(py, traj)
             }
         )*

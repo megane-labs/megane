@@ -28,7 +28,9 @@
 //!   `parse_psf_bonds` (bond pairs only).
 
 use crate::parser::ParsedStructure;
+use crate::reader::TextSource;
 use crate::trajectory::TrajectoryData;
+use std::borrow::Cow;
 
 /// Every structure format, as `Variant => binding_fn(arg: type);`.
 ///
@@ -167,19 +169,18 @@ impl InputEncoding for &[u8] {
     const ENCODING: Encoding = Encoding::Binary;
 }
 
-/// The file contents handed to a format's parser.
+/// The file handed to a format's parser.
 ///
 /// Either form is accepted for any format: a binary format reads text input as
 /// its UTF-8 bytes, and a text format rejects bytes that are not valid UTF-8.
-#[derive(Debug, Clone, Copy)]
 pub enum FormatInput<'a> {
-    Text(&'a str),
+    Text(TextSource<'a>),
     Bytes(&'a [u8]),
 }
 
 impl<'a> From<&'a str> for FormatInput<'a> {
     fn from(text: &'a str) -> Self {
-        FormatInput::Text(text)
+        FormatInput::Text(TextSource::Whole(text))
     }
 }
 
@@ -190,19 +191,26 @@ impl<'a> From<&'a [u8]> for FormatInput<'a> {
 }
 
 impl<'a> FormatInput<'a> {
-    fn text(self) -> Result<&'a str, String> {
+    fn source(self) -> Result<TextSource<'a>, String> {
         match self {
             FormatInput::Text(text) => Ok(text),
-            FormatInput::Bytes(data) => {
-                std::str::from_utf8(data).map_err(|e| format!("file is not valid UTF-8: {e}"))
-            }
+            FormatInput::Bytes(data) => std::str::from_utf8(data)
+                .map(TextSource::Whole)
+                .map_err(|e| format!("file is not valid UTF-8: {e}")),
         }
     }
 
-    fn bytes(self) -> &'a [u8] {
+    fn text(self) -> Result<Cow<'a, str>, String> {
+        self.source()?.into_text()
+    }
+
+    fn bytes(self) -> Result<Cow<'a, [u8]>, String> {
         match self {
-            FormatInput::Text(text) => text.as_bytes(),
-            FormatInput::Bytes(data) => data,
+            FormatInput::Text(text) => Ok(match text.into_text()? {
+                Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
+                Cow::Owned(text) => Cow::Owned(text.into_bytes()),
+            }),
+            FormatInput::Bytes(data) => Ok(Cow::Borrowed(data)),
         }
     }
 }
@@ -396,26 +404,28 @@ impl StructureFormat {
     pub fn parse(self, input: FormatInput<'_>) -> Result<ParsedStructure, String> {
         use crate::*;
         match self {
-            StructureFormat::Pdb => parser::parse(input.text()?),
-            StructureFormat::Gro => gro::parse(input.text()?),
-            StructureFormat::Xyz => xyz::parse(input.text()?),
-            StructureFormat::Xsf => xsf::parse(input.text()?),
-            StructureFormat::Cml => cml::parse(input.text()?),
-            StructureFormat::Vasp => vasp::parse(input.text()?),
-            StructureFormat::Molden => molden::parse(input.text()?),
-            StructureFormat::C3xml => c3xml::parse(input.text()?),
-            StructureFormat::Odydata => odydata::parse(input.text()?),
-            StructureFormat::Magres => magres::parse(input.text()?),
-            StructureFormat::Gamess => gamess::parse(input.text()?),
-            StructureFormat::Phonon => phonon::parse(input.text()?),
-            StructureFormat::Mol => mol::parse(input.text()?),
-            StructureFormat::Mol2 => mol2::parse(input.text()?),
-            StructureFormat::Cif => parse_cif_auto(input.text()?),
-            StructureFormat::Mmcif => mmcif::parse(input.text()?),
-            StructureFormat::LammpsData => lammps_data::parse(input.text()?),
-            StructureFormat::Prmtop => amber::parse_prmtop(input.text()?),
-            StructureFormat::LammpsDump => lammpstrj::parse_lammpstrj_structure(input.text()?),
-            StructureFormat::AseTraj => traj::parse_traj(input.bytes()),
+            StructureFormat::Pdb => pdb::parse_source(input.source()?),
+            StructureFormat::Gro => gro::parse(&input.text()?),
+            StructureFormat::Xyz => xyz::parse_source(input.source()?),
+            StructureFormat::Xsf => xsf::parse(&input.text()?),
+            StructureFormat::Cml => cml::parse(&input.text()?),
+            StructureFormat::Vasp => vasp::parse(&input.text()?),
+            StructureFormat::Molden => molden::parse(&input.text()?),
+            StructureFormat::C3xml => c3xml::parse(&input.text()?),
+            StructureFormat::Odydata => odydata::parse(&input.text()?),
+            StructureFormat::Magres => magres::parse(&input.text()?),
+            StructureFormat::Gamess => gamess::parse(&input.text()?),
+            StructureFormat::Phonon => phonon::parse(&input.text()?),
+            StructureFormat::Mol => mol::parse(&input.text()?),
+            StructureFormat::Mol2 => mol2::parse(&input.text()?),
+            StructureFormat::Cif => parse_cif_auto(&input.text()?),
+            StructureFormat::Mmcif => mmcif::parse(&input.text()?),
+            StructureFormat::LammpsData => lammps_data::parse(&input.text()?),
+            StructureFormat::Prmtop => amber::parse_prmtop(&input.text()?),
+            StructureFormat::LammpsDump => {
+                lammpstrj::parse_lammpstrj_structure_source(input.source()?)
+            }
+            StructureFormat::AseTraj => traj::parse_traj(&input.bytes()?),
         }
     }
 }
@@ -455,10 +465,12 @@ impl TrajectoryFormat {
     /// Parse `input` as this format.
     pub fn parse(self, input: FormatInput<'_>) -> Result<TrajectoryData, String> {
         match self {
-            TrajectoryFormat::Xtc => crate::xtc::parse_xtc(input.bytes()),
-            TrajectoryFormat::Dcd => crate::dcd::parse_dcd(input.bytes()),
-            TrajectoryFormat::NetCdf => crate::netcdf::parse_netcdf(input.bytes()),
-            TrajectoryFormat::LammpsDump => crate::lammpstrj::parse_lammpstrj(input.text()?),
+            TrajectoryFormat::Xtc => crate::xtc::parse_xtc(&input.bytes()?),
+            TrajectoryFormat::Dcd => crate::dcd::parse_dcd(&input.bytes()?),
+            TrajectoryFormat::NetCdf => crate::netcdf::parse_netcdf(&input.bytes()?),
+            TrajectoryFormat::LammpsDump => {
+                crate::lammpstrj::parse_lammpstrj_source(input.source()?)
+            }
         }
     }
 }
@@ -522,6 +534,7 @@ pub fn registry_json() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader::assert_same_in_parts;
     use std::collections::HashSet;
 
     macro_rules! fixture {
@@ -735,6 +748,7 @@ mod tests {
             );
         }
         for (format, text, direct) in cases {
+            assert_same_in_parts(text, |source| format.parse(FormatInput::Text(source)));
             let via_registry = parse_structure(format, text);
             match (via_registry, direct) {
                 (Ok(a), Ok(b)) => {

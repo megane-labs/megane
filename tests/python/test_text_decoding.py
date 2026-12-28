@@ -7,13 +7,15 @@ a Latin-1 ``Å`` (0xC5) in a REMARK raised ``UnicodeDecodeError`` in ``view()``,
 Windows kernel decoded every file as cp932 / cp1252).
 """
 
+import io
 import json
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from megane.parsers.common import read_text
+from megane import megane_parser
+from megane.parsers.common import open_text, read_text
 from megane.parsers.dispatch import TEXT_PARSERS, load_structure_file, structure_ext
 
 FIXTURES = Path(__file__).parent.parent / "fixtures"
@@ -89,6 +91,31 @@ def test_a_byte_order_mark_is_dropped_like_the_browser_does(tmp_path, name):
     assert loaded.n_atoms == original.n_atoms
     np.testing.assert_array_equal(loaded.positions, original.positions)
     np.testing.assert_array_equal(loaded.elements, original.elements)
+
+
+@pytest.mark.parametrize("name", [*BOM_FIXTURES, "water_100k.pdb"])
+def test_a_parser_reads_an_open_file_like_its_text(name):
+    parse = getattr(megane_parser, TEXT_PARSERS[structure_ext(name)])
+    with open_text(FIXTURES / name) as file:
+        from_file = parse(file)
+    from_text = parse(read_text(FIXTURES / name))
+    assert from_file.n_atoms > 0
+    for field in ("frames", "elements", "bonds", "box_matrix"):
+        np.testing.assert_array_equal(getattr(from_file, field), getattr(from_text, field))
+
+
+def test_what_an_open_file_raises_reaches_the_caller():
+    class Stale(io.StringIO):
+        def read(self, size=-1):
+            raise OSError("stale file handle")
+
+    for parse in (megane_parser.parse_xyz, megane_parser.parse_gro):
+        with pytest.raises(OSError, match="stale file handle"):
+            parse(Stale())
+        with pytest.raises(TypeError):
+            parse(io.BytesIO(b"not opened for reading text"))
+        with pytest.raises(TypeError):
+            parse(5)
 
 
 @pytest.mark.parametrize(

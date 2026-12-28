@@ -8,7 +8,7 @@ from megane import megane_parser
 from megane.parsers.common import (
     InMemoryTrajectory,
     Structure,
-    read_text,
+    open_text,
     structure_and_trajectory_from_result,
     trajectory_from_traj_result,
 )
@@ -32,9 +32,8 @@ def load_lammpstrj(dump_path: str) -> InMemoryTrajectory:
         InMemoryTrajectory with frame-by-frame access.
     """
     logger.debug("Loading LAMMPS dump file: %s", dump_path)
-    text = read_text(dump_path)
-
-    result = megane_parser.parse_lammpstrj(text)
+    with open_text(dump_path) as file:
+        result = megane_parser.parse_lammpstrj(file)
     trajectory = trajectory_from_traj_result(result)
 
     if trajectory.heterogeneous:
@@ -73,9 +72,8 @@ def load_lammpstrj_structure(dump_path: str) -> tuple[Structure, InMemoryTraject
         Tuple of (Structure, InMemoryTrajectory).
     """
     logger.debug("Loading LAMMPS dump as structure: %s", dump_path)
-    text = read_text(dump_path)
-
-    result = megane_parser.parse_lammpstrj_structure(text)
+    with open_text(dump_path) as file:
+        result = megane_parser.parse_lammpstrj_structure(file)
 
     structure, trajectory = structure_and_trajectory_from_result(result)
     n_atoms = structure.n_atoms

@@ -1,9 +1,126 @@
-//! Reading a text by lines and by the columns of a line.
+//! Reading the text of a file, whole or in parts, by lines and by columns.
 //!
 //! Large coordinate files hold millions of short lines. The parsers of the
 //! formats they come in read an atom line with a [`TextReader`], in one pass
 //! over its bytes, instead of finding its end, splitting it and parsing the
-//! pieces.
+//! pieces. A [`TextSource`] lets them do so without the whole file in memory.
+
+use std::borrow::Cow;
+
+/// The text of a file, for a parser that reads it front to back.
+pub enum TextSource<'a> {
+    /// All of it.
+    Whole(&'a str),
+    /// A function that reads the file: it appends the next text, about as many
+    /// bytes as it is asked for, and nothing once the file has ended.
+    Parts(&'a mut dyn FnMut(&mut String, usize) -> Result<(), String>),
+}
+
+/// How much of a file is read at a time.
+const PART_BYTES: usize = 1 << 20;
+
+impl<'a> TextSource<'a> {
+    /// The whole text, for a parser that needs it at once.
+    pub(crate) fn into_text(self) -> Result<Cow<'a, str>, String> {
+        let read_part = match self {
+            TextSource::Whole(text) => return Ok(Cow::Borrowed(text)),
+            TextSource::Parts(read_part) => read_part,
+        };
+        let mut text = String::new();
+        loop {
+            let len = text.len();
+            read_part(&mut text, PART_BYTES)?;
+            if text.len() == len {
+                return Ok(Cow::Owned(text));
+            }
+        }
+    }
+
+    /// Call `read_next` for one line or frame after the other until it returns
+    /// false: there is no more of them.
+    ///
+    /// As long as there is more of the file, `read_next` may return false, or
+    /// fail, only because the text ends too early. It is then called again for
+    /// the same line or frame with more text, so it must not keep anything of it
+    /// before. It is told whether the text it gets runs to the end of the file.
+    pub(crate) fn read(
+        self,
+        mut read_next: impl FnMut(&mut TextReader, bool) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let read_part = match self {
+            TextSource::Whole(text) => {
+                let mut reader = TextReader::new(text);
+                while read_next(&mut reader, true)? {}
+                return Ok(());
+            }
+            TextSource::Parts(read_part) => read_part,
+        };
+        let mut text = String::new();
+        let mut lines_read = 0;
+        let mut frame_len = 0;
+        loop {
+            // As much again as there is, so that a long frame soon fits.
+            let len = text.len();
+            read_part(&mut text, len.max(PART_BYTES))?;
+            let is_last = text.len() == len;
+            // The last line may go on in the next part.
+            let lines = match is_last {
+                true => len,
+                false => text.rfind('\n').map_or(0, |at| at + 1),
+            };
+            let mut reader = TextReader {
+                text: &text[..lines],
+                pos: 0,
+                lines_read,
+            };
+            let mut unread = reader;
+            // Frames are about as long as each other: do not begin one when there
+            // is clearly less text left.
+            while is_last || reader.rest().len() >= frame_len {
+                match read_next(&mut reader, is_last) {
+                    Ok(true) => {}
+                    end if is_last => return end.map(drop),
+                    _ => break,
+                }
+                frame_len = (reader.pos - unread.pos) / 8 * 7;
+                unread = reader;
+            }
+            lines_read = unread.lines_read;
+            let end = unread.pos;
+            text.drain(..end);
+        }
+    }
+}
+
+/// Check that `parse` gives the same for a file with this `text` read in parts,
+/// short and long, as for the whole text. Test helper for the parsers.
+#[cfg(test)]
+pub(crate) fn assert_same_in_parts<T: PartialEq>(
+    text: &str,
+    parse: impl Fn(TextSource) -> Result<T, String>,
+) {
+    let whole = parse(TextSource::Whole(text));
+    for len in [7, 200] {
+        let mut rest = text.chars();
+        let mut read_part = |part: &mut String, _| {
+            part.extend(rest.by_ref().take(len));
+            Ok(())
+        };
+        let in_parts = parse(TextSource::Parts(&mut read_part));
+        assert!(in_parts == whole, "parts of {len}: {text:?}");
+    }
+}
+
+/// `text` cut off after each of its characters, and with each of them replaced.
+/// Test helper for the parsers.
+#[cfg(test)]
+pub(crate) fn damaged(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.char_indices().flat_map(move |(at, character)| {
+        let end = at + character.len_utf8();
+        let replaced = format!("{}x{}", &text[..at], &text[end..]);
+        [text[..end].to_string(), replaced]
+    })
+}
 
 /// Reads a text front to back, by whole lines or by the columns of a line.
 #[derive(Clone, Copy)]
@@ -29,6 +146,14 @@ impl<'a> TextReader<'a> {
         &self.text[self.pos..]
     }
 
+    /// The text from here on, for a parser that reads all of its lines at once
+    /// and does not need them counted.
+    pub(crate) fn take_rest(&mut self) -> &'a str {
+        let rest = self.rest();
+        self.pos = self.text.len();
+        rest
+    }
+
     /// Whether `n` more lines follow.
     pub(crate) fn has_lines(&self, n: usize) -> bool {
         n == 0 || self.rest().lines().nth(n - 1).is_some()
@@ -38,10 +163,17 @@ impl<'a> TextReader<'a> {
     /// one; `None` at the end of the text. Read from its start on, a line is the
     /// one [`str::lines`] yields.
     pub(crate) fn next_line(&mut self) -> Option<&'a str> {
-        let line = self.rest().split_inclusive('\n').next()?;
-        self.pos += line.len();
+        let rest = self.rest();
+        if rest.is_empty() {
+            return None;
+        }
         self.lines_read += 1;
-        line.lines().next()
+        let Some((line, _)) = rest.split_once('\n') else {
+            self.pos = self.text.len();
+            return Some(rest);
+        };
+        self.pos += line.len() + 1;
+        Some(line.strip_suffix('\r').unwrap_or(line))
     }
 
     /// Go on in the next line.
@@ -243,6 +375,70 @@ mod tests {
             }
             assert_eq!(lines.next_line(), None, "{text:?}");
             assert!(lines.has_lines(0) && !lines.has_lines(1), "{text:?}");
+        }
+    }
+
+    /// Read frames of a count and as many lines after it, and return the line that
+    /// each of them ends in.
+    fn frame_ends(source: TextSource) -> Result<Vec<usize>, String> {
+        let mut ends = Vec::new();
+        source.read(|reader, _| {
+            let Some(count) = reader.next_line() else {
+                return Ok(false);
+            };
+            let Ok(count) = count.parse() else {
+                return Err(format!("no count in line {}", reader.lines_read));
+            };
+            if !reader.has_lines(count) {
+                return Err(format!("the frame of line {} is cut", reader.lines_read));
+            }
+            for _ in 0..count {
+                reader.next_line();
+            }
+            ends.push(reader.lines_read);
+            Ok(true)
+        })?;
+        Ok(ends)
+    }
+
+    #[test]
+    fn a_file_is_read_in_parts_of_any_length() {
+        let text = "0\n2\nab\nc\n1\r\né\r\n0";
+        assert_eq!(frame_ends(TextSource::Whole(text)), Ok(vec![1, 4, 6, 7]));
+        for text in damaged(text) {
+            assert_same_in_parts(&text, frame_ends);
+            assert_same_in_parts(&text, |source| source.into_text().map(String::from));
+        }
+    }
+
+    #[test]
+    fn a_file_read_in_parts_is_not_held_whole() {
+        let mut parts = 0;
+        let mut read_part = |text: &mut String, len| {
+            assert!(text.len() < 10, "{text}");
+            assert_eq!(len, PART_BYTES);
+            parts += 1;
+            if parts <= 3 {
+                text.push_str(&"2\nabc\nde\n".repeat(len / 9));
+            }
+            Ok(())
+        };
+        let ends = frame_ends(TextSource::Parts(&mut read_part)).unwrap();
+        assert_eq!(ends.len(), 3 * (PART_BYTES / 9));
+        assert_eq!(ends.last(), Some(&(3 * ends.len())));
+    }
+
+    #[test]
+    fn an_error_of_the_file_ends_the_reading() {
+        let whole_text = |source: TextSource| source.into_text().map(|_| Vec::new());
+        for read in [frame_ends, whole_text] {
+            let mut parts = vec!["0\n"];
+            let mut read_part = |text: &mut String, _| {
+                text.push_str(parts.pop().ok_or("no such device")?);
+                Ok(())
+            };
+            let result = read(TextSource::Parts(&mut read_part));
+            assert_eq!(result, Err("no such device".to_string()));
         }
     }
 

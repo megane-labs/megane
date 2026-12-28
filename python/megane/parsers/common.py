@@ -5,13 +5,13 @@ from __future__ import annotations
 import os
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Union
+from typing import Any, TextIO, Union
 
 import numpy as np
 
 
-def read_text(path: str | os.PathLike[str]) -> str:
-    """A text file's contents, decoded the way the browser hosts decode it.
+def open_text(path: str | os.PathLike[str]) -> TextIO:
+    """Open a text file, decoded the way the browser hosts decode it.
 
     ``File.text()`` / ``TextDecoder`` read UTF-8, drop a leading byte-order
     mark and replace invalid bytes with U+FFFD, so a PDB with a Latin-1 ``Å``
@@ -19,8 +19,17 @@ def read_text(path: str | os.PathLike[str]) -> str:
     instead (strict UTF-8 on Linux and macOS, cp932 or cp1252 on Windows)
     raised ``UnicodeDecodeError`` for the same file in ``view()``,
     ``set_pipeline()`` and ``megane serve``.
+
+    A ``megane_parser`` text parser takes the open file as well as its contents.
+    The readers of the formats that hold many frames (XYZ, PDB, LAMMPS dump) then
+    never have the whole text in memory.
     """
-    with open(path, encoding="utf-8-sig", errors="replace") as f:
+    return open(path, encoding="utf-8-sig", errors="replace")
+
+
+def read_text(path: str | os.PathLike[str]) -> str:
+    """The contents of a text file, decoded as by :func:`open_text`."""
+    with open_text(path) as f:
         return f.read()
 
 

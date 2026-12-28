@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::atomic::{any_case_symbol_to_atomic_num, element_from_atom_name_in_residue};
 use crate::cell::checked_cell_params_to_matrix;
-use crate::reader::number;
+use crate::reader::{number, TextSource};
 use crate::structure::{ss_type_at, FrameChange, HeteroFramesBuilder, ParsedStructure, SsRange};
 
 /// Parsed atom data from a single ATOM/HETATM line.
@@ -257,7 +257,12 @@ fn parse_conect_line(line: &str, serial_to_index: &HashMap<i32, usize>) -> Vec<(
 
 /// Parse a PDB file text into structured data.
 pub fn parse(text: &str) -> Result<ParsedStructure, String> {
-    parse_impl(text, false)
+    parse_source(TextSource::Whole(text))
+}
+
+/// [`parse`] for a file that need not be held whole.
+pub fn parse_source(source: TextSource) -> Result<ParsedStructure, String> {
+    parse_impl(source, false)
 }
 
 /// Parse ONLY the first model of a (possibly multi-MODEL) PDB into a
@@ -266,7 +271,7 @@ pub fn parse(text: &str) -> Result<ParsedStructure, String> {
 /// for records (CONECT/CRYST) but their coordinates are not retained. Backs the
 /// lazy PDB decode path (frame 0 renders immediately; extra models stream in).
 pub fn parse_frame0(text: &str) -> Result<ParsedStructure, String> {
-    parse_impl(text, true)
+    parse_impl(TextSource::Whole(text), true)
 }
 
 /// Parse model 0 from a (possibly truncated) PDB *prefix* — the first chunk of a
@@ -288,7 +293,7 @@ pub fn parse_frame0_prefix(text: &str, is_whole_file: bool) -> Result<ParsedStru
 /// coordinates of models after the first are not retained, so
 /// `frame_positions_flat` comes back empty (topology is still taken from model 0
 /// exactly as the full parse does).
-fn parse_impl(text: &str, frame0_only: bool) -> Result<ParsedStructure, String> {
+fn parse_impl(source: TextSource, frame0_only: bool) -> Result<ParsedStructure, String> {
     let mut box_matrix: Option<[f32; 9]> = None;
     let mut warnings: Vec<String> = Vec::new();
     let mut serial_to_index: HashMap<i32, usize> = HashMap::new();
@@ -352,82 +357,86 @@ fn parse_impl(text: &str, frame0_only: bool) -> Result<ParsedStructure, String> 
         }};
     }
 
-    for line in text.lines() {
-        let record = record_name(line);
+    source.read(|reader, _| {
+        let text = reader.take_rest();
+        for line in text.lines() {
+            let record = record_name(line);
 
-        match record {
-            "HELIX" => {
-                if let Some(r) = parse_helix_range(line) {
-                    ss_ranges.push(r);
-                }
-            }
-            "SHEET" => {
-                if let Some(r) = parse_sheet_range(line) {
-                    ss_ranges.push(r);
-                }
-            }
-            "MODEL" => {
-                // A new MODEL ends one left without its ENDMDL.
-                if model_open && !current_model.is_empty() {
-                    close_model!();
-                }
-                has_model_record = true;
-                model_open = true;
-                current_model.clear();
-                current_labels.clear();
-                current_chain_ids.clear();
-                current_bfactors.clear();
-            }
-            "ENDMDL" => {
-                close_model!();
-                model_open = false;
-            }
-            "CRYST1" if box_matrix.is_none() => match parse_cryst1(line) {
-                Ok(cell) => box_matrix = cell,
-                Err(why) if !warnings.contains(&why) => warnings.push(why),
-                Err(_) => {}
-            },
-            "ATOM" | "HETATM" => {
-                // Only the first model is described: serials for CONECT, Cα
-                // records and per-atom metadata.
-                let is_described = !has_model_record || first_model.is_none();
-                if frame0_only && !is_described {
-                    continue;
-                }
-                if let Some((serial, atom)) = parse_atom_line(line) {
-                    if is_described {
-                        serials.extend(serial.map(|serial| (serial, current_model.len())));
-                        if let Some((chain_id, res_num)) = parse_ca_info(line) {
-                            raw_ca.push((current_model.len(), chain_id, res_num));
-                        }
+            match record {
+                "HELIX" => {
+                    if let Some(r) = parse_helix_range(line) {
+                        ss_ranges.push(r);
                     }
-                    // Frame-0-only parse: don't retain extra models' coordinates
-                    // or per-atom metadata (they are decoded lazily on demand).
-                    if frame0_only && first_model.is_some() {
+                }
+                "SHEET" => {
+                    if let Some(r) = parse_sheet_range(line) {
+                        ss_ranges.push(r);
+                    }
+                }
+                "MODEL" => {
+                    // A new MODEL ends one left without its ENDMDL.
+                    if model_open && !current_model.is_empty() {
+                        close_model!();
+                    }
+                    has_model_record = true;
+                    model_open = true;
+                    current_model.clear();
+                    current_labels.clear();
+                    current_chain_ids.clear();
+                    current_bfactors.clear();
+                }
+                "ENDMDL" => {
+                    close_model!();
+                    model_open = false;
+                }
+                "CRYST1" if box_matrix.is_none() => match parse_cryst1(line) {
+                    Ok(cell) => box_matrix = cell,
+                    Err(why) if !warnings.contains(&why) => warnings.push(why),
+                    Err(_) => {}
+                },
+                "ATOM" | "HETATM" => {
+                    // Only the first model is described: serials for CONECT, Cα
+                    // records and per-atom metadata.
+                    let is_described = !has_model_record || first_model.is_none();
+                    if frame0_only && !is_described {
                         continue;
                     }
-                    if is_described {
-                        // Extract residue label: resName (cols 17-20) + resSeq (cols 22-26)
-                        let res_name = col(line, 17, 20).map_or("", str::trim);
-                        let res_seq = col(line, 22, 26).map_or("", str::trim);
-                        current_labels.push([res_name, res_seq].concat());
-                        // parse_atom_line guarantees line.len() >= 54, so col 21 is always safe
-                        current_chain_ids.push(line.as_bytes()[21]);
-                        // Extract B-factor (cols 60-66, 0-indexed); absent in truncated lines
-                        let bfactor = col(line, 60, 66).and_then(number).unwrap_or(0.0);
-                        current_bfactors.push(bfactor);
+                    if let Some((serial, atom)) = parse_atom_line(line) {
+                        if is_described {
+                            serials.extend(serial.map(|serial| (serial, current_model.len())));
+                            if let Some((chain_id, res_num)) = parse_ca_info(line) {
+                                raw_ca.push((current_model.len(), chain_id, res_num));
+                            }
+                        }
+                        // Frame-0-only parse: don't retain extra models' coordinates
+                        // or per-atom metadata (they are decoded lazily on demand).
+                        if frame0_only && first_model.is_some() {
+                            continue;
+                        }
+                        if is_described {
+                            // Extract residue label: resName (cols 17-20) + resSeq (cols 22-26)
+                            let res_name = col(line, 17, 20).map_or("", str::trim);
+                            let res_seq = col(line, 22, 26).map_or("", str::trim);
+                            current_labels.push([res_name, res_seq].concat());
+                            // parse_atom_line guarantees line.len() >= 54, so col 21 is always safe
+                            current_chain_ids.push(line.as_bytes()[21]);
+                            // Extract B-factor (cols 60-66, 0-indexed); absent in truncated lines
+                            let bfactor = col(line, 60, 66).and_then(number).unwrap_or(0.0);
+                            current_bfactors.push(bfactor);
+                        }
+                        current_model.push(atom);
                     }
-                    current_model.push(atom);
                 }
+                "CONECT" => {
+                    serial_to_index.extend(serials.drain(..));
+                    let bonds = parse_conect_line(line, &serial_to_index);
+                    conect_bonds.extend(bonds);
+                }
+                _ => {}
             }
-            "CONECT" => {
-                serial_to_index.extend(serials.drain(..));
-                let bonds = parse_conect_line(line, &serial_to_index);
-                conect_bonds.extend(bonds);
-            }
-            _ => {}
         }
-    }
+        Ok(!text.is_empty())
+    })?;
 
     // A model still open at the end of the file (`MODEL 1 … END` with no
     // ENDMDL, or a truncated last model) is kept like a terminated one.
@@ -767,6 +776,7 @@ pub fn decode_model_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader::{assert_same_in_parts, damaged};
 
     /// Fixed-column records are read by byte column, so a multi-byte UTF-8
     /// character that straddles a field boundary leaves that field unread
@@ -1294,6 +1304,15 @@ ATOM      1  O   HOH A   1       3.000   0.000   0.000  1.00  0.00           O
 ATOM      2  H1  HOH A   1       3.500   0.000   0.000  1.00  0.00           H
 ENDMDL
 ";
+
+    #[test]
+    fn a_file_is_read_in_parts_like_its_whole_text() {
+        for text in [MULTI_MODEL_PDB, CONECT_PARTIAL_PDB] {
+            for text in damaged(text) {
+                assert_same_in_parts(&text, parse_source);
+            }
+        }
+    }
 
     #[test]
     fn uniform_multi_model_keeps_fast_path() {

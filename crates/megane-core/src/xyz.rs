@@ -11,7 +11,7 @@ fn element_number(token: &str) -> u8 {
     }
 }
 use crate::bonds;
-use crate::reader::TextReader;
+use crate::reader::{TextReader, TextSource};
 use crate::structure::{FrameChange, HeteroFramesBuilder};
 use crate::trajectory::{ScalarChannel, ScalarFrame, VectorChannel, VectorFrame};
 /// XYZ text format parser.
@@ -313,11 +313,11 @@ fn record_channels(
 }
 
 pub fn parse(text: &str) -> Result<crate::structure::ParsedStructure, String> {
-    let mut reader = TextReader::new(text);
-    if !reader.has_lines(2) {
-        return Err("XYZ file too short".into());
-    }
+    parse_source(TextSource::Whole(text))
+}
 
+/// [`parse`] for a file that need not be held whole.
+pub fn parse_source(source: TextSource) -> Result<crate::structure::ParsedStructure, String> {
     let mut first_positions: Option<Vec<f32>> = None;
     let mut first_elements: Option<Vec<u8>> = None;
     let mut first_labels: Option<Vec<String>> = None;
@@ -331,11 +331,18 @@ pub fn parse(text: &str) -> Result<crate::structure::ParsedStructure, String> {
     // Per-atom channels declared by extXYZ Properties, accumulated per frame.
     let mut channel_accums: Vec<ChannelAccum> = Vec::new();
 
-    while let Some(line) = reader.next_line() {
+    // An incomplete frame at the end of the file is skipped.
+    source.read(|reader, _| {
+        if reader.lines_read == 0 && !reader.has_lines(2) {
+            return Err("XYZ file too short".into());
+        }
+        let Some(line) = reader.next_line() else {
+            return Ok(false);
+        };
         // Line 1: atom count
         let count_line = line.trim();
         if count_line.is_empty() {
-            continue;
+            return Ok(true);
         }
         let n_atoms: usize = count_line
             .parse()
@@ -343,14 +350,14 @@ pub fn parse(text: &str) -> Result<crate::structure::ParsedStructure, String> {
 
         // Line 2: comment — parse this frame's lattice and channel plan.
         let Some(comment) = reader.next_line() else {
-            break; // incomplete frame, skip
+            return Ok(false);
         };
         let frame_lattice = parse_lattice(comment);
         let plan = channel_plan(comment);
 
         let is_first = first_positions.is_none();
-        let Some(atoms) = read_atoms(&mut reader, n_atoms, &plan, is_first)? else {
-            break; // incomplete frame, skip
+        let Some(atoms) = read_atoms(reader, n_atoms, &plan, is_first)? else {
+            return Ok(false);
         };
 
         if let Some(data) = atoms.channels {
@@ -369,7 +376,7 @@ pub fn parse(text: &str) -> Result<crate::structure::ParsedStructure, String> {
             first_positions = Some(atoms.positions);
             first_elements = Some(atoms.elements);
             first_labels = Some(atoms.labels);
-            continue;
+            return Ok(true);
         }
 
         // Extra frame: every frame is kept (jagged), unlike the old fixed-stride
@@ -388,7 +395,8 @@ pub fn parse(text: &str) -> Result<crate::structure::ParsedStructure, String> {
             frame_lattice.or(box_matrix),
             change,
         );
-    }
+        Ok(true)
+    })?;
 
     let positions = first_positions.ok_or("XYZ file contains no atoms")?;
     // SAFETY: first_elements is always set when first_positions is set
@@ -755,6 +763,20 @@ pub fn decode_frame_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader::{assert_same_in_parts, damaged};
+
+    #[test]
+    fn a_file_is_read_in_parts_like_its_whole_text() {
+        for text in [
+            include_str!("../../../tests/fixtures/water_md.extxyz"),
+            include_str!("../../../tests/fixtures/hetero_atoms.xyz"),
+            "\n1\n\nH 0 0 0 a\u{e9}\n\n0\n",
+        ] {
+            for text in damaged(text) {
+                assert_same_in_parts(&text, parse_source);
+            }
+        }
+    }
 
     /// Some writers put the atomic number in the element column (`8 0 0 0`).
     /// An explicit atomic number is the most authoritative element field, so

@@ -20,7 +20,7 @@
 /// lane additionally surfaces every remaining numeric per-atom column
 /// (q, mol, c_*/f_*/v_* computes, …) as a scalar channel.
 use crate::bonds;
-use crate::reader::TextReader;
+use crate::reader::{TextReader, TextSource};
 use crate::structure::{FrameChange, HeteroFramesBuilder, ParsedStructure};
 use crate::trajectory::{ScalarChannel, ScalarFrame, TrajectoryData, VectorChannel, VectorFrame};
 use std::collections::HashSet;
@@ -819,10 +819,11 @@ pub fn decode_frame_at(
 
 /// Parse a LAMMPS dump trajectory text.
 pub fn parse_lammpstrj(text: &str) -> Result<LammpstrjData, String> {
-    if text.is_empty() {
-        return Err("Empty file".to_string());
-    }
+    parse_lammpstrj_source(TextSource::Whole(text))
+}
 
+/// [`parse_lammpstrj`] for a file that need not be held whole.
+pub fn parse_lammpstrj_source(source: TextSource) -> Result<LammpstrjData, String> {
     // Frame-major flat coordinates (frame count unknown up front → amortized growth).
     let mut frame_positions_flat: Vec<f32> = Vec::new();
     let mut n_frames: usize = 0;
@@ -850,33 +851,38 @@ pub fn parse_lammpstrj(text: &str) -> Result<LammpstrjData, String> {
     // A frame the reader drops, reported rather than silently lost (rule #11).
     let mut warnings: Vec<String> = Vec::new();
 
-    let mut reader = TextReader::new(text);
-    while let Some(line) = reader.next_line() {
+    source.read(|reader, is_last| {
+        let Some(line) = reader.next_line() else {
+            return match reader.lines_read {
+                0 => Err("Empty file".to_string()),
+                _ => Ok(false),
+            };
+        };
         if line.trim() != "ITEM: TIMESTEP" {
-            continue;
+            return Ok(true);
         }
         if reader.rest().is_empty() {
-            break;
+            return Ok(false);
         }
 
         // Whether to capture the per-atom `type` column this frame: frame 0
         // (always, to seed the backfill) or any frame once the atom count has
         // diverged (GCMC/deposition) — its new atoms need per-frame elements.
-        let frame = reader;
-        let read = read_frame_header(&mut reader).and_then(|header| {
+        let frame = *reader;
+        let read = read_frame_header(reader).and_then(|header| {
             let want_types = n_frames == 0 || varies_atoms || header.n_atoms != n_atoms;
-            let atoms = read_atom_block(&mut reader, &header, want_types, false)?;
+            let atoms = read_atom_block(reader, &header, want_types, false)?;
             Ok((header, atoms))
         });
         let (header, (positions, types, vectors, _scalars)) = match read {
             // A later frame whose header is whole but whose atom lines run past
             // the end of the file (a dump cut off mid-write) is dropped, as the
             // index scan drops it.
-            Err(_) if n_frames > 0 && ends_in_atom_lines(frame) => {
+            Err(_) if is_last && n_frames > 0 && ends_in_atom_lines(frame) => {
                 warnings.push(format!(
                     "Dropped the last frame (frame {n_frames}): the file ends inside its atom lines"
                 ));
-                break;
+                return Ok(false);
             }
             read => read?,
         };
@@ -958,7 +964,8 @@ pub fn parse_lammpstrj(text: &str) -> Result<LammpstrjData, String> {
                 });
             }
         }
-    }
+        Ok(true)
+    })?;
 
     if n_frames == 0 {
         return Err("No frames found in file".to_string());
@@ -1048,10 +1055,11 @@ pub fn parse_lammpstrj(text: &str) -> Result<LammpstrjData, String> {
 /// parsers do; a uniform dump keeps `hetero: None`. Extra numeric per-atom dump
 /// columns (q, mol, computes, …) surface as frame-synced `scalar_channels`.
 pub fn parse_lammpstrj_structure(text: &str) -> Result<ParsedStructure, String> {
-    if text.is_empty() {
-        return Err("Empty file".to_string());
-    }
+    parse_lammpstrj_structure_source(TextSource::Whole(text))
+}
 
+/// [`parse_lammpstrj_structure`] for a file that need not be held whole.
+pub fn parse_lammpstrj_structure_source(source: TextSource) -> Result<ParsedStructure, String> {
     // Frame-0 topology.
     let mut n_atoms = 0usize;
     let mut positions: Vec<f32> = Vec::new();
@@ -1074,27 +1082,32 @@ pub fn parse_lammpstrj_structure(text: &str) -> Result<ParsedStructure, String> 
     let mut scalar_frames: Vec<Vec<ScalarFrame>> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    let mut reader = TextReader::new(text);
-    while let Some(line) = reader.next_line() {
+    source.read(|reader, is_last| {
+        let Some(line) = reader.next_line() else {
+            return match reader.lines_read {
+                0 => Err("Empty file".to_string()),
+                _ => Ok(false),
+            };
+        };
         if line.trim() != "ITEM: TIMESTEP" {
-            continue;
+            return Ok(true);
         }
-        let header = read_frame_header(&mut reader)?;
+        let header = read_frame_header(reader)?;
         let frame_atoms = header.n_atoms;
         let frame_box = header.box_matrix;
-        let atom_lines = reader;
+        let atom_lines = *reader;
         // want_types=true so the `type` column (when present) becomes the
         // per-atom element proxy; want_scalars=true so extra numeric columns
         // become scalar channels. read_atom_block already applies scaled-coord
         // conversion, image-flag decoding, and id-sorting.
-        let block = read_atom_block(&mut reader, &header, true, true);
-        if frame_idx > 0 && block.is_err() && !atom_lines.has_lines(frame_atoms) {
+        let block = read_atom_block(reader, &header, true, true);
+        if is_last && frame_idx > 0 && block.is_err() && !atom_lines.has_lines(frame_atoms) {
             // A later frame cut off inside its atom lines: drop it (as the
             // trajectory lane and the index do) and say so.
             warnings.push(format!(
                 "Dropped the last frame (frame {frame_idx}): the file ends inside its atom lines"
             ));
-            break;
+            return Ok(false);
         }
         let (frame_positions, frame_types, _vectors, frame_scalars) = block?;
         // A dump without a `type` column yields empty types → all element 0.
@@ -1149,7 +1162,8 @@ pub fn parse_lammpstrj_structure(text: &str) -> Result<ParsedStructure, String> 
         }
 
         frame_idx += 1;
-    }
+        Ok(true)
+    })?;
 
     if frame_idx == 0 {
         return Err("No frames found in file".to_string());
@@ -1213,6 +1227,7 @@ pub fn parse_lammpstrj_structure(text: &str) -> Result<ParsedStructure, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader::{assert_same_in_parts, damaged};
 
     fn sample_dump() -> &'static str {
         "ITEM: TIMESTEP\n\
@@ -1239,6 +1254,16 @@ mod tests {
          2 2 4.1 5.1 6.1\n\
          1 1 1.1 2.1 3.1\n\
          3 2 7.1 8.1 9.1\n"
+    }
+
+    #[test]
+    fn a_file_is_read_in_parts_like_its_whole_text() {
+        for text in [sample_dump(), velocity_dump()] {
+            for text in damaged(text) {
+                assert_same_in_parts(&text, parse_lammpstrj_source);
+                assert_same_in_parts(&text, parse_lammpstrj_structure_source);
+            }
+        }
     }
 
     #[test]
