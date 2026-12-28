@@ -204,6 +204,39 @@ describe("WidgetViewer pipeline coordinates", () => {
     expect(viewportProps().frame).toBe(delivered);
   });
 
+  it("has bonds looked for in the frames ahead only while they are drawn as they come", () => {
+    const bonded = (mode: string) => {
+      const config = pipeline({ type: "wrap", mode });
+      return JSON.stringify({
+        ...config,
+        nodes: [
+          ...config.nodes,
+          { type: "add_bond", id: "add_bond-1", bondSource: "distance", ...at },
+        ],
+        edges: [
+          ...config.edges,
+          edge("middle-1", "add_bond-1", "particle"),
+          edge("add_bond-1", "viewport-1", "bond"),
+        ],
+      });
+    };
+    const frames = {
+      kind: "stream" as const,
+      meta: { nFrames: 3, timestepPs: 0, nAtoms: 2 },
+      getFrame: () => null,
+      setBondSearch: vi.fn(),
+    };
+    const { update } = mount(pipeline(WRAP), { totalFrames: 3, frames });
+    expect(frames.setBondSearch).toHaveBeenLastCalledWith(null);
+    update({ totalFrames: 3, frames, pipelineJson: bonded("none") });
+    expect(frames.setBondSearch).toHaveBeenLastCalledWith(
+      expect.objectContaining({ nAtoms: 2, elements: new Uint8Array([18, 18]) }),
+    );
+    // Its bonds are found where the Wrap node leaves the atoms.
+    update({ totalFrames: 3, frames, pipelineJson: bonded("wrap") });
+    expect(frames.setBondSearch).toHaveBeenLastCalledWith(null);
+  });
+
   it("gives the pipeline a trajectory source only while there are frames", () => {
     const { store, update } = mount(pipeline(WRAP));
     expect(store.getState().fileProvider).toBeNull();

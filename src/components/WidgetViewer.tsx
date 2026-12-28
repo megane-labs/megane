@@ -139,7 +139,7 @@ export function WidgetViewer({
   currentFrame,
   totalFrames,
   onSeek,
-  frames,
+  frames = null,
   onRest,
   selectedAtoms,
   onMeasurementChange,
@@ -282,13 +282,14 @@ export function WidgetViewer({
     } else if (
       !provider ||
       provider.meta.nFrames !== totalFrames ||
-      provider.meta.nAtoms !== nAtoms
+      provider.meta.nAtoms !== nAtoms ||
+      provider.source !== frames
     ) {
-      provider = new HostFrameProvider({ nFrames: totalFrames, timestepPs: 0, nAtoms });
+      provider = new HostFrameProvider({ nFrames: totalFrames, timestepPs: 0, nAtoms }, frames);
     }
     hostProviderRef.current = provider;
     if (state.fileProvider !== provider) state.setFileProvider(provider);
-  }, [snapshot, nodeSnapshotsData, pipelineJson, totalFrames, pipelineStore]);
+  }, [snapshot, nodeSnapshotsData, pipelineJson, totalFrames, frames, pipelineStore]);
 
   // Quick Style → Python. Debounced so dragging a slider sends one update, and
   // flushed on unmount so the last change is not lost.
@@ -355,6 +356,7 @@ export function WidgetViewer({
     snapshot: effectiveSnapshot,
     frame: displayFrame,
     bondParams: distanceBond,
+    provider: trajectoryProvider ?? frames,
     onBondCount: setBondCount,
   });
 

@@ -20,6 +20,7 @@ import {
   type DistanceBonds,
 } from "../parsers/inferBondsJS";
 import type { Node } from "@xyflow/react";
+import type { Frame } from "../types";
 import type { PipelineNodeData } from "./execute";
 import type { AddBondParams } from "./types";
 
@@ -51,6 +52,19 @@ export interface BondedAtoms {
   nAtoms: number;
   /** The cell the atoms repeat in, if any. */
   box: Float32Array | null;
+}
+
+/**
+ * The atoms a frame of `structure` shows. Its cell may differ from frame to
+ * frame, and so may the atoms themselves: some are added or removed mid-run,
+ * e.g. an ion implanted every few hundred steps.
+ */
+export function frameAtoms(frame: Frame, structure: BondedAtoms): BondedAtoms {
+  return {
+    elements: frame.elements ?? structure.elements,
+    nAtoms: frame.elements ? frame.nAtoms : structure.nAtoms,
+    box: frame.box ?? structure.box,
+  };
 }
 
 /** All that decides the bonds of some positions besides the positions. */

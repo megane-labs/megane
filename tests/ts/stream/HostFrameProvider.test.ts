@@ -1,4 +1,5 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import { bondSearch } from "@/pipeline/distanceBonds";
 import { HostFrameProvider } from "@/stream/HostFrameProvider";
 import type { Frame } from "@/types";
 
@@ -31,5 +32,15 @@ describe("HostFrameProvider", () => {
 
     provider.setFrame(null);
     expect(provider.getFrame(4)).toBeNull();
+  });
+
+  it("tells the source of the frames which bonds to look for", () => {
+    const meta = { nFrames: 10, timestepPs: 0, nAtoms: 2 };
+    const source = new HostFrameProvider(meta);
+    const told = vi.spyOn(source, "setBondSearch");
+    const search = bondSearch({ elements: new Uint8Array(2), nAtoms: 2, box: null }, {});
+    new HostFrameProvider(meta, source).setBondSearch(search);
+    expect(told).toHaveBeenCalledWith(search);
+    expect(() => new HostFrameProvider(meta).setBondSearch(search)).not.toThrow();
   });
 });

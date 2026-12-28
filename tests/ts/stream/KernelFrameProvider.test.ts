@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { bondSearch, type BondSearch } from "@/pipeline/distanceBonds";
+import { findFrameBonds } from "@/stream/frameBonds";
 import { KernelFrameProvider } from "@/stream/KernelFrameProvider";
 import type { TrajectoryMeta } from "@/types";
 import { frameMessage } from "../protocol/trajectoryMessage";
+
+vi.mock("@/stream/frameBonds", () => ({
+  findFrameBonds: vi.fn((_positions: Float32Array, _search: BondSearch | null, done: () => void) =>
+    done(),
+  ),
+}));
 
 const EPOCH = 3;
 const META: TrajectoryMeta = { nFrames: 100, timestepPs: 0, nAtoms: 2 };
@@ -22,6 +30,7 @@ describe("KernelFrameProvider", () => {
 
   beforeEach(() => {
     send.mockReset();
+    vi.mocked(findFrameBonds).mockClear();
   });
 
   afterEach(() => {
@@ -82,6 +91,31 @@ describe("KernelFrameProvider", () => {
     expect(ready.mock.calls.map(([frame]) => frame.frameId)).toEqual([7]);
     provider.getFrame(1);
     expect(requested()).toEqual([[1, 2, 3, 4, 5, 6, 8, 9]]);
+  });
+
+  it("has a frame's bonds found before it hands the frame out", () => {
+    const provider = open();
+    const elements = new Uint8Array([6, 8]);
+    const search = bondSearch({ elements, nAtoms: 2, box: null }, { bondScale: 1.1 });
+    provider.setBondSearch(search);
+    provider.getFrame(1);
+    let found = () => {};
+    vi.mocked(findFrameBonds).mockImplementationOnce((_positions, _search, done) => {
+      found = done;
+    });
+    answer(provider, [1]);
+    expect(provider.held(1)).toBeNull();
+    expect(provider.pending(1)).toBe(true);
+    found();
+    const frame = provider.held(1)!;
+    expect(findFrameBonds).toHaveBeenCalledWith(frame.positions, search, expect.any(Function));
+    provider.setBondSearch(null);
+    answer(provider, [2]);
+    expect(findFrameBonds).toHaveBeenLastCalledWith(
+      provider.held(2)!.positions,
+      null,
+      expect.any(Function),
+    );
   });
 
   it("leaves other messages alone, and frames of another trajectory", () => {

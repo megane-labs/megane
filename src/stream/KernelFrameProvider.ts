@@ -15,7 +15,9 @@
  */
 
 import type { Frame, TrajectoryMeta } from "../types";
+import { frameAtoms } from "../pipeline/distanceBonds";
 import { decodeFrame } from "../protocol/protocol";
+import { findFrameBonds } from "./frameBonds";
 import { ReadAheadFrameProvider } from "./ReadAheadFrameProvider";
 
 const FRAMES_MESSAGE = "megane:frames";
@@ -56,7 +58,14 @@ export class KernelFrameProvider extends ReadAheadFrameProvider {
   receive(content: unknown, buffers: MessageBuffer[]): void {
     const { type, epoch, failed } = (content ?? {}) as Partial<FramesAnswer>;
     if (type !== FRAMES_MESSAGE || epoch !== this.epoch) return;
-    for (const buffer of buffers) this.deliver(decodeFrame(ownBuffer(buffer)));
+    for (const buffer of buffers) {
+      const frame = decodeFrame(ownBuffer(buffer));
+      const search = this.bondSearch && {
+        ...this.bondSearch,
+        ...frameAtoms(frame, this.bondSearch),
+      };
+      findFrameBonds(frame.positions, search, () => this.deliver(frame));
+    }
     for (const index of failed ?? []) this.fail(index);
   }
 
