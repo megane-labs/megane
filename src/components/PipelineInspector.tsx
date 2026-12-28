@@ -20,7 +20,7 @@ import {
   usePipelineStoreApi,
 } from "../stores/MeganeProvider";
 import { QuickStylePanel, COLOR_MODE_LABELS, REP_LABELS } from "./QuickStylePanel";
-import { getStructureFacts } from "../ai/structureSummary";
+import { getStructureFacts, type StructureFacts } from "../ai/structureSummary";
 import { evaluateSelection, validateQuery } from "../pipeline/selection";
 import {
   buildQueryFromChips,
@@ -132,7 +132,14 @@ export function PipelineInspector() {
   const boxResult = useScopedInspectorStore((s) => s.boxResult);
   const pickedAtom = useScopedInspectorStore((s) => s.pickedAtom);
 
-  const facts = useMemo(() => getStructureFacts(snapshot, atomLabels), [snapshot, atomLabels]);
+  // The panel stays mounted behind the Editor tab. Reading the structure takes a
+  // pass over every atom and label, so it is done once the panel shows; behind
+  // the tab it keeps what it showed last.
+  const lastFacts = useRef<StructureFacts | null>(null);
+  const facts = useMemo(() => {
+    if (isActiveMode) lastFacts.current = getStructureFacts(snapshot, atomLabels);
+    return lastFacts.current;
+  }, [isActiveMode, snapshot, atomLabels]);
 
   // The graph is the only source of truth: layers are re-read from it on every
   // change, so a re-opened .megane.json, an applied template or chat pipeline,
@@ -206,14 +213,14 @@ export function PipelineInspector() {
   const queryValidation = active ? validateQuery(active.query) : { valid: true };
   const activeQuery = active?.query ?? "";
   const selectedCount = useMemo(() => {
-    if (!snapshot || !active || !queryValidation.valid) return null;
+    if (!isActiveMode || !snapshot || !active || !queryValidation.valid) return null;
     try {
       const sel = evaluateSelection(active.query, snapshot, atomLabels);
       return sel === null ? snapshot.nAtoms : sel.size;
     } catch {
       return null;
     }
-  }, [snapshot, atomLabels, active, queryValidation.valid]);
+  }, [isActiveMode, snapshot, atomLabels, active, queryValidation.valid]);
 
   function setActiveQuery(query: string) {
     setCustomQuery(true);

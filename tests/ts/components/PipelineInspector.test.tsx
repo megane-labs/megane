@@ -33,18 +33,40 @@ describe("PipelineInspector", () => {
   beforeEach(() => {
     usePipelineStore.getState().setInspectorLayers([]);
     usePipelineStore.getState().setSnapshot(tinySnapshot());
+    usePipelineUIStore.getState().setMode("inspector");
   });
 
   afterEach(() => {
     cleanup();
     usePipelineStore.getState().setInspectorLayers([]);
     usePipelineStore.getState().setSnapshot(null);
+    usePipelineUIStore.getState().setMode("editor");
   });
 
   it("prompts to load a structure when none is present", () => {
     usePipelineStore.getState().setSnapshot(null);
     render(<PipelineInspector />);
     expect(screen.getByText(/Load a structure/i)).toBeTruthy();
+  });
+
+  it("reads the structure when its tab shows, and not behind the Editor tab", () => {
+    const setMode = (mode: "editor" | "inspector") =>
+      act(() => usePipelineUIStore.getState().setMode(mode));
+    const carbon = () => screen.queryByTestId("inspector-chip-element-C");
+    const sulfur = () => screen.queryByTestId("inspector-chip-element-S");
+    render(<PipelineInspector />);
+    fireEvent.click(screen.getByTestId("inspector-add-layer"));
+    expect(screen.getByTestId("inspector-selected-count").textContent).toContain("3 atoms");
+
+    setMode("editor");
+    const opened = { ...tinySnapshot(), elements: new Uint8Array([16, 16, 16]) };
+    act(() => usePipelineStore.getState().setSnapshot(opened));
+    expect(carbon()).toBeTruthy(); // the panel nobody sees is left as it was
+    expect(sulfur()).toBeNull();
+
+    setMode("inspector");
+    expect(carbon()).toBeNull();
+    expect(sulfur()?.textContent).toBe("S (3)");
   });
 
   it("renders element/residue/chain chips from the loaded structure", () => {
