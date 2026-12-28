@@ -30,6 +30,13 @@
  * (scrubMs: the time each pass took), so the memory figures include what the
  * frame cache keeps of a trajectory that has been played through.
  *
+ * With `--play FPS`, the loaded trajectory is then played at that rate for
+ * `--play-ms` and the run records what reached the screen: distinct frames shown
+ * per second, the share of the frames the playhead passed that were never shown
+ * (their data arrived too late), the longest time the picture stood still, and
+ * the main-thread task time each shown frame cost. The peak renderer and
+ * whole-tree PSS while playing are reported too.
+ *
  * With `--file <path>`, once the startup demo has settled the file is opened
  * through the Load Structure node and the run also records how long it took to
  * show (fileLoadMs), how long the main thread was blocked meanwhile
@@ -62,6 +69,8 @@
  *   --scrub N       then show every trajectory frame in order, N passes (with
  *                   --file and no --traj: the frames of a multi-frame file,
  *                   after timing how long they take to become playable)
+ *   --play FPS      then play the trajectory at FPS frames per second
+ *   --play-ms MS    how long to play it (default 5000)
  *   --idle MS       after the memory is read, measure idle CPU over MS (default
  *                   0 = skip)
  *   --settle MS     idle time before the memory is read (default 1500); the
@@ -71,6 +80,10 @@
  *                   WebGL in software (SwiftShader), so every frame costs CPU;
  *                   a ratio like 0.25 shrinks the drawing buffer (the layout is
  *                   unchanged) so the render loop cannot dominate load timings
+ *   --no-draw       turn the WebGL draw calls into no-ops (buffer and texture
+ *                   uploads still happen). Software rendering of a large
+ *                   structure otherwise blocks the main thread for time a real
+ *                   GPU would take off it, and hides what megane itself costs
  */
 
 import { createServer } from "http";
@@ -94,6 +107,9 @@ const opts = {
   idle: 0,
   traj: null,
   scrub: 0,
+  play: 0,
+  playMs: 5000,
+  draw: true,
 };
 const builds = [];
 for (let i = 0; i < argv.length; i++) {
@@ -109,6 +125,9 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === "--idle") opts.idle = Number(argv[++i]);
   else if (a === "--traj") opts.traj = resolve(argv[++i]);
   else if (a === "--scrub") opts.scrub = Number(argv[++i]);
+  else if (a === "--play") opts.play = Number(argv[++i]);
+  else if (a === "--play-ms") opts.playMs = Number(argv[++i]);
+  else if (a === "--no-draw") opts.draw = false;
   else if (a.includes("=")) {
     const [label, dir] = a.split("=");
     builds.push({ label, dir: resolve(dir) });
@@ -374,6 +393,12 @@ async function measureOnce(build) {
         /* longtask timing unsupported */
       }
     });
+    if (!opts.draw) {
+      await context.addInitScript(() => {
+        const calls = ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced"];
+        for (const call of calls) WebGL2RenderingContext.prototype[call] = () => {};
+      });
+    }
     const page = await context.newPage();
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
@@ -415,6 +440,7 @@ async function measureOnce(build) {
 
     const file = opts.file ? await openFile(page) : null;
     const traj = opts.traj ? await openTrajectory(page) : null;
+    const play = opts.play > 0 ? await measurePlayback(page, cdp) : null;
 
     // Let deferred work (idle callbacks, worker warm-up) finish, then GC so the
     // heap figure is live data rather than garbage awaiting collection.
@@ -440,6 +466,7 @@ async function measureOnce(build) {
       scriptMs,
       ...file,
       ...traj,
+      ...play,
       ...idle,
       heapMB: heapUsed / 1024 / 1024,
       ...mem,
@@ -574,6 +601,83 @@ async function openTrajectory(page) {
   };
 }
 
+/**
+ * Play the loaded trajectory at `opts.play` fps for `opts.playMs` and report
+ * what was shown. A frame counts as shown once the playback store holds its
+ * data for the frame the playhead is on: that is what the viewer draws.
+ */
+async function measurePlayback(page, cdp) {
+  const taskSeconds = async () =>
+    (await cdp.send("Performance.getMetrics")).metrics.find((m) => m.name === "TaskDuration")
+      ?.value ?? 0;
+  // A multi-frame file streams its other frames in after frame 0 is shown.
+  await page.waitForFunction(
+    () => window.__megane_test_playback_store.getState().totalFrames > 1,
+    null,
+    { polling: 50, timeout: 300000 },
+  );
+  await page.waitForTimeout(500);
+  const stopPeak = startPeakSampler();
+  const cpu0 = processCpu();
+  const task0 = await taskSeconds();
+  const shown = await page.evaluate(
+    async ({ fps, ms }) => {
+      const playback = window.__megane_test_playback_store;
+      const visited = [];
+      const shownAt = [];
+      let lastVisited = -1;
+      let lastShown = -1;
+      const stop = playback.subscribe((s) => {
+        if (s.currentFrame !== lastVisited) {
+          lastVisited = s.currentFrame;
+          visited.push(s.currentFrame);
+        }
+        const id = s.currentFrameData?.frameId;
+        if (id === s.currentFrame && id !== lastShown) {
+          lastShown = id;
+          shownAt.push(performance.now());
+        }
+      });
+      playback.getState().pause();
+      playback.getState().seekFrame(0);
+      playback.getState().setFps(fps);
+      const start = performance.now();
+      const drawnBefore = (window.__meganeFrameTimes ?? []).length;
+      playback.getState().play();
+      await new Promise((r) => setTimeout(r, ms));
+      playback.getState().pause();
+      const end = performance.now();
+      stop();
+      const stamps = [start, ...shownAt, end];
+      let longestStill = 0;
+      for (let i = 1; i < stamps.length; i++) {
+        longestStill = Math.max(longestStill, stamps[i] - stamps[i - 1]);
+      }
+      return {
+        seconds: (end - start) / 1000,
+        visited: visited.length,
+        shown: shownAt.length,
+        drawn: (window.__meganeFrameTimes ?? []).length - drawnBefore,
+        longestStill,
+      };
+    },
+    { fps: opts.play, ms: opts.playMs },
+  );
+  const task1 = await taskSeconds();
+  const cpu1 = processCpu();
+  const peak = stopPeak();
+  return {
+    playShownFps: shown.shown / shown.seconds,
+    playSkippedPct: 100 * Math.max(0, 1 - shown.shown / Math.max(1, shown.visited)),
+    playLongestStillMs: shown.longestStill,
+    playTaskMsPerFrame: (1000 * (task1 - task0)) / Math.max(1, shown.shown),
+    playRendererCpuPct:
+      cpu0 && cpu1 ? (100 * (cpu1.renderer - cpu0.renderer)) / shown.seconds : null,
+    playPeakRendererMB: peak?.rendererMB ?? null,
+    playPeakTotalMB: peak?.totalMB ?? null,
+  };
+}
+
 // ---- Driver ----
 
 function median(values) {
@@ -587,7 +691,7 @@ const results = new Map(builds.map((b) => [b.label, []]));
 console.log(
   `profile-startup: ${opts.runs} run(s) x ${builds.length} build(s), throttle=${opts.throttle}, ` +
     `cpu=${opts.cpu}x, gzip=${opts.gzip}, path=${opts.path}, ` +
-    `dpr=${opts.dpr}, settle=${opts.settle}ms, idle=${opts.idle}ms`,
+    `dpr=${opts.dpr}, draw=${opts.draw}, settle=${opts.settle}ms, idle=${opts.idle}ms`,
 );
 for (let run = 0; run < opts.runs; run++) {
   for (const b of builds) {
@@ -609,6 +713,11 @@ for (let run = 0; run < opts.runs; run++) {
           : "") +
         (opts.traj
           ? ` traj=${r.trajLoadMs}ms scrub=${r.scrubMs.map((t) => t.toFixed(0)).join("/")}ms`
+          : "") +
+        (opts.play > 0
+          ? ` play: shown=${r.playShownFps?.toFixed(1)}fps skipped=${r.playSkippedPct?.toFixed(0)}% ` +
+            `still=${r.playLongestStillMs?.toFixed(0)}ms task=${r.playTaskMsPerFrame?.toFixed(1)}ms/frame ` +
+            `peak=${r.playPeakRendererMB?.toFixed(1)}MB`
           : "") +
         (opts.idle > 0
           ? ` idle: task=${r.idleTaskMsPerSec?.toFixed(1)}ms/s frames=${r.idleFramesPerSec?.toFixed(1)}/s ` +
@@ -654,6 +763,25 @@ const rows = [
     (r) => r.scrubMs[pass],
     0,
   ]),
+  ...(opts.play > 0
+    ? [
+        [`Play at ${opts.play} fps: frames shown (/s)`, (r) => r.playShownFps, 1],
+        [`Play at ${opts.play} fps: frames never shown (%)`, (r) => r.playSkippedPct, 1],
+        [`Play at ${opts.play} fps: longest standstill (ms)`, (r) => r.playLongestStillMs, 0],
+        [
+          `Play at ${opts.play} fps: main-thread time per shown frame (ms)`,
+          (r) => r.playTaskMsPerFrame,
+          1,
+        ],
+        [
+          `Play at ${opts.play} fps: renderer process CPU (% of a core)`,
+          (r) => r.playRendererCpuPct,
+          0,
+        ],
+        [`Play at ${opts.play} fps: peak renderer PSS (MB)`, (r) => r.playPeakRendererMB, 1],
+        [`Play at ${opts.play} fps: peak browser tree PSS (MB)`, (r) => r.playPeakTotalMB, 1],
+      ]
+    : []),
   ["Main-thread script until visible (ms)", (r) => r.scriptMs, 0],
   ["Transferred: JS (KB)", (r) => r.bytes.js / 1024, 0],
   ["Transferred: WASM (KB)", (r) => r.bytes.wasm / 1024, 0],
