@@ -25,16 +25,9 @@ vi.mock("@megane/components/MeganeViewer", () => ({ MeganeViewer: vi.fn(() => nu
 vi.mock("@megane/hooks/useMeganeLocal", () => ({ useMeganeLocal: () => local }));
 const { useTemplateData } = vi.hoisted(() => ({ useTemplateData: vi.fn() }));
 vi.mock("@megane/hooks/useTemplateData", () => ({ useTemplateData }));
-vi.mock("@megane/pipeline/store", () => ({
-  usePipelineStore: { getState: vi.fn(() => ({ reset: vi.fn() })), setState: vi.fn() },
-}));
-vi.mock("@megane/pipeline/storeSnapshot", () => ({ capturePipelineStore: vi.fn(() => ({})) }));
 vi.mock("@megane/tour/useTour", () => ({ useTour: vi.fn() }));
 vi.mock("@megane/components/ThemeSync", () => ({ ThemeSync: vi.fn(() => null) }));
 vi.mock("@megane/styles/megane.css", () => ({}));
-vi.mock("@megane/stores/usePlaybackStore", () => ({
-  usePlaybackStore: { getState: () => ({ seekFrame: vi.fn() }) },
-}));
 vi.mock("../../../jupyterlab-megane/src/wasmLoader", () => ({ ensureWasmUrl: vi.fn() }));
 vi.mock("../../../jupyterlab-megane/src/filetypes", () => ({
   STRUCTURE_FILETYPES_BINARY: [],

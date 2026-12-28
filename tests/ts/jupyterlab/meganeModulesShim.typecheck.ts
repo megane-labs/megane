@@ -39,6 +39,14 @@ import type { perfMark as realPerfMark } from "@/perf";
 import type { perfMark as shimPerfMark } from "@megane/perf";
 import type { isForeignLammpsPrefixFile as realIsForeign } from "@/hosts/lammpsPrefixFiles";
 import type { isForeignLammpsPrefixFile as shimIsForeign } from "@megane/hosts/lammpsPrefixFiles";
+import type * as realStores from "@/stores/meganeStores";
+import type * as shimStores from "@megane/stores/meganeStores";
+import type * as realProvider from "@/stores/MeganeProvider";
+import type * as shimProvider from "@megane/stores/MeganeProvider";
+import type { VIEW_STATE_STORAGE_KEY as realCameraKey } from "@/stores/useViewStateStore";
+import type { VIEW_STATE_STORAGE_KEY as shimCameraKey } from "@megane/stores/useViewStateStore";
+import type { PIPELINE_UI_STORAGE_KEY as realPanelKey } from "@/stores/usePipelineUIStore";
+import type { PIPELINE_UI_STORAGE_KEY as shimPanelKey } from "@megane/stores/usePipelineUIStore";
 
 type Assert<T extends true> = T;
 type Equal<A, B> =
@@ -99,4 +107,21 @@ export type MeganeModulesShimChecks = [
   Assert<Equal<typeof shimPerfMark, typeof realPerfMark>>,
   // The LAMMPS data.* / dump.* hand-off check.
   Assert<Equal<typeof shimIsForeign, typeof realIsForeign>>,
+  // Each tab's stores: what the host passes and reads, and what it hands on.
+  Assert<Assignable<typeof realStores.createMeganeStores, typeof shimStores.createMeganeStores>>,
+  Assert<Assignable<realStores.MeganeStores, shimStores.MeganeStores>>,
+  Assert<
+    Assignable<
+      Omit<Parameters<typeof shimProvider.MeganeProvider>[0], "stores">,
+      Parameters<typeof realProvider.MeganeProvider>[0]
+    >
+  >,
+  Assert<
+    Assignable<
+      ReturnType<typeof realProvider.usePipelineStoreApi>,
+      ReturnType<typeof shimProvider.usePipelineStoreApi>
+    >
+  >,
+  Assert<Assignable<typeof realCameraKey, typeof shimCameraKey>>,
+  Assert<Assignable<typeof realPanelKey, typeof shimPanelKey>>,
 ];

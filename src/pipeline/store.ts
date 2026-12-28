@@ -722,9 +722,9 @@ export const pipelineStateCreator: StateCreator<PipelineStore> = (set, get, api)
     // Clear all execution context tied to the previous graph: per-node
     // snapshots are keyed by node ID and would orphan across opens, but
     // worse, the global snapshot/frames/vectors fields would silently
-    // bleed into the new pipeline's execution. Hosts (JupyterLab,
-    // VSCode) reuse this singleton store across documents, so every
-    // .megane.json open must start from a clean slate.
+    // bleed into the new pipeline's execution. A host opens one document
+    // after another into the same store, so every .megane.json open must
+    // start from a clean slate.
     disposeIfLazy(get().fileProvider);
     disposeIfLazy(get().structureProvider);
     set({

@@ -1,13 +1,9 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 
 // Mock all heavy dependencies so MeganeDocWidget.tsx can be imported without
 // a real JupyterLab runtime or WASM build.
 vi.mock("@megane/components/MeganeViewer", () => ({ MeganeViewer: vi.fn(() => null) }));
 vi.mock("@megane/hooks/useMeganeLocal", () => ({ useMeganeLocal: vi.fn(() => ({})) }));
-vi.mock("@megane/pipeline/store", () => ({
-  usePipelineStore: { getState: vi.fn(() => ({ reset: vi.fn() })), setState: vi.fn() },
-}));
-vi.mock("@megane/pipeline/storeSnapshot", () => ({ capturePipelineStore: vi.fn(() => ({})) }));
 vi.mock("@megane/tour/useTour", () => ({ useTour: vi.fn() }));
 vi.mock("@megane/components/ThemeSync", () => ({ ThemeSync: vi.fn(() => null) }));
 vi.mock("@megane/styles/megane.css", () => ({}));
@@ -31,14 +27,8 @@ vi.mock("../../../jupyterlab-megane/src/frameSubscription", () => {
   return { createFrameSubscription: factory, createSubscription: factory };
 });
 
-const mockSeekFrame = vi.fn();
-vi.mock("@megane/stores/usePlaybackStore", () => ({
-  usePlaybackStore: {
-    getState: () => ({ seekFrame: mockSeekFrame }),
-  },
-}));
-
 import { MeganeReactView } from "../../../jupyterlab-megane/src/MeganeDocWidget";
+import type { TabStores } from "../../../jupyterlab-megane/src/tabStores";
 
 function makeContext() {
   return {
@@ -50,35 +40,20 @@ function makeContext() {
 }
 
 describe("MeganeReactView.seekFrame", () => {
-  beforeEach(() => {
-    mockSeekFrame.mockClear();
-  });
-
-  it("delegates to usePlaybackStore.getState().seekFrame", () => {
+  it("seeks the player of its own tab", () => {
     const view = new MeganeReactView(makeContext());
-    view.seekFrame(42);
-    expect(mockSeekFrame).toHaveBeenCalledWith(42);
-  });
-
-  it("passes frame index 0 correctly", () => {
-    const view = new MeganeReactView(makeContext());
-    view.seekFrame(0);
-    expect(mockSeekFrame).toHaveBeenCalledWith(0);
-  });
-
-  it("passes large frame indices correctly", () => {
-    const view = new MeganeReactView(makeContext());
-    view.seekFrame(9999);
-    expect(mockSeekFrame).toHaveBeenCalledWith(9999);
-  });
-
-  it("calls seekFrame exactly once per invocation", () => {
-    const view = new MeganeReactView(makeContext());
-    view.seekFrame(5);
-    view.seekFrame(10);
-    expect(mockSeekFrame).toHaveBeenCalledTimes(2);
-    expect(mockSeekFrame).toHaveBeenNthCalledWith(1, 5);
-    expect(mockSeekFrame).toHaveBeenNthCalledWith(2, 10);
+    const { playback } = (view as unknown as { tab: TabStores }).tab.stores;
+    const getFrame = vi.fn(() => null);
+    playback.getState().setProvider({
+      kind: "memory",
+      meta: { nFrames: 10_000, timestepPs: 1, nAtoms: 1 },
+      getFrame,
+    } as never);
+    for (const index of [42, 9999, 0]) {
+      view.seekFrame(index);
+      expect(getFrame).toHaveBeenLastCalledWith(index);
+      expect(playback.getState().currentFrame).toBe(index);
+    }
   });
 });
 
@@ -108,11 +83,13 @@ describe("MeganeReactView.subscribeSelectionChange / subscribeMeasurementChange"
 
   it("render() wires the new selection/measurement handlers onto DocBody", () => {
     const view = new MeganeReactView(makeContext()) as unknown as {
-      render: () => { props: { children: { props: Record<string, unknown> } } };
+      render: () => {
+        props: { children: { props: { children: { props: Record<string, unknown> } } } };
+      };
     };
-    // render() wraps DocBody in an <ErrorBoundary>; the DocBody element (with
-    // the wired callbacks) is the boundary's single child.
-    const docBody = view.render().props.children;
+    // render() wraps DocBody in an <ErrorBoundary> and a <MeganeProvider>; the
+    // DocBody element (with the wired callbacks) is the provider's single child.
+    const docBody = view.render().props.children.props.children;
     expect(typeof docBody.props.onSelectionChange).toBe("function");
     expect(typeof docBody.props.onMeasurementChange).toBe("function");
   });

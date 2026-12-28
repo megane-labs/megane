@@ -463,7 +463,7 @@ Sources of truth: `crates/megane-core/src/formats.rs` (the format registry the b
 | Publication-quality snapshot (Render → *Quality: Publication*: soft shadows, ambient occlusion, ground shadow, anti-aliasing) | ✓ | —¹⁶ | ✓ | ✓ (save dialog) | ✓ (`MoleculeRenderer.renderStudio`) | n/a |
 | Immersive view in a VR / passthrough-AR headset (WebXR; *VR* / *AR* buttons, viewer and Builder)¹⁵ | ✓ | ✓¹⁵ | ✓¹⁵ | — | ✓ (`MoleculeRenderer.enterXR`) | n/a |
 
-³ JupyterLab: call `meganeReactView.seekFrame(N)` on a `MeganeReactView` (structure viewer) or `MeganePipelineReactView` (`.megane.json` Pipeline Viewer) instance obtained from its widget tracker. This delegates to `usePlaybackStore.seekFrame(N)` in the viewer.
+³ JupyterLab: call `meganeReactView.seekFrame(N)` on a `MeganeReactView` (structure viewer) or `MeganePipelineReactView` (`.megane.json` Pipeline Viewer) instance obtained from its widget tracker. This delegates to `seekFrame(N)` of the tab's own playback store (each document tab has its own set of viewer stores, `jupyterlab-megane/src/tabStores.ts`).
 
 ⁴ VS Code: call `vscode.commands.executeCommand('megane.seekFrame', N)` from another extension, or call `meganeEditorProvider.seekFrame(N)` on an `MeganeEditorProvider` reference. The command posts a `seekFrame` message to the most recently active Megane tab (Molecular Viewer or `.megane.json` Pipeline Viewer).
 

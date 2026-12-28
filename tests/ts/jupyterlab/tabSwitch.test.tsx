@@ -1,27 +1,52 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, waitFor, within, cleanup } from "@testing-library/react";
-import { usePipelineStore } from "@megane/pipeline/store";
+import type { MeganeStores } from "@megane/stores/meganeStores";
+import type { StructureParseResult } from "@megane/parsers/structure";
 
-// Regression: every Megane tab renders from one singleton pipeline store, and
-// each tab used to put back the state captured right after its file loaded.
-// Edits made in a tab (a Filter node added, a structure uploaded, a template
-// applied) were lost after switching to another tab and back.
+// Every Megane tab in JupyterLab keeps its viewer mounted while another tab is
+// in front, and each has its own stores: what was opened in one, its edits and
+// the frames it streams are untouched by the others. They used to take turns
+// in one shared store, which lost the frames of a large file on the way.
 
-const loadFile = vi.fn(async (file: File) => {
-  // Mark the graph with the file it came from.
-  usePipelineStore.getState().addNode(file.name.startsWith("a") ? "modify" : "color");
-});
-vi.mock("@megane/hooks/useMeganeLocal", () => ({
-  useMeganeLocal: () => ({ loadFile, loadXtc: vi.fn() }),
+const parsers = vi.hoisted(() => ({
+  parseStructureFile: vi.fn(),
+  parseStructurePrefix: vi.fn(),
+  indexStructureLazy: vi.fn(),
+  prewarmParseWorker: vi.fn(),
+  disposeTrajectoryLazy: vi.fn(),
 }));
-vi.mock("@megane/components/MeganeViewer", () => ({ MeganeViewer: vi.fn(() => null) }));
+vi.mock("@megane/parsers/structure", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/parsers/structure")>()),
+  ...parsers,
+  // The files named "large" stream their frames.
+  shouldUseLazyStructure: (_kind: string, size: number) => size > 100,
+}));
+vi.mock("@megane/parsers/xtc", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/parsers/xtc")>()),
+  disposeTrajectoryLazy: parsers.disposeTrajectoryLazy,
+  decodeTrajectoryFrame: vi.fn(() => new Promise<never>(() => {})),
+}));
+vi.mock("@megane/parsers/frameSniff", () => ({ mayHaveMoreFrames: async () => true }));
+
+/** The stores each mounted viewer reads, by the tab's test id and file. */
+vi.mock("@megane/components/MeganeViewer", async () => {
+  const { useMeganeStores } = await import("@megane/stores/MeganeProvider");
+  return {
+    MeganeViewer: () => {
+      viewers.add(useMeganeStores());
+      return null;
+    },
+  };
+});
+const viewers = vi.hoisted(() => new Set<MeganeStores>());
+
 vi.mock("@megane/hooks/useTemplateData", () => ({ useTemplateData: vi.fn() }));
 vi.mock("@megane/tour/useTour", () => ({ useTour: vi.fn() }));
 vi.mock("@megane/components/ThemeSync", () => ({ ThemeSync: vi.fn(() => null) }));
 vi.mock("@megane/styles/megane.css", () => ({}));
-vi.mock("@megane/parsers/structure", () => ({ prewarmParseWorker: vi.fn() }));
 vi.mock("../../../jupyterlab-megane/src/wasmLoader", () => ({ ensureWasmUrl: vi.fn() }));
 
+import { usePipelineStore } from "@megane/pipeline/store";
 import { ensureWasmUrl } from "../../../jupyterlab-megane/src/wasmLoader";
 import { MeganeReactView } from "../../../jupyterlab-megane/src/MeganeDocWidget";
 import { MeganePipelineReactView } from "../../../jupyterlab-megane/src/MeganePipelineDocWidget";
@@ -30,15 +55,18 @@ interface Tab {
   render(): JSX.Element;
   onAfterShow(msg: unknown): void;
   onBeforeHide(msg: unknown): void;
+  seekFrame(index: number): void;
+  dispose(): void;
 }
 
 const contents = {
   get: vi.fn(async () => ({ content: "" })),
   getDownloadUrl: vi.fn(async (p: string) => `/files/${p}`),
 };
-const request = vi.fn(async () => ({
+const request = vi.fn(async (url: string) => ({
   ok: true,
-  arrayBuffer: async () => new TextEncoder().encode("payload").buffer,
+  status: 200,
+  arrayBuffer: async () => new ArrayBuffer(url.includes("large") ? 200 : 10),
 }));
 
 function structureTab(path: string): Tab {
@@ -56,90 +84,150 @@ function pipelineTab(path: string, json: unknown): Tab {
   ) as never;
 }
 
-/**
- * Open `tab` in front of `previous` (one dock area; without one, beside the
- * tabs already open) and wait until its load settles in `state`.
- */
-async function open(tab: Tab, testId: string, previous?: Tab, state = "ready"): Promise<void> {
-  previous?.onBeforeHide({});
-  tab.onAfterShow({});
+function structure(nAtoms: number): StructureParseResult {
+  return {
+    snapshot: {
+      nAtoms,
+      nBonds: 0,
+      nFileBonds: 0,
+      positions: new Float32Array(nAtoms * 3),
+      elements: new Uint8Array(nAtoms).fill(6),
+      bonds: new Uint32Array(0),
+      bondOrders: null,
+      box: null,
+      boxOrigin: null,
+      atomChainIds: null,
+      atomBFactors: null,
+    },
+    frames: [],
+    meta: null,
+    labels: null,
+    vectorChannels: [],
+  };
+}
+
+/** The file named `n5.pdb` has 5 atoms. */
+const atomsOf = (file: { name: string }) => Number(/n(\d+)/.exec(file.name)![1]);
+
+/** Mount `tab`, wait until it is in `state`, and return its viewer's stores. */
+async function open(tab: Tab, state = "ready"): Promise<MeganeStores> {
+  viewers.clear();
   const { container } = render(tab.render());
-  const root = () => within(container).getByTestId(testId);
+  const root = () => within(container).getByTestId(/megane(-pipeline)?-doc-root/);
   await waitFor(() => expect(root().getAttribute("data-state")).toBe(state));
+  return [...viewers][0];
 }
 
-function switchTab(from: Tab, to: Tab): void {
-  from.onBeforeHide({});
-  to.onAfterShow({});
-}
+const nodeTypes = (stores: MeganeStores) => stores.pipeline.getState().nodes.map((n) => n.type);
+const loadedAtoms = (stores: MeganeStores) =>
+  Object.values(stores.pipeline.getState().nodeSnapshots).map((s) => s.snapshot.nAtoms);
 
-function nodeTypes(): string[] {
-  return usePipelineStore
-    .getState()
-    .nodes.map((n) => n.type ?? "")
-    .sort();
-}
+const emptyPipeline = {
+  version: 3,
+  nodes: [{ id: "viewport-1", type: "viewport", position: { x: 0, y: 0 } }],
+  edges: [],
+};
 
 beforeEach(() => {
   cleanup();
-  usePipelineStore.getState().reset();
+  for (const parser of Object.values(parsers)) parser.mockReset();
+  parsers.parseStructureFile.mockImplementation(async (file: File) => structure(atomsOf(file)));
+  parsers.parseStructurePrefix.mockImplementation(async (file: File) => structure(atomsOf(file)));
+  parsers.indexStructureLazy.mockImplementation(async (file: File) => ({
+    handle: { trajectoryId: 7, kind: "xyz", index: { nAtoms: atomsOf(file), nFrames: 9 } },
+    frame0: structure(atomsOf(file)),
+  }));
 });
 
-describe("JupyterLab tab switching", () => {
-  it("keeps the edits made in a structure tab after switching away and back", async () => {
-    const a = structureTab("a.pdb");
-    const b = structureTab("b.pdb");
-    await open(a, "megane-doc-root");
-    usePipelineStore.getState().addNode("filter"); // the user's edit in A
-    const aEdited = nodeTypes();
-    expect(aEdited).toContain("modify");
-    expect(aEdited).toContain("filter");
+describe("JupyterLab document tabs", () => {
+  it("keep their own file and edits, whatever is opened beside them", async () => {
+    const a = await open(structureTab("n3.pdb"));
+    a.pipeline.getState().addNode("filter"); // an edit made in A
+    const b = await open(structureTab("n5.pdb"));
+    b.pipeline.getState().addNode("color");
+    const p = await open(pipelineTab("p.megane.json", emptyPipeline));
 
-    await open(b, "megane-doc-root", a);
-    expect(nodeTypes()).toContain("color");
-    expect(nodeTypes()).not.toContain("filter");
-
-    switchTab(b, a);
-    expect(nodeTypes()).toEqual(aEdited);
-
-    switchTab(a, b);
-    expect(nodeTypes()).toContain("color");
-    expect(nodeTypes()).not.toContain("filter");
+    expect(loadedAtoms(a)).toEqual([3]);
+    expect(nodeTypes(a)).toContain("filter");
+    expect(nodeTypes(a)).not.toContain("color");
+    expect(loadedAtoms(b)).toEqual([5]);
+    expect(nodeTypes(b)).not.toContain("filter");
+    expect(nodeTypes(p)).not.toContain("filter");
+    // Nothing goes through the store of a page with a single viewer.
+    expect(usePipelineStore.getState().nodeSnapshots).toEqual({});
   });
 
-  it("keeps the edits made in a pipeline tab after switching away and back", async () => {
-    const pipeline = {
-      version: 3,
-      nodes: [{ id: "viewport-1", type: "viewport", position: { x: 0, y: 0 } }],
-      edges: [],
-    };
-    const p = pipelineTab("p.megane.json", pipeline);
-    const s = structureTab("b.pdb");
-    await open(p, "megane-pipeline-doc-root");
-    usePipelineStore.getState().addNode("filter");
-    const pEdited = nodeTypes();
-    expect(pEdited).toContain("filter");
-
-    await open(s, "megane-doc-root", p);
-    expect(nodeTypes()).not.toContain("filter");
-
-    switchTab(s, p);
-    expect(nodeTypes()).toEqual(pEdited);
-  });
-
-  it("keeps the shown tab's edits when a pipeline tab beside it fails to open", async () => {
-    const a = structureTab("a.pdb");
-    await open(a, "megane-doc-root");
-    usePipelineStore.getState().addNode("filter");
-    const aEdited = nodeTypes();
-
-    // The pipeline fails before it claimed the store, then resets the store.
+  it("are not touched by one beside them that fails to open", async () => {
+    const a = await open(structureTab("n3.pdb"));
+    a.pipeline.getState().addNode("filter");
     vi.mocked(ensureWasmUrl).mockRejectedValueOnce(new Error("no wasm"));
-    const broken = pipelineTab("broken.megane.json", {});
-    await open(broken, "megane-pipeline-doc-root", undefined, "error");
-    expect(nodeTypes()).not.toContain("filter");
+    await open(pipelineTab("broken.megane.json", {}), "error");
+    expect(loadedAtoms(a)).toEqual([3]);
+    expect(nodeTypes(a)).toContain("filter");
+  });
 
-    switchTab(broken, a);
-    expect(nodeTypes()).toEqual(aEdited);
+  it("go on streaming their frames after another tab, until they are closed", async () => {
+    const tab = structureTab("n3-large.xyz");
+    const a = await open(tab);
+    await waitFor(() => expect(a.pipeline.getState().structureProvider).not.toBeNull());
+    tab.onBeforeHide({});
+    await open(structureTab("n5.pdb"));
+    tab.onAfterShow({});
+    expect(a.pipeline.getState().structureProvider!.meta.nFrames).toBe(10);
+    expect(parsers.disposeTrajectoryLazy).not.toHaveBeenCalled();
+
+    tab.dispose();
+    expect(parsers.disposeTrajectoryLazy).toHaveBeenCalledWith(7);
+    expect(loadedAtoms(a)).toEqual([]);
+    tab.dispose();
+    expect(parsers.disposeTrajectoryLazy).toHaveBeenCalledTimes(1);
+  });
+
+  it("drop a file that is still loading when they are closed", async () => {
+    let answer!: (index: unknown) => void;
+    parsers.indexStructureLazy.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    const tab = structureTab("n3-large.xyz");
+    const a = await open(tab); // frame 0 is up
+    tab.dispose();
+    answer({
+      handle: { trajectoryId: 8, kind: "xyz", index: { nAtoms: 3, nFrames: 9 } },
+      frame0: structure(3),
+    });
+    await waitFor(() => expect(parsers.disposeTrajectoryLazy).toHaveBeenCalledWith(8));
+    expect(a.pipeline.getState().structureProvider).toBeNull();
+  });
+
+  it.each([
+    ["structure", () => structureTab("n3.pdb")],
+    ["pipeline", () => pipelineTab("p.megane.json", emptyPipeline)],
+  ])("rest their player while hidden, and seek only their own (%s)", async (_kind, makeTab) => {
+    const tab = makeTab();
+    const { playback } = await open(tab);
+    const other = await open(structureTab("n5.pdb"));
+    const provider = {
+      kind: "memory",
+      meta: { nFrames: 20, timestepPs: 1, nAtoms: 3 },
+      getFrame: () => null,
+    } as never;
+    playback.getState().setProvider(provider);
+    other.playback.getState().setProvider(provider);
+
+    tab.seekFrame(12);
+    expect(playback.getState().currentFrame).toBe(12);
+    expect(other.playback.getState().currentFrame).toBe(0);
+
+    // One that was paused stays paused.
+    tab.onBeforeHide({});
+    tab.onAfterShow({});
+    expect(playback.getState().playing).toBe(false);
+
+    playback.getState().play();
+    tab.onBeforeHide({});
+    expect(playback.getState().playing).toBe(false);
+    tab.onAfterShow({});
+    expect(playback.getState().playing).toBe(true);
+
+    tab.dispose();
+    expect(playback.getState()._intervalId).toBeNull();
   });
 });

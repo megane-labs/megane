@@ -120,19 +120,6 @@ declare module "@megane/hooks/useTemplateData" {
   ): void;
 }
 
-declare module "@megane/pipeline/store" {
-  export const usePipelineStore: {
-    getState(): {
-      openFile(
-        file: File,
-        opts?: { mode?: "replace" | "merge"; companions?: File[] },
-      ): Promise<void>;
-      [key: string]: any;
-    };
-    setState(snapshot: any): void;
-  };
-}
-
 declare module "@megane/pipeline/companionFiles" {
   export function companionFileName(node: { type?: unknown }): string | null;
 }
@@ -153,20 +140,53 @@ declare module "@megane/utils/base64" {
   export function decodeBase64(b64: string): Uint8Array<ArrayBuffer>;
 }
 
-declare module "@megane/pipeline/storeSnapshot" {
-  export type PipelineStoreSnapshot = Record<string, unknown>;
-  export function capturePipelineStore(state: any): PipelineStoreSnapshot;
-}
-
 declare module "@megane/components/ThemeSync" {
   export function ThemeSync(): null;
 }
 
-declare module "@megane/stores/usePlaybackStore" {
-  export const usePlaybackStore: {
-    getState(): { seekFrame(index: number): void; [key: string]: any };
-    [key: string]: any;
-  };
+declare module "@megane/stores/meganeStores" {
+  /** The part of `MeganeStores` (src/stores/meganeStores.ts) this host uses. */
+  export interface MeganeStores {
+    readonly pipeline: {
+      getState(): {
+        openFile(
+          file: File,
+          opts?: { mode?: "replace" | "merge"; companions?: File[] },
+        ): Promise<void>;
+        reset(): void;
+      };
+    };
+    readonly playback: {
+      getState(): {
+        playing: boolean;
+        play(): void;
+        pause(): void;
+        seekFrame(index: number): void;
+      };
+    };
+    destroy(): void;
+  }
+  export function createMeganeStores(options?: {
+    persist?: { camera?: string | false; pipelineUI?: string | false };
+  }): MeganeStores;
+}
+
+declare module "@megane/stores/MeganeProvider" {
+  import type { ReactNode } from "react";
+  import type { MeganeStores } from "@megane/stores/meganeStores";
+  export function MeganeProvider(props: {
+    stores?: MeganeStores;
+    children: ReactNode;
+  }): JSX.Element;
+  export function usePipelineStoreApi(): MeganeStores["pipeline"];
+}
+
+declare module "@megane/stores/useViewStateStore" {
+  export const VIEW_STATE_STORAGE_KEY: string;
+}
+
+declare module "@megane/stores/usePipelineUIStore" {
+  export const PIPELINE_UI_STORAGE_KEY: string;
 }
 
 declare module "@megane/hosts/classifyStandaloneFile" {

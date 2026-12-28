@@ -6,10 +6,9 @@ import { MeganeViewer } from "@megane/components/MeganeViewer";
 import { ErrorBoundary } from "@megane/components/ErrorBoundary";
 import { useMeganeLocal } from "@megane/hooks/useMeganeLocal";
 import { useTemplateData } from "@megane/hooks/useTemplateData";
-import { usePipelineStore } from "@megane/pipeline/store";
 import { useTour } from "@megane/tour/useTour";
 import { ThemeSync } from "@megane/components/ThemeSync";
-import { usePlaybackStore } from "@megane/stores/usePlaybackStore";
+import { MeganeProvider, usePipelineStoreApi } from "@megane/stores/MeganeProvider";
 import "@megane/styles/megane.css";
 import { fileFromBytes } from "@megane/parsers/fileBytes";
 import { perfMark } from "@megane/perf";
@@ -19,20 +18,13 @@ import { readServerFile, type ServerRequest } from "./serverFileBytes";
 import { classifyStandaloneFile, siblingTopologyName } from "@megane/hosts/classifyStandaloneFile";
 import { isForeignLammpsPrefixFile } from "@megane/hosts/lammpsPrefixFiles";
 import { createSubscription, createFrameSubscription } from "./frameSubscription";
-import { TabStoreCache } from "./tabStoreCache";
+import { TabStores } from "./tabStores";
 import type { SelectionState, Measurement } from "@megane/types";
 
 interface DocBodyProps {
   context: DocumentRegistry.Context;
   contents: Contents.IManager;
   request: ServerRequest;
-  /**
-   * This tab's copy of the pipeline store. The store is a singleton shared
-   * across every open document tab, so the host `MeganeReactView` puts this
-   * copy back whenever the tab is shown — instead of re-parsing the file,
-   * which dominates open latency for large structures and trajectories.
-   */
-  storeCache: TabStoreCache;
   onFrameChange?: (frame: number) => void;
   onSelectionChange?: (selection: SelectionState) => void;
   onMeasurementChange?: (measurement: Measurement | null) => void;
@@ -49,13 +41,13 @@ function DocBody({
   context,
   contents,
   request,
-  storeCache,
   onFrameChange,
   onSelectionChange,
   onMeasurementChange,
   onForeignFile,
 }: DocBodyProps): JSX.Element {
   const local = useMeganeLocal();
+  const pipeline = usePipelineStoreApi();
   const [state, setState] = useState<LoadState>("loading");
   useTour({ host: "jupyterlab" });
   // Applying a template from the editor loads its demo files over this file.
@@ -83,22 +75,15 @@ function DocBody({
         if (token.cancelled) return;
         // A `data.notes` or `results.data.1` the LAMMPS file type pattern
         // caught, or a `log.lammps` the `.lammps` extension did, goes back to JupyterLab's
-        // own editor, before the shared store is touched. Its first bytes
-        // decide, and the head holds them.
+        // own editor. Its first bytes decide, and the head holds them.
         const head = serverFile.kind === "whole" ? serverFile.bytes : serverFile.file.head;
         if (isForeignLammpsPrefixFile(filename, head)) {
           onForeignFile?.();
           return;
         }
-        // Reset the global pipeline store before loading. The same
-        // singleton store is shared across every JupyterLab document
-        // tab, so a previously-opened .megane.json (or a failed open)
-        // would otherwise leave its graph + node snapshots in place,
-        // and useMeganeLocal.applyResult would inject this file's data
-        // into a foreign pipeline — or silently no-op if that graph
-        // had no load_structure node.
-        storeCache.claim();
-        usePipelineStore.getState().reset();
+        // A tab that is moved to another place in the window mounts again and
+        // loads its file once more, into the default graph.
+        pipeline.getState().reset();
         // Raw bytes for every format: the shared parser dispatches by
         // extension to text or binary (e.g. ASE .traj) decoding. A file that
         // came in pieces becomes whole only once its middle has arrived.
@@ -152,7 +137,6 @@ function DocBody({
         }
         perfMark("megane:open:loaded");
         if (token.cancelled) return;
-        storeCache.capture();
         setState("ready");
       } catch (err) {
         if (!token.cancelled) {
@@ -164,7 +148,7 @@ function DocBody({
     // object on every render, so including it would re-fire this effect
     // on every state update and re-parse the file in a loop.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [context, contents, request, storeCache, onForeignFile],
+    [context, contents, request, pipeline, onForeignFile],
   );
 
   useEffect(() => {
@@ -172,9 +156,8 @@ function DocBody({
     void parseAndLoad(activeToken);
     return () => {
       activeToken.cancelled = true;
-      storeCache.release();
     };
-  }, [parseAndLoad, storeCache]);
+  }, [parseAndLoad]);
 
   const handleUploadStructure = useCallback(
     (file: File) => {
@@ -215,7 +198,7 @@ function DocBody({
 }
 
 export class MeganeReactView extends ReactWidget {
-  private readonly storeCache = new TabStoreCache();
+  private readonly tab = new TabStores();
   private readonly _frameSub = createFrameSubscription();
   private readonly _selectionSub = createSubscription<SelectionState>();
   private readonly _measurementSub = createSubscription<Measurement | null>();
@@ -229,7 +212,7 @@ export class MeganeReactView extends ReactWidget {
 
   /** Programmatically seek the viewer to a specific trajectory frame. */
   seekFrame(index: number): void {
-    usePlaybackStore.getState().seekFrame(index);
+    this.tab.stores.playback.getState().seekFrame(index);
   }
 
   private readonly _handleFrameChange = (frame: number): void => {
@@ -258,31 +241,36 @@ export class MeganeReactView extends ReactWidget {
     this.addClass("megane-jupyter-doc");
   }
 
-  /** The tab became visible: put its state back into the shared store. */
   protected onAfterShow(msg: import("@lumino/messaging").Message): void {
     super.onAfterShow(msg);
-    this.storeCache.restore();
+    this.tab.show();
   }
 
-  /** The tab is being hidden: keep the edits made in it for its next show. */
   protected onBeforeHide(msg: import("@lumino/messaging").Message): void {
-    this.storeCache.save();
+    this.tab.hide();
     super.onBeforeHide(msg);
+  }
+
+  dispose(): void {
+    if (this.isDisposed) return;
+    super.dispose();
+    this.tab.close();
   }
 
   protected render(): JSX.Element {
     return (
       <ErrorBoundary context="jupyterlab-doc">
-        <DocBody
-          context={this.context}
-          contents={this.contents}
-          request={this.request}
-          storeCache={this.storeCache}
-          onFrameChange={this._handleFrameChange}
-          onSelectionChange={this._handleSelectionChange}
-          onMeasurementChange={this._handleMeasurementChange}
-          onForeignFile={this.onForeignFile}
-        />
+        <MeganeProvider stores={this.tab.stores}>
+          <DocBody
+            context={this.context}
+            contents={this.contents}
+            request={this.request}
+            onFrameChange={this._handleFrameChange}
+            onSelectionChange={this._handleSelectionChange}
+            onMeasurementChange={this._handleMeasurementChange}
+            onForeignFile={this.onForeignFile}
+          />
+        </MeganeProvider>
       </ErrorBoundary>
     );
   }
