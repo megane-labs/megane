@@ -747,7 +747,6 @@ export function MeganeViewer({
             bottom={PANEL_BOTTOM}
             rendererRef={rendererRef}
             totalFrames={totalFrames}
-            currentFrame={currentFrame}
             onSeek={effectiveOnSeek}
           />
         )}

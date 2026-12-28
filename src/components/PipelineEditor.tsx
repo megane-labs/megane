@@ -272,7 +272,7 @@ function PipelineEditorInner({
   bottom?: number | string;
   rendererRef: React.RefObject<MoleculeRenderer | null>;
   totalFrames: number;
-  currentFrame: number;
+  currentFrame?: number;
   onSeek: (frame: number) => void;
 }) {
   const pipelineApi = usePipelineStoreApi();
@@ -629,14 +629,15 @@ function PipelineEditorInner({
   );
 }
 
-export function PipelineEditor({
+/** Memoized: the viewer around it renders on every frame of a playback. */
+export const PipelineEditor = memo(function PipelineEditor({
   collapsed,
   onToggleCollapse,
   onWidthChange,
   bottom,
   rendererRef,
   totalFrames = 0,
-  currentFrame = 0,
+  currentFrame,
   onSeek,
   showAssistant = true,
 }: {
@@ -647,6 +648,10 @@ export function PipelineEditor({
   bottom?: number | string;
   rendererRef: React.RefObject<MoleculeRenderer | null>;
   totalFrames?: number;
+  /**
+   * The frame to go back to after an animation export (default: the playback
+   * store's). Passing it renders the editor on every frame.
+   */
   currentFrame?: number;
   onSeek?: (frame: number) => void;
   /**
@@ -672,4 +677,4 @@ export function PipelineEditor({
       />
     </ReactFlowProvider>
   );
-}
+});

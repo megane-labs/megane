@@ -4,6 +4,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useDismiss } from "../hooks/useDismiss";
+import { usePlaybackStoreApi } from "../stores/MeganeProvider";
 import { TopLayerDialog } from "./TopLayerDialog";
 import type { MoleculeRenderer } from "../renderer/MoleculeRenderer";
 import {
@@ -94,7 +95,8 @@ interface RenderModalProps {
   onClose: () => void;
   rendererRef: React.RefObject<MoleculeRenderer | null>;
   totalFrames: number;
-  currentFrame: number;
+  /** The frame to go back to after an animation export (default: the playback store's). */
+  currentFrame?: number;
   onSeek: (frame: number) => void;
 }
 
@@ -207,6 +209,7 @@ export function RenderModal({
   currentFrame,
   onSeek,
 }: RenderModalProps) {
+  const playbackApi = usePlaybackStoreApi();
   const [mode, setMode] = useState<Mode>("snapshot");
   const [snapshotFormat, setSnapshotFormat] = useState<SnapshotFormat>("png");
   const [animationFormat, setAnimationFormat] = useState<AnimationFormat>("gif");
@@ -322,6 +325,7 @@ export function RenderModal({
           downloadBlob(blob, `megane-render.${ext}`);
         }
       } else {
+        const shownFrame = currentFrame ?? playbackApi.getState().currentFrame;
         if (animationFormat === "gif") {
           const blob = await captureGif(renderer, {
             width: finalW,
@@ -348,7 +352,7 @@ export function RenderModal({
           downloadBlob(blob, "megane-render.webm");
         }
         // Restore to the frame we were on
-        onSeek(currentFrame);
+        onSeek(shownFrame);
       }
     } catch (err) {
       console.error("Export failed:", err);
@@ -374,6 +378,7 @@ export function RenderModal({
     animFps,
     onSeek,
     currentFrame,
+    playbackApi,
   ]);
 
   if (!open) return null;
