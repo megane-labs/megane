@@ -66,7 +66,7 @@ Ten typed channels flow through pipeline edges. Defined in `src/pipeline/types.t
 | `trajectory` | `TrajectoryData` | `provider` (FrameProvider), `meta`, `source` | LoadStructure, LoadTrajectory, Streaming, Symmetry, Wrap, Replicate | Symmetry, Wrap, Replicate, Viewport |
 | `label` | `LabelData` | `labels[]`, `particleRef` | Labels | Viewport |
 | `mesh` | `MeshData` | `positions`, `indices`, `normals`, `colors` (RGBA), `opacity`, `showEdges` | Polyhedra, SurfaceMesh, Isosurface | Viewport |
-| `vector` | `VectorData` | `frames` (VectorFrame[]), `nAtoms`, `scale` | LoadVector, VectorOverlay | VectorOverlay, Viewport |
+| `vector` | `VectorData` | `frames` (VectorFrame[]), `scale` | LoadVector, VectorOverlay | VectorOverlay, Viewport |
 | `volumetric` | `VolumetricData` | `nx`, `ny`, `nz`, `origin`, `step`, `data` | LoadVolumetric | Isosurface (`volumetric` and `colorVolumetric` ports) |
 | `spectrum` | `SpectrumData` | `title`, `dataType`, `xUnits`, `yUnits`, `x`, `y` | LoadSpectrum | SpectrumPlot |
 

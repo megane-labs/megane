@@ -29,7 +29,7 @@ import type { TrajectoryLazyHandle, LazyTrajectoryKind } from "../parsers/xtc";
 import { parseTrajectoryByName } from "../parsers/trajectoryDispatch";
 import { trajectoryKindFromFileName } from "../parsers/fileNames";
 import { LazyFrameProvider } from "../stream/LazyFrameProvider";
-import { streamVectorChannels } from "../stream/vectorChannelStream";
+import { streamedVectorChannels } from "../stream/vectorChannelStream";
 import type { ProgressiveFile } from "../hosts/progressiveFile";
 import { beginBackgroundLoad } from "../renderer/backgroundLoad";
 import { perfMark } from "../perf";
@@ -237,17 +237,13 @@ export function useMeganeLocal(): MeganeLocalState {
       const store = pipelineApi.getState();
       store.setStructureProvider(provider);
       // A .traj's momenta / forces stream with its frames: offer them to the
-      // load_vector node UI as the eager parse does, frame 0's first.
-      streamVectorChannels(
+      // load_vector node UI as the eager parse does.
+      const channels = streamedVectorChannels(
         provider,
         handle.index.vectorChannelNames ?? [],
-        frame0.snapshot.nAtoms,
-        (channels) => {
-          if (pipelineApi.getState().structureProvider !== provider) return;
-          pipelineApi.getState().setEmbeddedVectorChannels(channels);
-        },
         frame0Vectors,
       );
+      if (channels.length > 0) store.setEmbeddedVectorChannels(channels);
       const loaderNode = store.nodes.find((n) => n.type === "load_structure");
       if (loaderNode) store.updateNodeParams(loaderNode.id, { hasTrajectory: true });
       const trajNode = store.nodes.find((n) => n.type === "load_trajectory");
@@ -468,27 +464,21 @@ export function useMeganeLocal(): MeganeLocalState {
   // frame 0 into a scrubbable trajectory. `seedFrame0` (the phase-1 partial-read
   // positions) primes the provider's frame-0 cache so the swap doesn't flicker.
   const attachFileProvider = useCallback(
-    (handle: TrajectoryLazyHandle, fileName: string, nAtoms: number, seedFrame0?: Float32Array) => {
+    (handle: TrajectoryLazyHandle, fileName: string, seedFrame0?: Float32Array) => {
       const meta: TrajectoryMeta = {
         nFrames: handle.index.nFrames,
         timestepPs: handle.index.timestepPs,
         nAtoms: handle.index.nAtoms,
       };
+      const vectorNames = handle.index.vectorChannelNames;
       const provider = new LazyFrameProvider(handle, meta, {
         decode: decodeTrajectoryFrame,
         dispose: disposeTrajectoryLazy,
-        seedFrame0,
+        // The phase-1 read has no vectors: frame 0 of a file with some is
+        // decoded again to get them, while its positions stay on screen.
+        seedFrame0: vectorNames.length > 0 ? null : seedFrame0,
         // Frames that each carry a cell: the seeded frame 0 carries its own too.
         seedBox0: handle.index.frameCells ? handle.index.box : null,
-      });
-      // Stream embedded vector channels (LAMMPS / NetCDF velocity, force) as
-      // frames decode, OFFERING every one to the load_vector node UI as the
-      // eager path does. The overlay renders only once the user activates a
-      // channel there.
-      streamVectorChannels(provider, handle.index.vectorChannelNames, nAtoms, (channels) => {
-        // Only apply while this provider is still the active trajectory.
-        if (pipelineApi.getState().fileProvider !== provider) return;
-        pipelineApi.getState().setEmbeddedVectorChannels(channels);
       });
 
       // useMeganeLocal's own frame array stays empty — positions render
@@ -508,6 +498,12 @@ export function useMeganeLocal(): MeganeLocalState {
       const trajNode = store.nodes.find((n) => n.type === "load_trajectory");
       if (trajNode) {
         store.updateNodeParams(trajNode.id, { fileName });
+      }
+      // OFFER embedded vector channels (LAMMPS / NetCDF velocity, force) to the
+      // load_vector node UI as the eager path does. The overlay renders only
+      // once the user activates a channel there.
+      if (vectorNames.length > 0) {
+        store.setEmbeddedVectorChannels(streamedVectorChannels(provider, vectorNames));
       }
     },
     [resetPlayback, pipelineApi],
@@ -618,7 +614,7 @@ export function useMeganeLocal(): MeganeLocalState {
                 if (xtcLoadTokenRef.current === myToken) await eagerLoad();
                 return;
               }
-              attachFileProvider(handle, xtc.name, nAtoms, frame0Positions);
+              attachFileProvider(handle, xtc.name, frame0Positions);
             })
             .catch(() => {});
           return;
@@ -631,7 +627,7 @@ export function useMeganeLocal(): MeganeLocalState {
           return;
         }
         if (handle && !handle.index.heterogeneous) {
-          attachFileProvider(handle, xtc.name, nAtoms);
+          attachFileProvider(handle, xtc.name);
           return;
         }
         if (handle) disposeTrajectoryLazy(handle.trajectoryId); // heterogeneous → eager below

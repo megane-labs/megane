@@ -344,7 +344,7 @@ describe("frameBytes", () => {
     expect(frameBytes({ frameId: 0, nAtoms: 2, positions: new Float32Array(6) })).toBe(24);
   });
 
-  it("adds per-frame topology and cell arrays when present", () => {
+  it("adds per-frame topology, cell and vector arrays when present", () => {
     const bytes = frameBytes({
       frameId: 0,
       nAtoms: 2,
@@ -354,8 +354,9 @@ describe("frameBytes", () => {
       nBonds: 1,
       box: new Float32Array(9),
       boxOrigin: new Float32Array(3),
+      vectors: new Float32Array(12),
     });
-    expect(bytes).toBe(24 + 2 + 8 + 36 + 12);
+    expect(bytes).toBe(24 + 2 + 8 + 36 + 12 + 48);
   });
 });
 

@@ -181,7 +181,8 @@ describe("useMeganeLocal — two-phase lazy structure", () => {
 
     const channels = usePipelineStore.getState().embeddedVectorChannels;
     expect(channels?.map((c) => c.name)).toEqual(["momenta"]);
-    expect(channels![0].frames).toEqual([{ frame: 0, vectors: momenta }]);
+    expect(channels![0].frames.map((f) => f.frame)).toEqual([0, 1, 2]);
+    expect(channels![0].frames[0].vectors).toBe(momenta);
   });
 
   it("falls back to a single full read when the prefix can't hold frame 0", async () => {

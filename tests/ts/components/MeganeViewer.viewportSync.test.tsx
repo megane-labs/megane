@@ -1,7 +1,8 @@
 /**
  * MeganeViewer on useViewportStateSync: first-snapshot camera restore (host
- * override vs. the view-state store), primary-node routing, and the
- * trajectory provider hand-off to the playback store.
+ * override vs. the view-state store), primary-node routing, the trajectory
+ * provider hand-off to the playback store, and the vectors of the frame on
+ * screen.
  */
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, act, cleanup } from "@testing-library/react";
@@ -20,13 +21,14 @@ import { MeganeViewer } from "@/components/MeganeViewer";
 import { Viewport } from "@/components/Viewport";
 import { MeganeProvider } from "@/stores/MeganeProvider";
 import { createMeganeStores, type MeganeStores } from "@/stores/meganeStores";
-import { applyViewportState } from "@/pipeline/apply";
-import { MemoryFrameProvider } from "@/pipeline/types";
+import { applyVectorsForFrame, applyViewportState } from "@/pipeline/apply";
+import { MemoryFrameProvider, type FrameProvider } from "@/pipeline/types";
 import type { MeganeCameraState, MoleculeRenderer } from "@/renderer/MoleculeRenderer";
 import type { Frame, Snapshot } from "@/types";
 
 const mockViewport = vi.mocked(Viewport);
 const mockApply = vi.mocked(applyViewportState);
+const mockApplyVectors = vi.mocked(applyVectorsForFrame);
 
 const snapshot: Snapshot = {
   nAtoms: 1,
@@ -130,6 +132,47 @@ describe("MeganeViewer viewport sync", () => {
     );
     expect(stores.playback.getState().provider).toBe(provider);
     expect(stores.playback.getState().totalFrames).toBe(3);
+    stores.destroy();
+  });
+
+  it("draws a streamed frame's vectors once the frame is decoded", () => {
+    const stores = createMeganeStores();
+    mount(stores, null);
+    const held = new Map<number, Frame>();
+    const provider: FrameProvider = {
+      kind: "stream",
+      meta: { nFrames: 3, timestepPs: 1, nAtoms: 1 },
+      getFrame: (i) => held.get(i) ?? null,
+    };
+    const frameOf = (frameId: number): Frame => {
+      const frame = { frameId, nAtoms: 1, positions: new Float32Array(3) };
+      held.set(frameId, frame);
+      return frame;
+    };
+    frameOf(0);
+    const vectors = [{ type: "vector", frames: [], scale: 1 }];
+    const vs = stores.pipeline.getState().viewportState;
+    act(() =>
+      stores.pipeline.setState({
+        viewportState: {
+          ...vs,
+          vectors,
+          trajectories: [{ type: "trajectory", provider, meta: provider.meta, source: "file" }],
+        } as never,
+      }),
+    );
+    expect(mockApplyVectors.mock.lastCall?.slice(1)).toEqual([vectors, 0]);
+
+    // Frame 2 is still being decoded: the arrows of frame 0 stay.
+    mockApplyVectors.mockClear();
+    act(() => stores.playback.getState().seekFrame(2));
+    expect(mockApplyVectors).not.toHaveBeenCalled();
+    act(() => stores.playback.getState()._onAsyncFrame(frameOf(2)));
+    expect(mockApplyVectors.mock.lastCall?.slice(1)).toEqual([vectors, 2]);
+
+    // A pipeline change draws the frame on screen, not frame 0.
+    act(() => stores.pipeline.setState({ viewportState: { ...vs, vectors } as never }));
+    expect(mockApply.mock.lastCall?.[5]).toBe(2);
     stores.destroy();
   });
 });

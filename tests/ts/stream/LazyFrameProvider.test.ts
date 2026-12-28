@@ -254,38 +254,33 @@ describe("LazyFrameProvider", () => {
     expect(decode.fn).not.toHaveBeenCalled();
   });
 
-  it("emits embedded vectors via onVectors when a decoded frame carries them", async () => {
-    const withVectors = vi.fn((_tid: number, frame: number) =>
-      Promise.resolve({
-        positions: new Float32Array(N_ATOMS * 3).fill(frame),
-        vectors: new Float32Array(N_ATOMS * 3).fill(frame + 100),
-        vectorChannelCount: 1,
-      }),
-    );
+  it("keeps a frame's embedded vectors on the frame", async () => {
+    const vectors = new Float32Array(N_ATOMS * 3).fill(104);
     const p = new LazyFrameProvider(makeHandle(), makeMeta(), {
-      decode: withVectors,
+      decode: async (_t, frame) => ({ ...decoded(frame), ...(frame === 4 && { vectors }) }),
       dispose,
       prefetchAhead: 0,
     });
-    const onVectors = vi.fn();
-    p.setOnVectors(onVectors);
     p.getFrame(4);
     await Promise.resolve();
     await Promise.resolve();
-    const call = onVectors.mock.calls.find((c) => c[0] === 4);
-    expect(call).toBeDefined();
-    expect(call![1]).toBeInstanceOf(Float32Array);
-    expect(call![1][0]).toBe(104);
-    expect(call![2]).toBe(1);
+    expect(p.getFrame(4)!.vectors).toBe(vectors);
+    expect(p.getFrame(0)!.vectors).toBeUndefined();
+    expect(p.heldBytes()).toBe(3 * N_ATOMS * 3 * 4); // two positions, one vectors
   });
 
-  it("does not emit onVectors for a frame with no vectors", async () => {
-    const p = make({ prefetchAhead: 0 });
-    const onVectors = vi.fn();
-    p.setOnVectors(onVectors);
-    p.getFrame(2);
-    await decode.flush();
-    expect(onVectors).not.toHaveBeenCalled();
+  it("counts vector channels in the cache budget", () => {
+    // Three frames of positions fit in 150 bytes, but with a channel beside
+    // them a frame takes 96: the cache keeps its minimum of two.
+    const handle = makeHandle();
+    handle.index.vectorChannelNames = ["velocity"];
+    new LazyFrameProvider(handle, makeMeta(), {
+      decode: decode.fn,
+      dispose,
+      prefetchAhead: 10,
+      maxCacheBytes: 150,
+    });
+    expect(decode.fn.mock.calls.map((c) => c[1])).toEqual([0, 1]);
   });
 
   it("applies the structure-file base-frame convention (frame 0 = basePositions, decode i-1)", () => {

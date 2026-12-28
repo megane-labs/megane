@@ -209,6 +209,16 @@ describe("useViewportStateSync", () => {
     expect(mockApply.mock.lastCall?.[3]).toBeUndefined();
   });
 
+  it("passes the frame on screen along, for the vector overlay", () => {
+    let frame = 3;
+    const h = setup(null, { getCurrentFrame: () => frame });
+    h.attach(makeRenderer());
+    expect(mockApply.mock.lastCall?.[5]).toBe(3);
+    frame = 4;
+    h.setViewportState({ vectors: [] });
+    expect(mockApply.mock.lastCall?.[5]).toBe(4);
+  });
+
   it("reports the bond total only when the bond streams change", () => {
     const onBondCount = vi.fn();
     const h = setup(null, { onBondCount });

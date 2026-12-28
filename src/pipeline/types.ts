@@ -283,7 +283,8 @@ export function frameBytes(frame: Frame): number {
     (frame.elements?.byteLength ?? 0) +
     (frame.bonds?.byteLength ?? 0) +
     (frame.box?.byteLength ?? 0) +
-    (frame.boxOrigin?.byteLength ?? 0)
+    (frame.boxOrigin?.byteLength ?? 0) +
+    (frame.vectors?.byteLength ?? 0)
   );
 }
 
@@ -335,7 +336,6 @@ export interface TrajectoryData {
 export interface VectorData {
   type: "vector";
   frames: VectorFrame[];
-  nAtoms: number;
   scale: number;
 }
 

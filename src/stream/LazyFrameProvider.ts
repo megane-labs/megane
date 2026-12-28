@@ -73,9 +73,6 @@ export class LazyFrameProvider extends ReadAheadFrameProvider {
   private readonly baseFrame: Frame | null;
   private readonly decode: (trajectoryId: number, frame: number) => Promise<DecodedLazyFrame>;
   private readonly disposeFn: (trajectoryId: number) => void;
-  private onVectors:
-    | ((frameId: number, vectors: Float32Array, channelCount: number) => void)
-    | null = null;
   private onProgress: ((decoded: number, total: number) => void) | null = null;
   private decodedCountHW = 0;
   private disposed = false;
@@ -102,13 +99,6 @@ export class LazyFrameProvider extends ReadAheadFrameProvider {
       this.decodedCountHW = 1;
     }
     this.getFrame(0);
-  }
-
-  /** Register a callback for a frame's embedded vector channels (LAMMPS velocity/force). */
-  setOnVectors(
-    callback: (frameId: number, vectors: Float32Array, channelCount: number) => void,
-  ): void {
-    this.onVectors = callback;
   }
 
   /** Register a decode-progress callback: (distinct frames decoded, total). */
@@ -158,14 +148,13 @@ export class LazyFrameProvider extends ReadAheadFrameProvider {
         };
         // A trajectory whose frames each carry a cell (DCD, NetCDF NPT runs).
         if (decoded.box) frame.box = decoded.box;
+        // Velocities, forces, … stay on the frame, so they leave the cache with it.
+        if (decoded.vectors && decoded.vectors.length > 0) frame.vectors = decoded.vectors;
         const isNew = this.held(index) === null;
         this.deliver(frame);
         if (isNew) {
           this.decodedCountHW += 1;
           this.onProgress?.(this.decodedCountHW, this.meta.nFrames);
-        }
-        if (decoded.vectors && decoded.vectors.length > 0) {
-          this.onVectors?.(index, decoded.vectors, decoded.vectorChannelCount);
         }
       })
       // The viewer holds the last frame shown; the next getFrame retries.

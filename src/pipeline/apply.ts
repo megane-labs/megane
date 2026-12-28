@@ -24,6 +24,7 @@ import { getVectorsForFrame } from "../logic/vectorSourceLogic";
  * Apply the current ViewportState to the renderer.
  * If previous is null, all properties are applied (initial).
  * atomLabels is required for residue/chain color schemes.
+ * `currentFrame` is the trajectory frame on screen, whose vectors are drawn.
  */
 export function applyViewportState(
   renderer: MoleculeRenderer,
@@ -31,6 +32,7 @@ export function applyViewportState(
   previous: ViewportState | null,
   primaryNodeId?: string | null,
   _atomLabels?: string[] | null,
+  currentFrame = 0,
 ): void {
   // ─── Determine which node IDs are primary vs layer ─────────
   const currentNodeIds = collectSourceNodeIds(current);
@@ -180,7 +182,7 @@ export function applyViewportState(
   applyMeshes(renderer, current.meshes, previous?.meshes ?? null);
 
   // ─── Vectors (arrows, primary structure only for now) ──────
-  applyVectors(renderer, current.vectors, previous?.vectors ?? null);
+  applyVectors(renderer, current.vectors, currentFrame);
 }
 
 /** Value-equality for the per-atom representation arrays (cheap diff). */
@@ -433,13 +435,10 @@ function applyMeshes(
 function applyVectors(
   renderer: MoleculeRenderer,
   vectors: VectorData[],
-  _prevVectors: VectorData[] | null,
+  currentFrame: number,
 ): void {
   if (vectors.length > 0) {
-    const vd = vectors[0];
-    const frameVectors = getVectorsForFrame({ fileVectors: vd.frames }, 0);
-    renderer.setVectors(frameVectors);
-    renderer.setVectorScale(vd.scale);
+    applyVectorsForFrame(renderer, vectors, currentFrame);
   } else {
     // Idempotent: callers may pass `previous=null`, so always clear.
     renderer.setVectors(null);
@@ -447,8 +446,9 @@ function applyVectors(
 }
 
 /**
- * Update vector arrows for the given frame index.
- * Called on each frame change when vector data is in the viewport state.
+ * Update vector arrows for the given frame index. Called when the frame on
+ * screen changes and when a streamed frame arrives, while vector data is in
+ * the viewport state.
  */
 export function applyVectorsForFrame(
   renderer: MoleculeRenderer,

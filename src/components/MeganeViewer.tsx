@@ -378,9 +378,11 @@ export function MeganeViewer({
     setBondCount(snapshot?.nBonds ?? 0);
   }, [snapshot]);
   const setPlaybackProvider = useScopedPlaybackStore((s) => s.setProvider);
+  const playbackApi = usePlaybackStoreApi();
   const { attachRenderer } = useViewportStateSync(rendererRef, pipelineApi, {
     snapshot,
     getPrimaryNodeId: () => primaryNodeIdRef.current,
+    getCurrentFrame: () => playbackApi.getState().currentFrame,
     // Hosts supply initialCameraState for their own storage; otherwise fall
     // back to the localStorage-backed view-state store.
     getInitialCameraState: () =>
@@ -442,15 +444,17 @@ export function MeganeViewer({
     onBondCount: setBondCount,
   });
 
-  // Per-frame vector update
+  // Per-frame vector update. While a frame is being decoded, the last one stays
+  // on screen, arrows included.
   useEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer) return;
+    if (!frame && playbackApi.getState().provider) return;
     const vs = pipelineApi.getState().viewportState;
     if (vs.vectors.length > 0) {
       applyVectorsForFrame(renderer, vs.vectors, currentFrame);
     }
-  }, [currentFrame, pipelineApi]);
+  }, [frame, currentFrame, pipelineApi, playbackApi]);
 
   // The UI chrome paints with --megane-* tokens. Host entry points inject them
   // via installThemeSync(); an npm-library embedder may not, so make sure they
@@ -597,7 +601,6 @@ export function MeganeViewer({
   // same corner inset every other overlay uses.
   const measurementBottom = timelineVisible ? MEASUREMENT_BOTTOM_DEFAULT : OVERLAY_INSET;
 
-  const playbackApi = usePlaybackStoreApi();
   const getRenderStats = useCallback((): PerfHudStats | null => {
     const stats = rendererRef.current?.getStats();
     if (!stats) return null;
