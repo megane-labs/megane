@@ -51,11 +51,11 @@ function App() {
         usePipelineStore.getState().deserialize(p),
       );
       if (restored) return;
-      await ds.local.loadText(defaultPDB);
+      const { snapshot } = await ds.local.loadText(defaultPDB);
       const resp = await fetch(defaultXtcUrl);
       const blob = await resp.blob();
       const xtcFile = new File([blob], "caffeine_water_vibration.xtc");
-      await ds.local.loadXtc(xtcFile);
+      await ds.local.loadXtc(xtcFile, snapshot);
     })().catch(() => {});
   }, []);
 

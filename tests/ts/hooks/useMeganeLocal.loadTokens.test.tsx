@@ -264,6 +264,47 @@ describe("useMeganeLocal — load tokens", () => {
     expect(result.current.hasFileFrames).toBe(false);
   });
 
+  it("drops a trajectory whose structure is no longer the one that is open", async () => {
+    const { result } = renderHook(() => useMeganeLocal());
+    const demo = structure(3);
+    parseTextMock.mockResolvedValue(demo);
+    parseTrajMock.mockResolvedValue({
+      frames: [{ frameId: 0, nAtoms: 3, positions: new Float32Array(9) }],
+      meta: { nFrames: 1, timestepPs: 1, nAtoms: 3 },
+      vectorChannels: [],
+    });
+    const loadDemo = () =>
+      act(async () => {
+        await result.current.loadText("DEMO", "demo.pdb");
+      });
+    await loadDemo();
+    // The user opens a file, and a large trajectory with it, before the demo's
+    // own trajectory has been fetched.
+    parseFileMock.mockResolvedValue(structure(3));
+    frame0Mock.mockResolvedValue(new Float32Array(9).fill(1));
+    const index = deferred<ReturnType<typeof trajHandle> | null>();
+    indexTrajMock.mockReturnValue(index.promise);
+    await act(async () => {
+      await result.current.loadFile(small("mine.pdb"));
+      await result.current.loadXtc(big("mine.xtc"));
+      await result.current.loadXtc(small("demo.xtc"), demo.snapshot);
+    });
+    index.resolve(trajHandle(4, 20));
+    await flushBackground();
+    expect(result.current.xtcFileName).toBe("mine.xtc");
+    expect(usePipelineStore.getState().fileProvider!.meta.nFrames).toBe(20);
+    expect(parseTrajMock).not.toHaveBeenCalled();
+
+    usePipelineStore.getState().reset();
+    await result.current.loadXtc(small("demo.xtc"), demo.snapshot); // nothing is open
+
+    await loadDemo();
+    await act(async () => {
+      await result.current.loadXtc(small("demo.xtc"), demo.snapshot);
+    });
+    expect(result.current.xtcFileName).toBe("demo.xtc");
+  });
+
   it("drops an eager trajectory parse superseded by a newer trajectory", async () => {
     const { result } = renderHook(() => useMeganeLocal());
     parseFileMock.mockResolvedValue(structure(3));

@@ -37,7 +37,11 @@ export interface MeganeLocalState {
   loadFile: (pdb: File, topFile?: File) => Promise<void>;
   loadFileProgressive: (file: ProgressiveFile, topFile?: File) => Promise<void>;
   loadText: (text: string, fileName?: string) => Promise<StructureParseResult>;
-  loadXtc: (xtc: File) => Promise<void>;
+  /**
+   * Load a trajectory of the structure that is open. One that was fetched for
+   * `structure` is dropped if that is no longer the one.
+   */
+  loadXtc: (xtc: File, structure?: Snapshot) => Promise<void>;
   seekFrame: (frameIdx: number) => void;
   trajectorySource: TrajectorySource;
   setTrajectorySource: (source: TrajectorySource) => void;
@@ -126,10 +130,10 @@ export function useMeganeLocal(): MeganeLocalState {
   );
 
   const loadXtc = useCallback(
-    async (xtc: File) => {
-      if (!firstStructure(pipelineApi)) {
-        throw new Error("Load a structure before loading a trajectory");
-      }
+    async (xtc: File, structure?: Snapshot) => {
+      const open = firstStructure(pipelineApi);
+      if (structure && structure !== open) return;
+      if (!open) throw new Error("Load a structure before loading a trajectory");
       await loadTrajectory(pipelineApi, xtc, {
         onShown: (loaded) => {
           setHasFileFrames(true);
