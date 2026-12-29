@@ -22,8 +22,9 @@
  * With MEGANE_PERF_PLAY_MS it then plays the trajectory for that long at
  * MEGANE_PERF_FPS and reports, as widget-playback.perf.ts does, the frames
  * drawn per second, the longest time the picture did not change and the
- * main-thread time per drawn frame, plus the bytes received meanwhile. The draw
- * calls are no-ops while it plays, because software WebGL would hide the rest.
+ * main-thread time per drawn frame, plus the bytes received and the renderer's
+ * peak memory meanwhile. The draw calls are no-ops while it plays, because
+ * software WebGL would hide the rest.
  *
  * Fixtures: `python tests/e2e/perf/gen_fixtures.py <dir>` writes a 1002-atom,
  * 900-frame water box as PDB+XTC (with a `.megane.json` naming both), a
@@ -129,6 +130,7 @@ const COLUMNS = {
     still: "longest standstill (ms)",
     main: "main thread (ms/frame)",
     playReceived: "received while playing (MB)",
+    playPeak: "peak renderer while playing (MB)",
   }),
 };
 type Sample = Partial<Record<keyof typeof COLUMNS, number>>;
@@ -146,6 +148,24 @@ async function browserMemory(
     if (type === "renderer") memory.renderer += mb;
   }
   return memory;
+}
+
+/** Samples that memory every `everyMs` until the returned function is called, which gives the peaks. */
+function watchMemory(browserCdp: CDPSession, everyMs: number) {
+  const peak = { renderer: 0, browser: 0 };
+  const timer = setInterval(() => {
+    browserMemory(browserCdp).then(
+      ({ renderer, browser }) => {
+        peak.renderer = Math.max(peak.renderer, renderer);
+        peak.browser = Math.max(peak.browser, browser);
+      },
+      () => {}, // a process that has just ended
+    );
+  }, everyMs);
+  return () => {
+    clearInterval(timer);
+    return peak;
+  };
 }
 
 /** Memory in MB of VS Code's extension host: now (PSS) and at its peak so far (RSS). */
@@ -168,12 +188,14 @@ const receivedMB = (scope: Page | Frame) =>
     () => ((window as { __perfReceived?: number }).__perfReceived ?? 0) / (1024 * 1024),
   );
 
-async function play(page: Page, scope: Page | Frame): Promise<Sample> {
+async function play(browserCdp: CDPSession, page: Page, scope: Page | Frame): Promise<Sample> {
   await scope.evaluate(stopDrawing);
   await selectFps(page, FPS, scope);
   const received = await receivedMB(scope);
+  const memoryPeak = watchMemory(browserCdp, 250);
   const { shown, still, main } = await measurePlay(page, PLAY_MS, "", scope);
-  return { shown, still, main, playReceived: (await receivedMB(scope)) - received };
+  const playPeak = memoryPeak().renderer;
+  return { shown, still, main, playReceived: (await receivedMB(scope)) - received, playPeak };
 }
 
 async function measure(browser: Browser, open: Opener): Promise<string> {
@@ -206,28 +228,19 @@ async function measure(browser: Browser, open: Opener): Promise<string> {
         // the page into its frame, which drops any listener added before.
         const w = window as { __perfReceived?: number };
         const addEventListener = window.addEventListener.bind(window);
-        window.addEventListener = (type: string, ...rest: [never]) => {
-          if (type === "message" && w.__perfReceived === undefined) {
+        window.addEventListener = ((...args: Parameters<typeof addEventListener>) => {
+          if (args[0] === "message" && w.__perfReceived === undefined) {
             w.__perfReceived = 0;
             addEventListener("message", (event) => {
               w.__perfReceived! += sizeOf(event.data);
             });
           }
-          addEventListener(type, ...rest);
-        };
+          addEventListener(...args);
+        }) as typeof addEventListener;
       });
       const page = await ctx.newPage();
       const { scope, t0 } = await open(page, file);
-      const peak = { rendererPeak: 0, browserPeak: 0 };
-      const sampler = setInterval(() => {
-        browserMemory(browserCdp).then(
-          ({ renderer, browser }) => {
-            peak.rendererPeak = Math.max(peak.rendererPeak, renderer);
-            peak.browserPeak = Math.max(peak.browserPeak, browser);
-          },
-          () => {}, // a process that has just ended
-        );
-      }, 50);
+      const memoryPeak = watchMemory(browserCdp, 50);
       await scope.waitForFunction(
         () => {
           const r = (
@@ -264,7 +277,7 @@ async function measure(browser: Browser, open: Opener): Promise<string> {
         console.log(marks);
       }
       await page.waitForTimeout(2_000);
-      clearInterval(sampler);
+      const peak = memoryPeak();
       const task = await scope.evaluate(
         (from) =>
           (globalThis as { __longTasks?: { start: number; ms: number }[] })
@@ -279,10 +292,11 @@ async function measure(browser: Browser, open: Opener): Promise<string> {
         all: t2 - t0,
         task,
         received,
-        ...peak,
+        rendererPeak: peak.renderer,
+        browserPeak: peak.browser,
         ...(await browserMemory(browserCdp)),
         ...(HOST === "vscode" && extensionHostMemory()),
-        ...(PLAY_MS > 0 && nFrames > 1 && (await play(page, scope))),
+        ...(PLAY_MS > 0 && nFrames > 1 && (await play(browserCdp, page, scope))),
       };
       const values = columns.map((c) => `${c}=${sample[c]?.toFixed(1) ?? "-"}`);
       console.log(`[${HOST}] ${file} run ${run}: ${values.join(" ")}`);
