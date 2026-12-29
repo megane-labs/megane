@@ -47,7 +47,7 @@ import type { PipelineNodeData } from "./execute";
 import type { PipelineStore } from "./store";
 import { distanceBondParams } from "./distanceBonds";
 import { loadStructureFile, loadTrajectoryFile } from "./streamingLoad";
-import type { SerializedPipeline } from "./types";
+import { DEFAULT_VIEWPORT_STATE, type SerializedPipeline } from "./types";
 import type { BondSource, Frame, Snapshot, TrajectoryMeta, VectorChannel } from "../types";
 import type { StructureParseResult } from "../parsers/structure";
 import type { ProgressiveFile } from "../hosts/progressiveFile";
@@ -259,6 +259,9 @@ export function installMinimalGraph(api: StoreApi<PipelineStore>): void {
     fileMeta: null,
     fileProvider: null,
     fileVectors: null,
+    // The viewer goes from frames to frames of the same shape as to other
+    // positions of one trajectory: at the frame it is at, playing on.
+    viewportState: { ...DEFAULT_VIEWPORT_STATE },
     _loads: {},
   });
 }

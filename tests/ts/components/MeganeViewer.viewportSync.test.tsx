@@ -22,6 +22,7 @@ import { Viewport } from "@/components/Viewport";
 import { MeganeProvider } from "@/stores/MeganeProvider";
 import { createMeganeStores, type MeganeStores } from "@/stores/meganeStores";
 import { applyVectorsForFrame, applyViewportState } from "@/pipeline/apply";
+import { applyStructureToPipeline, ensureStructureLoader } from "@/pipeline/openFile";
 import { MemoryFrameProvider, type FrameProvider } from "@/pipeline/types";
 import type { MeganeCameraState, MoleculeRenderer } from "@/renderer/MoleculeRenderer";
 import type { Frame, Snapshot } from "@/types";
@@ -173,6 +174,44 @@ describe("MeganeViewer viewport sync", () => {
     // A pipeline change draws the frame on screen, not frame 0.
     act(() => stores.pipeline.setState({ viewportState: { ...vs, vectors } as never }));
     expect(mockApply.mock.lastCall?.[5]).toBe(2);
+    stores.destroy();
+  });
+
+  it("starts a file that replaces the graph at its first frame, even one of the same shape", () => {
+    const stores = createMeganeStores();
+    mount(stores, null);
+    const open = (x: number) =>
+      act(() => {
+        const loaderId = ensureStructureLoader(stores.pipeline, { mode: "replace" });
+        const at = (dx: number) => new Float32Array([x + dx, 0, 0]);
+        applyStructureToPipeline(
+          stores.pipeline,
+          loaderId,
+          {
+            snapshot: { ...snapshot, positions: at(0) },
+            frames: [1, 2, 3].map((i) => ({ frameId: i, nAtoms: 1, positions: at(i) })),
+            meta: { nFrames: 4, timestepPs: 1, nAtoms: 1 },
+            labels: null,
+          },
+          "run.xyz",
+        );
+      });
+    const playback = () => stores.playback.getState();
+    open(0);
+    act(() => {
+      playback().setLoopRange(1, 2);
+      playback().seekFrame(2);
+      playback().play();
+    });
+
+    open(100);
+    expect(playback()).toMatchObject({
+      currentFrame: 0,
+      playing: false,
+      loopStart: 0,
+      loopEnd: 3,
+    });
+    expect(playback().currentFrameData?.positions[0]).toBe(100);
     stores.destroy();
   });
 });
