@@ -8,7 +8,49 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+- **Large files open faster, play more smoothly and take less memory on every host.** Before → now for a `.megane.json` with 100,002 atoms that list no bonds and 200 XTC frames (91 MB):
+
+  | | Web app | JupyterLab | VS Code |
+  |---|---|---|---|
+  | First picture | 0.5 → 0.25 s | 4.1 → 1.1 s | 8.2 → 1.4 s |
+  | Frames ready to play | 2.7 → 0.5 s | 4.5 → 2.4 s | 8.5 → 2.7 s |
+  | Frames shown per second, 30 asked for | 18 → 30 | 16 → 30 | 18 → 30 |
+  | Memory of the page at most | 1270 → 330 MB | 1340 → 340 MB | 1650 → 540 MB |
+
+  In the Jupyter widget the same trajectory plays at 28 frames per second instead of 13; the frames it reads ahead take the page from 235 to 290 MB. Measured with production builds in headless Chromium on 4 cores, without the drawing itself, which the processor does there. What makes the difference:
+
+  - **Bonds found by distance no longer hold the page up.** GRO, XYZ, CIF, POSCAR, ASE `.traj` and LAMMPS files list no bonds, so Megane finds them by distance, again for every frame of a trajectory. For 100,000 atoms that took 28 ms a frame, on the thread that also draws the page. The search now takes 16 ms and runs in a worker, where the frames are decoded (in the Jupyter widget, in a small one of its own), and only the bonds that differ from the frame before go to the graphics card.
+  - **Opening a file runs the pipeline once.** It ran about five times, each with a bond search that blocked the page.
+  - **Every large file streams, however it is opened.** The web app read the frames of a file of 8 MB or more when they were shown, but only of a file opened on its own. The files of a `.megane.json`, and a LAMMPS dump opened as the structure, were decoded whole and kept in memory; they stream too now. A pipeline's structure is drawn first, and its other files are attached as they arrive.
+  - **VS Code reads large files by range.** The extension posted every file into the viewer whole, and all files of a `.megane.json` in one message. It now keeps a large file open and gives the viewer the parts it asks for. Files over 2 GB, which it refused, open too: a 2.2 GB XYZ shows its first frame after 1 s.
+  - **The Jupyter widget asks for frames ahead of time.** Python sent one frame when it was due, and playback did not wait for it, so the frame rate followed the kernel's answers and late frames were skipped. The widget now asks for a few frames ahead of the one on screen. 10,000 atoms play at 30 frames per second instead of 21, also with 40 ms between the browser and the kernel, and at 58 when 60 are asked for.
+  - **Files parse faster**, in the browser and in Python: an XTC frame of 100,000 atoms decodes in 1.3 ms instead of 7.3, and GRO, PDB, XYZ and LAMMPS dump files parse 1.6 to 2 times as fast, in Python up to 3 times.
+- **The Jupyter widget is less than half the size.** Jupyter sends its code to the browser with every viewer and keeps it in the notebook's saved widget state. The parsers and the graph library, which the widget never uses, are left out and the rest is minified: 3.3 → 1.3 MB, and a viewer of 10,000 atoms appears after 0.17 s instead of 0.25.
+- **Dragging the timeline shows the frame under the pointer.** A jump decoded the 16 frames after it as well, and every frame the pointer passed was waited for. The wanted frame now comes first: 78 → 6 ms after a drag with 100,000 atoms, 1.2 → 0.03 s with 400,000.
+- **Playback shows every frame, at the speed the frames arrive.** A frame that was late was skipped, however fast the next ones came: with 100,000 atoms and bonds from the file, the highest speed shows 230 frames per second instead of 42.
+- **`megane serve` plays over a connection with latency.** Its frames are read ahead (with 40 ms of latency, or with 100,000 atoms, none appeared while playing), and messages are no longer compressed, which took 80 ms per frame of 100,000 atoms. Over a link slower than about 50 Mbit/s, `ssh -C` compresses the tunnel instead.
+- **Python reads multi-frame files in parts and keeps their frames once.** Peak memory while opening: an 85 MB XYZ 195 → 73 MB, a 237 MB PDB 485 → 74 MB, a 106 MB LAMMPS dump 235 → 73 MB, a 72 MB ASE `.traj` 171 → 137 MB.
+- **Bonds found by distance have new numbers.** They are listed by atom, the lower index first, so a bond keeps its number from frame to frame. A `bond_index` selection, and the order of `structure.bonds` in Python, differ from before for files without bonds of their own.
+- **Small and skewed cells are exact while playing.** Every periodic image of a bond within range is drawn, as in the still picture; playback showed the nearest image only. A placeholder cell (`1 × 1 × 1` around atoms that do not fit it) is ignored for bonds.
 - **Releases and deploys no longer use long-lived tokens where the target supports OIDC.** npm (`megane-viewer`) and the VS Code Marketplace now publish through trusted publishing, like PyPI already did, and the demo deploy assumes an AWS IAM role instead of using access keys; `NPM_TOKEN`, `VSCE_PAT` and the AWS access keys are gone from the repository. The remaining secrets moved to GitHub environments (`cloudflare`, `llm-eval`), the LLM proxy's provider keys are kept only as Cloudflare Worker secrets, and every publish/deploy workflow now builds in a job that cannot request credentials. `@vscode/vsce` is 4.1 (needed for `--oidc`). Maintainer setup: CONTRIBUTING.md → *CI credentials*.
+
+### Fixed
+
+- **A closed viewer gives its graphics memory back at once.** Closing a viewer (a JupyterLab tab, a re-run notebook cell, an unmounted `MeganeViewer`) left its WebGL context and all it held to the browser, which could keep them until the page closed: after twelve viewers had been opened and closed, twelve contexts and 342 MB of graphics memory were still held; now none and 53 MB. Browsers allow about 16 contexts and take the oldest away, which left viewers still open blank.
+- **Each JupyterLab viewer tab keeps its own state.** All tabs shared one pipeline, put back when a tab was shown again. A large trajectory no longer played after another tab had been in front, a file still loading when the tab changed landed in the other tab, and closing one tab took the file drops of the others with it.
+- **A cell you hid stays hidden while a variable-cell trajectory plays.** Every new frame showed it again.
+- **GIF and video exports wait for each frame.** A frame that took longer than two screen refreshes to arrive was missed, and the export repeated the one before it.
+- **VS Code keeps what a saved pipeline says.** Opening a `.megane.json` reset the source of its Add Bond node to the default of the structure's format, and played the frames of a multi-frame structure in place of the file that Load Trajectory names.
+- **A large file that cannot be read says so on its node.** Load Structure and Load Trajectory showed nothing for a file of 8 MB or more.
+- **Large files with a character that is not UTF-8 open.** A multi-frame XYZ or PDB or a LAMMPS dump of 8 MB or more was refused for a single such byte (an `Å` that a Latin-1 program wrote into a comment), and for a byte-order mark; smaller files never were.
+- **A trajectory that was cut off opens with its whole frames.** A LAMMPS dump that ended inside the header of its last frame was refused, and so was a NetCDF file shorter than its header says, as an interrupted copy is. Both now open, and a warning in the browser's console names what is missing, as it does for a DCD.
+- **A large multi-frame file is read as a small one is.** Of a file of 8 MB or more, the last model of a PDB was left out if it lacked its `ENDMDL`, a LAMMPS dump or XYZ whose atoms change type or element partway was drawn with the atoms of its first frame, and what was dropped from a file that had been cut off was not reported.
+- **One atom far from all others no longer costs the rest their bonds.** With an atom millions of Å away, a parsed structure lacked some of the bonds between the others. An atom without a finite position gets no bonds; it could be bonded to any other in a periodic cell.
+- **The demo's trajectory stays off a file you open meanwhile.** The web app fetches it after the demo's structure, and put it on whatever was open by then. The Molecule template did the same.
+- **The vectors of a long trajectory no longer pile up in memory.** The velocities or forces of every frame shown were kept, also after the frame itself had been dropped.
+- **One unreadable frame no longer ends the connection to `megane serve`.** The server logs it, leaves it out and goes on with the next.
+- **Python: two threads can read frames of one trajectory.** A notebook cell and the viewer reading an XTC, DCD or NetCDF file at the same time could raise `KeyError`.
+- **The Docker image builds again.** Installing `wasm-pack` took the newest version of each dependency, one of which needs a newer Rust than the image has.
 
 ## [0.22.0] - 2026-12-03
 
