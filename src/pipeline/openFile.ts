@@ -317,8 +317,8 @@ export type AppliedStructure = Pick<
  * multi-frame file switches the first load_trajectory node to its
  * "structure" source and drops any file trajectory, and a single-frame file
  * switches it back to "file", dropping a loaded trajectory whose atom count
- * no longer matches. The node's `fileName` is cleared whenever no file
- * trajectory is left, so it never names a file that is not loaded.
+ * no longer matches. The node's `fileName` and error are cleared whenever no
+ * file trajectory is left, so it never names a file that is not loaded.
  *
  * `restore` puts the file back into a saved graph instead: the graph already
  * says where its bonds come from and which trajectory it plays.
@@ -378,24 +378,30 @@ function writeStructure(
       },
     );
     playStructureFrames(api);
-    return;
+  } else {
+    state.setStructureFrames(null, null);
+    // A loaded file trajectory survives a structure swap only while it still
+    // fits the atoms; never drop one on the very first load (no previous
+    // structure), which may be racing a follow-up trajectory load.
+    if (prevSnapshot && prevSnapshot.nAtoms !== result.snapshot.nAtoms) {
+      state.setFileFrames(null, null);
+    }
   }
 
-  state.setStructureFrames(null, null);
-  // A loaded file trajectory survives a structure swap only while it still
-  // fits the atoms; never drop one on the very first load (no previous
-  // structure), which may be racing a follow-up trajectory load.
-  if (prevSnapshot && prevSnapshot.nAtoms !== result.snapshot.nAtoms) {
-    state.setFileFrames(null, null);
-  }
   const trajNodeId = findNodeId(api, "load_trajectory");
-  if (trajNodeId) {
-    const after = api.getState();
-    const fileTrajectoryLive = !!after.fileProvider || (after.fileFrames?.length ?? 0) > 0;
+  if (!trajNodeId) return;
+  const after = api.getState();
+  const fileTrajectoryLive = !!after.fileProvider || (after.fileFrames?.length ?? 0) > 0;
+  if (!hasFrames) {
     state.updateNodeParams(
       trajNodeId,
       fileTrajectoryLive ? { source: "file" } : { source: "file", fileName: "" },
     );
+  }
+  // What the node says of a file that did not fit the structure before goes with
+  // the file's name. (The whole of a file whose frame 0 is up has its snapshot.)
+  if (!fileTrajectoryLive && result.snapshot !== prevSnapshot) {
+    state.clearNodeParseError(trajNodeId);
   }
 }
 
@@ -562,10 +568,14 @@ export function loadStructure(
   );
 }
 
+/** The load that brought each trajectory: of a large file, first frame 0 and then all of it. */
+const trajectoryLoads = new WeakMap<object, unknown>();
+
 /** What identifies the trajectory file that is attached, if one is. */
 function fileTrajectory(api: StoreApi<PipelineStore>): unknown {
   const { fileProvider, fileFrames } = api.getState();
-  return fileProvider ?? fileFrames;
+  const frames = fileProvider ?? fileFrames;
+  return frames && (trajectoryLoads.get(frames) ?? frames);
 }
 
 export interface LoadTrajectoryOptions extends Pick<OpenFileOptions, "targetNodeId"> {
@@ -602,13 +612,15 @@ export function loadTrajectory(
 
   return startLoad(api, target, isCurrent, (onShown) => {
     const attach = (
-      setFrames: (state: PipelineStore) => void,
+      frames: Frame[] | LazyFrameProvider,
       meta: TrajectoryMeta | null,
       channels?: VectorChannel[],
     ) => {
+      trajectoryLoads.set(frames, isLatest);
       const state = api.getState();
       state.batch(() => {
-        setFrames(state);
+        if (Array.isArray(frames)) state.setFileFrames(frames, meta);
+        else state.setFileProvider(frames);
         const trajNodeId = target();
         if (trajNodeId) {
           state.updateNodeParams(trajNodeId, {
@@ -626,10 +638,10 @@ export function loadTrajectory(
       bondParams: distanceBondParams(api.getState().nodes),
       show(frames, meta, channels) {
         frame0 = frames;
-        attach((state) => state.setFileFrames(frames, meta), meta, channels);
+        attach(frames, meta, channels);
       },
       stream(provider, channels) {
-        attach((state) => state.setFileProvider(provider), provider.meta, channels);
+        attach(provider, provider.meta, channels);
       },
     });
   });

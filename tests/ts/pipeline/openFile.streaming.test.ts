@@ -41,7 +41,7 @@ vi.mock("@/parsers/frameSniff", () => ({ mayHaveMoreFrames: parsers.mayHaveMoreF
 
 import { createPipelineStore } from "@/pipeline/store";
 import { bondSearch } from "@/pipeline/distanceBonds";
-import { loadStructure } from "@/pipeline/openFile";
+import { applyStructureToPipeline, loadStructure } from "@/pipeline/openFile";
 import type { StructureParseResult } from "@/parsers/structure";
 import type { SerializedPipeline } from "@/pipeline/types";
 import type { Snapshot, VectorChannel } from "@/types";
@@ -327,6 +327,32 @@ describe("openFile with a large structure file", () => {
     expect(state().embeddedVectorChannels!.map((c) => c.name)).toEqual(["force"]);
   });
 
+  it("plays its own frames when an older trajectory's index comes in meanwhile", async () => {
+    await openSmallStructure();
+    parsers.decodeTrajectoryFrame0.mockResolvedValue(new Float32Array(9));
+    const older = deferred<unknown>();
+    parsers.indexTrajectoryLazy.mockReturnValue(older.promise);
+    const openingOlder = state().openFile(large("old.xtc"));
+    await settle();
+    expect(state().fileFrames).toHaveLength(1); // its frame 0
+
+    parsers.parseStructurePrefix.mockResolvedValue(structure(3));
+    const index = deferred<unknown>();
+    parsers.indexStructureLazy.mockReturnValue(index.promise);
+    const opening = state().openFile(large("run.xyz"));
+    await settle();
+    older.resolve(trajectoryIndex(1, 20));
+    await openingOlder;
+    // It fits the first frame, the only one there is of the new file so far.
+    expect(state().fileProvider!.meta.nFrames).toBe(20);
+
+    index.resolve(structureIndex(2, 4));
+    await opening;
+    expect(state().structureProvider!.meta.nFrames).toBe(5);
+    expect(state().fileProvider).toBeNull();
+    expect(params("load_trajectory").fileName).toBe("");
+  });
+
   it("does not add the frames to what replaced the structure", async () => {
     const replacements: [string, () => void][] = [
       ["another document", () => state().reset()],
@@ -503,6 +529,48 @@ describe("openFile with a large trajectory", () => {
     expect(state().nodeParseErrors).toEqual({
       [node("load_trajectory").id]: "Failed to parse file: XTC atom count (5) does not match",
     });
+  });
+
+  it("takes what was wrong with it along when another structure is opened", async () => {
+    await openSmallStructure();
+    parsers.decodeTrajectoryFrame0.mockResolvedValue(null);
+    const refused = new Error("not an XTC file");
+    const openBad = () => {
+      parsers.indexTrajectoryLazy.mockRejectedValueOnce(refused);
+      return expect(state().openFile(large("bad.xtc"))).rejects.toThrow(refused);
+    };
+    for (const openAnother of [
+      openSmallStructure,
+      // Parsed by the host, one frame or a file that plays its own.
+      () => applyStructureToPipeline(store, node("load_structure").id, structure(3), "a.gro"),
+      () => applyStructureToPipeline(store, node("load_structure").id, wholeStructure(3, 2), "a"),
+    ]) {
+      await openBad();
+      expect(Object.keys(state().nodeParseErrors)).toEqual([node("load_trajectory").id]);
+      await openAnother();
+      expect(state().nodeParseErrors).toEqual({});
+    }
+
+    // Of the structure that is open, it stays while the other frames come in.
+    parsers.parseStructurePrefix.mockResolvedValue(structure(3));
+    const index = deferred<unknown>();
+    parsers.indexStructureLazy.mockReturnValue(index.promise);
+    const opening = state().openFile(large("run.traj"));
+    await settle();
+    await openBad();
+    parsers.parseStructureFile.mockResolvedValueOnce(wholeStructure(3, 4));
+    index.resolve(structureIndex(1, 4, { heterogeneous: true }));
+    await opening;
+    expect(state().structureFrames).toHaveLength(4);
+    expect(Object.keys(state().nodeParseErrors)).toEqual([node("load_trajectory").id]);
+
+    // And while the one before it goes on playing: the node names the refused one.
+    parsers.indexTrajectoryLazy.mockResolvedValueOnce(trajectoryIndex(9, 20));
+    await state().openFile(large("run.xtc"));
+    await openBad();
+    await openSmallStructure();
+    expect(state().fileProvider!.meta.nFrames).toBe(20);
+    expect(Object.keys(state().nodeParseErrors)).toEqual([node("load_trajectory").id]);
   });
 
   it("goes with the structure it does not fit, and stays with one it does", async () => {
