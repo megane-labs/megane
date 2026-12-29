@@ -12,22 +12,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
   | | Web app | JupyterLab | VS Code |
   |---|---|---|---|
-  | First picture | 0.5 → 0.25 s | 4.1 → 1.1 s | 8.2 → 1.4 s |
-  | Frames ready to play | 2.7 → 0.5 s | 4.5 → 2.4 s | 8.5 → 2.7 s |
-  | Frames shown per second, 30 asked for | 18 → 30 | 16 → 30 | 18 → 30 |
-  | Memory of the page at most | 1270 → 330 MB | 1340 → 340 MB | 1650 → 540 MB |
+  | First picture | 0.46 → 0.23 s | 3.5 → 0.9 s | 7.5 → 1.4 s |
+  | Frames ready to play | 2.4 → 0.4 s | 3.8 → 2.0 s | 7.8 → 2.5 s |
+  | Frames shown per second, 30 asked for | 19.5 → 29.7 | 18.5 → 29.8 | 18.9 → 29.6 |
+  | Memory of the page at most, opening | 1150 → 210 MB | 1330 → 310 MB | 1650 → 540 MB |
+  | Memory of the page at most, playing | 1270 → 310 MB | 1390 → 430 MB | 1550 → 720 MB |
 
-  In the Jupyter widget the same trajectory plays at 28 frames per second instead of 13; the frames it reads ahead take the page from 235 to 290 MB. Measured with production builds in headless Chromium on 4 cores, without the drawing itself, which the processor does there. What makes the difference:
+  In the Jupyter widget the same trajectory plays at 29 frames per second instead of 13; the frames it reads ahead take the page from 237 to 276 MB. Measured with production builds in headless Chromium on 4 cores, without the drawing itself, which the processor does there. What makes the difference:
 
   - **Bonds found by distance no longer hold the page up.** GRO, XYZ, CIF, POSCAR, ASE `.traj` and LAMMPS files list no bonds, so Megane finds them by distance, again for every frame of a trajectory. For 100,000 atoms that took 28 ms a frame, on the thread that also draws the page. The search now takes 16 ms and runs in a worker, where the frames are decoded (in the Jupyter widget, in a small one of its own), and only the bonds that differ from the frame before go to the graphics card.
   - **Opening a file runs the pipeline once.** It ran about five times, each with a bond search that blocked the page.
   - **Every large file streams, however it is opened.** The web app read the frames of a file of 8 MB or more when they were shown, but only of a file opened on its own. The files of a `.megane.json`, and a LAMMPS dump opened as the structure, were decoded whole and kept in memory; they stream too now. A pipeline's structure is drawn first, and its other files are attached as they arrive.
-  - **VS Code reads large files by range.** The extension posted every file into the viewer whole, and all files of a `.megane.json` in one message. It now keeps a large file open and gives the viewer the parts it asks for. Files over 2 GB, which it refused, open too: a 2.2 GB XYZ shows its first frame after 1 s.
+  - **VS Code reads large files by range.** The extension posted every file into the viewer whole, and all files of a `.megane.json` in one message. It now keeps a large file open and gives the viewer the parts it asks for. Files over 2 GB, which it refused, open too: a 2.2 GB XYZ shows its first frame after 0.8 s.
+  - **Workers give the memory they used back at once.** The browser let the arrays of frames that were long decoded pile up there, tens of megabytes of them. Each is freed when its frame is done, and the first frame of a large text file is read from the file's bytes instead of from a string: opening an 85 MB XYZ of 10,000 atoms takes the page to 150 MB instead of 200.
   - **The Jupyter widget asks for frames ahead of time.** Python sent one frame when it was due, and playback did not wait for it, so the frame rate followed the kernel's answers and late frames were skipped. The widget now asks for a few frames ahead of the one on screen. 10,000 atoms play at 30 frames per second instead of 21, also with 40 ms between the browser and the kernel, and at 58 when 60 are asked for.
   - **Files parse faster**, in the browser and in Python: an XTC frame of 100,000 atoms decodes in 1.3 ms instead of 7.3, and GRO, PDB, XYZ and LAMMPS dump files parse 1.6 to 2 times as fast, in Python up to 3 times.
 - **The Jupyter widget is less than half the size.** Jupyter sends its code to the browser with every viewer and keeps it in the notebook's saved widget state. The parsers and the graph library, which the widget never uses, are left out and the rest is minified: 3.3 → 1.3 MB, and a viewer of 10,000 atoms appears after 0.17 s instead of 0.25.
 - **Dragging the timeline shows the frame under the pointer.** A jump decoded the 16 frames after it as well, and every frame the pointer passed was waited for. The wanted frame now comes first: 78 → 6 ms after a drag with 100,000 atoms, 1.2 → 0.03 s with 400,000.
-- **Playback shows every frame, at the speed the frames arrive.** A frame that was late was skipped, however fast the next ones came: with 100,000 atoms and bonds from the file, the highest speed shows 230 frames per second instead of 42.
+- **Playback shows every frame, at the speed the frames arrive.** A frame that was late was skipped, however fast the next ones came: with 100,000 atoms and bonds from the file, the highest speed shows 238 frames per second instead of 38.
 - **`megane serve` plays over a connection with latency.** Its frames are read ahead (with 40 ms of latency, or with 100,000 atoms, none appeared while playing), and messages are no longer compressed, which took 80 ms per frame of 100,000 atoms. Over a link slower than about 50 Mbit/s, `ssh -C` compresses the tunnel instead.
 - **Python reads multi-frame files in parts and keeps their frames once.** Peak memory while opening: an 85 MB XYZ 195 → 73 MB, a 237 MB PDB 485 → 74 MB, a 106 MB LAMMPS dump 235 → 73 MB, a 72 MB ASE `.traj` 171 → 137 MB.
 - **Bonds found by distance have new numbers.** They are listed by atom, the lower index first, so a bond keeps its number from frame to frame. A `bond_index` selection, and the order of `structure.bonds` in Python, differ from before for files without bonds of their own.
