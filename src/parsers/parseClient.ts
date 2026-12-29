@@ -375,23 +375,24 @@ export async function parseStructureFile(file: File): Promise<StructureParseResu
   const ext = structureExtFromFileName(file.name);
   const tag = `${file.name.replace(/[^A-Za-z0-9._-]/g, "_")}-${Date.now()}`;
   perfMark(`megane:parse:start:${tag}`);
+  // The host holds the bytes: hand over a copy rather than make the worker read
+  // them back through the (slow) Blob API, or ask this thread for the whole of a
+  // ranged file. Text formats travel as bytes too and are decoded inside WASM: a
+  // JS string of the file would sit on this thread and be cloned into the worker.
+  // Read out here: a file that cannot be read is no reason to drop the worker,
+  // which decodes the frames of others.
+  const bytes = isResident(file) || rangedSource(file) ? await readBlobBuffer(file) : null;
   try {
-    const id = nextId++;
-    let req: ParseRequest;
-    const transfer: Transferable[] = [];
-    // Text formats travel as bytes too and are decoded inside WASM: a JS string
-    // of the file would sit on this thread and be cloned into the worker.
-    if (isResident(file) || rangedSource(file)) {
-      // The host holds the bytes: hand over a copy rather than make the
-      // worker read them back through the (slow) Blob API, or ask this thread
-      // for the whole of a ranged file.
-      const buffer = await readBlobBuffer(file);
-      req = { id, op: "structure", wasm: resolveWasmUrl(), ext, bytes: buffer };
-      transfer.push(buffer);
-    } else {
-      req = { id, op: "structure", wasm: resolveWasmUrl(), ext, file };
-    }
-    const result = await send<StructureParseResult>(req, transfer);
+    const result = await send<StructureParseResult>(
+      {
+        id: nextId++,
+        op: "structure",
+        wasm: resolveWasmUrl(),
+        ext,
+        ...(bytes ? { bytes } : { file }),
+      },
+      bytes ? [bytes] : [],
+    );
     perfMark(`megane:parse:end:${tag}`);
     perfMeasure(`megane:parse:${tag}`, `megane:parse:start:${tag}`, `megane:parse:end:${tag}`);
     return result;
@@ -424,26 +425,23 @@ async function parseTrajectoryFile(
   syncFn: (f: File, n: number) => Promise<XTCParseResult>,
 ): Promise<XTCParseResult> {
   if (workerUnavailable()) return syncFn(file, expectedNAtoms);
+  // As in `parseStructureFile`, reading it is not the worker's business.
+  const content =
+    kind === "lammpstrj"
+      ? { text: await readBlobText(file) }
+      : { bytes: await readBlobBuffer(file) };
   try {
-    const id = nextId++;
-    let req: ParseRequest;
-    const transfer: Transferable[] = [];
-    if (kind === "lammpstrj") {
-      const text = await readBlobText(file);
-      req = { id, op: "trajectory", wasm: resolveWasmUrl(), kind, text, expectedNAtoms };
-    } else {
-      const buffer = await readBlobBuffer(file);
-      req = {
-        id,
+    return await send<XTCParseResult>(
+      {
+        id: nextId++,
         op: "trajectory",
         wasm: resolveWasmUrl(),
         kind,
-        bytes: buffer,
+        ...content,
         expectedNAtoms,
-      };
-      transfer.push(buffer);
-    }
-    return await send<XTCParseResult>(req, transfer);
+      },
+      content.bytes ? [content.bytes] : [],
+    );
   } catch (err) {
     tearDownUnlessRejected(err);
     return syncFn(file, expectedNAtoms);

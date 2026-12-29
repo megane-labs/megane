@@ -338,6 +338,18 @@ describe("a ranged structure file", () => {
     await expect(client.parseStructureFile(file)).rejects.toThrow("gone");
   });
 
+  it("leaves the frames of others alone when it cannot be read", async () => {
+    const other = (await client.indexTrajectoryLazy(held(XTC, "w.xtc").file, "xtc", XTC_ATOMS))!;
+    const { file, holder } = held(STRUCTURES.xyz.bytes, "w.xyz");
+    holder.failure = "gone";
+    await expect(client.parseStructureFile(file)).rejects.toThrow("gone");
+    await expect(client.parseXTCFile(file, XTC_ATOMS)).rejects.toThrow("gone");
+    await expect(client.parseLammpstrjFile(file, XTC_ATOMS)).rejects.toThrow("gone");
+    const { positions } = await client.decodeTrajectoryFrame(other.trajectoryId, 1);
+    expect(positions).toHaveLength(3 * XTC_ATOMS);
+    client.disposeTrajectoryLazy(other.trajectoryId);
+  });
+
   it("is parsed in full, as bytes, on request", async () => {
     const bytes = fixture("1crn.pdb");
     const { file, reads } = held(bytes, "1crn.pdb");
