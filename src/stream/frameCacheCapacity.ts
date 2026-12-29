@@ -7,9 +7,9 @@
  * by bytes too; small systems still keep every frame up to the frame limit.
  *
  * The budget is small because a frame that fell out is cheap to get back: the
- * parse worker decodes a 100k-atom XTC frame in ~10 ms, off the main thread,
- * and the provider decodes ahead of the playhead. 32 MiB still holds that
- * read-ahead window (16 frames) for systems up to ~160k atoms.
+ * parse worker decodes a 100k-atom XTC frame and finds its bonds in ~20 ms,
+ * off the main thread, and the provider decodes ahead of the playhead. 32 MiB
+ * still holds that read-ahead window (16 frames) for systems up to ~160k atoms.
  */
 
 /** Most bytes of frames a cache keeps by default (32 MiB). */
