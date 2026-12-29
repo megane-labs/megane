@@ -329,14 +329,25 @@ fn read_frame_header(reader: &mut TextReader) -> Result<FrameHeader, String> {
     })
 }
 
-/// Whether the text ends inside the atom lines of the frame whose
-/// "ITEM: TIMESTEP" line has just been read.
-fn ends_in_atom_lines(mut reader: TextReader) -> bool {
-    // Between the atom count and the atoms: BOX BOUNDS + 3 rows + ATOMS.
-    const LINES_BETWEEN: usize = 5;
-    read_frame_counts(&mut reader).is_ok_and(|(_, n_atoms)| {
-        reader.has_lines(LINES_BETWEEN) && !reader.has_lines(n_atoms.saturating_add(LINES_BETWEEN))
-    })
+/// Lines in a frame header: TIMESTEP + value, NUMBER OF ATOMS + count,
+/// BOX BOUNDS + 3 rows, and the ATOMS column header.
+const FRAME_HEADER_LINES: usize = 9;
+
+/// Whether the text ends before the last line of the frame whose
+/// "ITEM: TIMESTEP" line has just been read: a dump cut off mid-write. Such a
+/// frame is dropped, with [`dropped_frame`], if there is one before it.
+fn is_cut_off(mut frame: TextReader) -> bool {
+    if !frame.has_lines(FRAME_HEADER_LINES - 1) {
+        return true;
+    }
+    // After the counts: BOX BOUNDS + 3 rows + ATOMS, and the atoms.
+    read_frame_counts(&mut frame)
+        .is_ok_and(|(_, n_atoms)| !frame.has_lines(n_atoms.saturating_add(FRAME_HEADER_LINES - 4)))
+}
+
+/// The warning that frame `frame`, the last one, [`is_cut_off`].
+fn dropped_frame(frame: usize) -> String {
+    format!("Dropped the last frame (frame {frame}): the file ends inside it")
 }
 
 /// One decoded atom block, in atom id order: flat positions, per-atom type ids
@@ -580,7 +591,7 @@ pub struct LammpstrjIndex {
     /// origin at `(0,0,0)`. Keeps offset dumps rendering inside their cell.
     pub box_origin: Option<[f32; 3]>,
     /// Byte offset of each frame's "ITEM: TIMESTEP" line.
-    pub offsets: Vec<usize>,
+    pub offsets: Vec<u64>,
     /// Vector channel names (velocity/force) from the first frame's layout.
     pub vector_channel_names: Vec<String>,
     /// Every frame's box, when it is not the same in all of them (an NPT run);
@@ -593,6 +604,11 @@ pub struct LammpstrjIndex {
     /// reparses the whole dump eagerly (building the `TrajHetero` side table).
     /// Detected cheaply from the `NUMBER OF ATOMS` header, no coordinate decode.
     pub heterogeneous: bool,
+    /// True when an atom changes its type between frames: frame 0's do not do
+    /// for a dump that is opened on its own (a trajectory takes no types).
+    pub varies_types: bool,
+    /// What `parse_lammpstrj` warns of: a last frame that the file ends inside.
+    pub warnings: Vec<String>,
 }
 
 /// One decoded LAMMPS frame: positions plus each vector channel's flat data
@@ -603,16 +619,12 @@ pub struct DecodedLammpstrjFrame {
 }
 
 /// Scan a LAMMPS dump and record each frame's byte offset without decoding
-/// coordinates (reads headers, skips atom lines). O(lines) per frame.
+/// coordinates (reads headers, and the atom lines' ids and types).
 pub fn build_index(text: &str) -> Result<LammpstrjIndex, String> {
     let mut builder = LammpstrjIndexBuilder::default();
     crate::lines::for_each_line(text, |line, start, _end| builder.push_line(line, start))?;
     builder.finish()
 }
-
-/// Lines in a frame header: TIMESTEP + value, NUMBER OF ATOMS + count,
-/// BOX BOUNDS + 3 rows, and the ATOMS column header.
-const FRAME_HEADER_LINES: usize = 9;
 
 /// Where the LAMMPS index scan is.
 #[derive(Default)]
@@ -622,8 +634,44 @@ enum LammpstrjScan {
     Seek,
     /// Collecting the header of a frame starting at `start`.
     Header { start: u64, text: String },
-    /// Skipping `remaining` atom lines.
-    Atoms { remaining: usize },
+    /// After a header that cannot be read: `why` is an error, unless the file
+    /// ends before the frame's `remaining` atom lines (see [`is_cut_off`]).
+    BadHeader { why: String, remaining: usize },
+    /// Skipping `remaining` atom lines, but for the columns of the id and type.
+    Atoms {
+        remaining: usize,
+        id_and_type: Option<[usize; 2]>,
+    },
+}
+
+/// The atom on `line` as a number that its id and type decide. The sum over the
+/// lines of a frame then tells, in whatever order they come, whether the frame
+/// has the atoms of another one.
+fn atom_key(line: &str, [id_col, type_col]: [usize; 2]) -> u64 {
+    let last_col = id_col.max(type_col);
+    let (mut id, mut type_id) = (0u64, 0u64);
+    let (mut col, mut in_column) = (0, false);
+    for &byte in line.as_bytes() {
+        if byte == b' ' || byte == b'\t' {
+            if in_column && col == last_col {
+                break;
+            }
+            col += in_column as usize;
+            in_column = false;
+            continue;
+        }
+        in_column = true;
+        if col == id_col {
+            id = id << 4 | (byte & 15) as u64;
+        } else if col == type_col {
+            type_id = type_id << 4 | (byte & 15) as u64;
+        }
+    }
+    // The finalizer of splitmix64.
+    let mut key = id << 16 ^ type_id;
+    key = (key ^ (key >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    key = (key ^ (key >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    key ^ (key >> 31)
 }
 
 /// The [`build_index`] scan, fed one line at a time (see `crate::lines`), so a
@@ -645,6 +693,10 @@ pub struct LammpstrjIndexBuilder {
     /// one added is among them (so dropping it as incomplete can undo that).
     differing_frames: usize,
     last_differs: bool,
+    /// The sum of the [`atom_key`]s of the current frame so far and of frame 0.
+    atoms: u64,
+    first_atoms: u64,
+    varies_types: bool,
 }
 
 impl LammpstrjIndexBuilder {
@@ -652,7 +704,14 @@ impl LammpstrjIndexBuilder {
     pub fn push_line(&mut self, line: &str, start: u64) -> Result<(), String> {
         self.lines_read += 1;
         // Most lines of the file: counted down without moving the scan state.
-        if let LammpstrjScan::Atoms { remaining } = &mut self.scan {
+        if let LammpstrjScan::Atoms {
+            remaining,
+            id_and_type,
+        } = &mut self.scan
+        {
+            if let Some(cols) = *id_and_type {
+                self.atoms = self.atoms.wrapping_add(atom_key(line, cols));
+            }
             if *remaining > 1 {
                 *remaining -= 1;
                 return Ok(());
@@ -672,27 +731,40 @@ impl LammpstrjIndexBuilder {
                 text.push('\n');
                 if text.lines().count() < FRAME_HEADER_LINES {
                     self.scan = LammpstrjScan::Header { start, text };
-                } else {
-                    self.add_frame(start, &text)?;
+                } else if let Err(why) = self.add_frame(start, &text) {
+                    match read_frame_counts(&mut self.header_reader(&text)) {
+                        Ok((_, remaining)) if remaining > 0 => {
+                            self.scan = LammpstrjScan::BadHeader { why, remaining };
+                        }
+                        _ => return Err(why),
+                    }
                 }
             }
+            LammpstrjScan::BadHeader { why, remaining } => match remaining - 1 {
+                0 => return Err(why),
+                remaining => self.scan = LammpstrjScan::BadHeader { why, remaining },
+            },
             // The frame's last atom line.
-            LammpstrjScan::Atoms { .. } => {}
+            LammpstrjScan::Atoms { .. } => match self.offsets.len() {
+                1 => self.first_atoms = self.atoms,
+                _ => self.varies_types |= self.atoms != self.first_atoms,
+            },
         }
         Ok(())
     }
 
-    /// Read the lines `text` of a frame's header, which were the last to come.
-    fn read_header(&self, text: &str) -> Result<FrameHeader, String> {
+    /// Reads the lines `text` of a frame's header, the last ones to come, from
+    /// the one after "ITEM: TIMESTEP" on.
+    fn header_reader<'a>(&self, text: &'a str) -> TextReader<'a> {
         let mut reader = TextReader::new(text);
         // An error names the line of the file, not that of the header.
         reader.lines_read = self.lines_read - text.lines().count();
         reader.next_line();
-        read_frame_header(&mut reader)
+        reader
     }
 
     fn add_frame(&mut self, start: u64, text: &str) -> Result<(), String> {
-        let header = self.read_header(text)?;
+        let header = read_frame_header(&mut self.header_reader(text))?;
         if self.offsets.is_empty() {
             self.n_atoms = header.n_atoms;
             self.box_matrix = Some(header.box_matrix);
@@ -728,32 +800,37 @@ impl LammpstrjIndexBuilder {
         }
         // Skip the atom lines without parsing.
         if header.n_atoms > 0 {
+            let ColumnLayout {
+                id_col, type_col, ..
+            } = header.layout;
+            self.atoms = 0;
             self.scan = LammpstrjScan::Atoms {
                 remaining: header.n_atoms,
+                id_and_type: type_col.map(|type_col| [id_col, type_col]),
             };
         }
         Ok(())
     }
 
-    /// Whether the last frame pushed is still missing atom lines.
-    fn last_frame_incomplete(&self) -> bool {
-        matches!(self.scan, LammpstrjScan::Atoms { .. })
-    }
-
     /// The index of everything pushed so far.
     pub fn finish(mut self) -> Result<LammpstrjIndex, String> {
-        if let LammpstrjScan::Header { text, .. } = &self.scan {
-            // A header cut off by the end of the file fails exactly as the
-            // whole-text reader does.
-            self.read_header(text)?;
-        }
-        if self.last_frame_incomplete() {
-            // The file ends inside the last frame's atom lines (a dump cut
-            // off mid-write): drop that frame, as the whole-text readers do.
-            // Frame 0 cut off leaves no frame to show.
-            if self.offsets.len() == 1 {
-                return Err("Unexpected end of file in atom data".to_string());
+        let in_atoms = matches!(self.scan, LammpstrjScan::Atoms { .. });
+        let n_whole = self.offsets.len() - in_atoms as usize;
+        // Why the frame the file ends inside of cannot be read, if it does. The
+        // whole-text readers drop such a frame too, unless it is the first one.
+        let cut_off = match std::mem::take(&mut self.scan) {
+            LammpstrjScan::Seek => None,
+            LammpstrjScan::Header { text, .. } => {
+                read_frame_header(&mut self.header_reader(&text)).err()
             }
+            LammpstrjScan::BadHeader { why, .. } => Some(why),
+            LammpstrjScan::Atoms { .. } => Some("Unexpected end of file in atom data".to_string()),
+        };
+        let warnings = match cut_off {
+            Some(why) if n_whole == 0 => return Err(why),
+            cut_off => cut_off.map(|_| dropped_frame(n_whole)),
+        };
+        if in_atoms {
             self.offsets.pop();
             self.timesteps.truncate(self.offsets.len());
             self.differing_frames -= self.last_differs as usize;
@@ -782,19 +859,13 @@ impl LammpstrjIndexBuilder {
             timestep_ps,
             box_matrix: self.box_matrix,
             box_origin: self.box_origin,
-            offsets: self.offsets.iter().map(|&o| o as usize).collect(),
+            offsets: self.offsets,
             vector_channel_names: self.vector_channel_names,
             frame_cells: self.varies_cell.then_some(self.cells),
             heterogeneous: self.differing_frames > 0,
+            varies_types: self.varies_types,
+            warnings: warnings.into_iter().collect(),
         })
-    }
-
-    /// Byte offset of each complete frame's `ITEM: TIMESTEP` line, as file
-    /// offsets: a last frame still missing atom lines is left out, as
-    /// [`finish`](Self::finish) drops it.
-    pub fn file_offsets(&self) -> &[u64] {
-        let complete = self.offsets.len() - self.last_frame_incomplete() as usize;
-        &self.offsets[..complete]
     }
 }
 
@@ -868,9 +939,6 @@ pub fn parse_lammpstrj_source(source: TextSource) -> Result<LammpstrjData, Strin
         if line.trim() != "ITEM: TIMESTEP" {
             return Ok(true);
         }
-        if reader.rest().is_empty() {
-            return Ok(false);
-        }
 
         // Whether to capture the per-atom `type` column this frame: frame 0
         // (always, to seed the backfill) or any frame once the atom count has
@@ -882,13 +950,8 @@ pub fn parse_lammpstrj_source(source: TextSource) -> Result<LammpstrjData, Strin
             Ok((header, atoms))
         });
         let (header, (positions, types, vectors, _scalars)) = match read {
-            // A later frame whose header is whole but whose atom lines run past
-            // the end of the file (a dump cut off mid-write) is dropped, as the
-            // index scan drops it.
-            Err(_) if is_last && n_frames > 0 && ends_in_atom_lines(frame) => {
-                warnings.push(format!(
-                    "Dropped the last frame (frame {n_frames}): the file ends inside its atom lines"
-                ));
+            Err(_) if is_last && n_frames > 0 && is_cut_off(frame) => {
+                warnings.push(dropped_frame(n_frames));
                 return Ok(false);
             }
             read => read?,
@@ -1099,24 +1162,23 @@ pub fn parse_lammpstrj_structure_source(source: TextSource) -> Result<ParsedStru
         if line.trim() != "ITEM: TIMESTEP" {
             return Ok(true);
         }
-        let header = read_frame_header(reader)?;
-        let frame_atoms = header.n_atoms;
-        let frame_box = header.box_matrix;
-        let atom_lines = *reader;
         // want_types=true so the `type` column (when present) becomes the
         // per-atom element proxy; want_scalars=true so extra numeric columns
         // become scalar channels. read_atom_block already applies scaled-coord
         // conversion, image-flag decoding, and id-sorting.
-        let block = read_atom_block(reader, &header, true, true);
-        if is_last && frame_idx > 0 && block.is_err() && !atom_lines.has_lines(frame_atoms) {
-            // A later frame cut off inside its atom lines: drop it (as the
-            // trajectory lane and the index do) and say so.
-            warnings.push(format!(
-                "Dropped the last frame (frame {frame_idx}): the file ends inside its atom lines"
-            ));
-            return Ok(false);
-        }
-        let (frame_positions, frame_types, _vectors, frame_scalars) = block?;
+        let frame = *reader;
+        let read = read_frame_header(reader)
+            .and_then(|header| Ok((read_atom_block(reader, &header, true, true)?, header)));
+        let (atoms, header) = match read {
+            Err(_) if is_last && frame_idx > 0 && is_cut_off(frame) => {
+                warnings.push(dropped_frame(frame_idx));
+                return Ok(false);
+            }
+            read => read?,
+        };
+        let (frame_positions, frame_types, _vectors, frame_scalars) = atoms;
+        let frame_atoms = header.n_atoms;
+        let frame_box = header.box_matrix;
         // A dump without a `type` column yields empty types → all element 0.
         let frame_elements: Vec<u8> = if frame_types.len() == frame_atoms {
             frame_types
@@ -1726,7 +1788,7 @@ mod tests {
             assert_eq!(idx.vector_channel_names.len(), eager.vector_channels.len());
 
             for i in 0..idx.n_frames {
-                let f = decode_frame_at(text, idx.offsets[i], idx.n_atoms).unwrap();
+                let f = decode_frame_at(text, idx.offsets[i] as usize, idx.n_atoms).unwrap();
                 // Positions must be BYTE-IDENTICAL to the eager parse's frame i.
                 assert_eq!(f.positions, eager.frame(i).to_vec(), "frame {i} positions");
                 // Each vector channel must match the eager channel of the same name.
@@ -1748,10 +1810,10 @@ mod tests {
     #[test]
     fn index_errors_name_the_line_of_the_file() {
         let whole = [sample_dump(), velocity_dump()].concat();
-        let cut = format!("{whole}ITEM: TIMESTEP\n7\n");
-        let bad_count = format!("{whole}\nITEM: TIMESTEP\n7\nITEM: NUMBER OF ATOMS\nx\n");
+        let bad_count = format!("{whole}\nITEM: TIMESTEP\n7\nITEM: NUMBER OF ATOMS\nx\n{whole}");
         let bad_box = whole.replacen("ITEM: BOX BOUNDS", "ITEM: BOX", 3);
-        for text in [cut, bad_count, bad_box] {
+        let bad_columns = whole.replacen("vx vy vz", "x", 1).replacen("x y z", "a", 3);
+        for text in [bad_count, bad_box, bad_columns] {
             let error = parse_lammpstrj(&text).err().expect("a broken header");
             assert_eq!(build_index(&text).err(), Some(error));
         }
@@ -2076,7 +2138,7 @@ mod tests {
         let s = parse_lammpstrj_structure(TRICLINIC_SCALED).unwrap();
         assert_close(&s.positions, &want);
         let idx = build_index(TRICLINIC_SCALED).unwrap();
-        let lazy = decode_frame_at(TRICLINIC_SCALED, idx.offsets[0], idx.n_atoms).unwrap();
+        let lazy = decode_frame_at(TRICLINIC_SCALED, idx.offsets[0] as usize, idx.n_atoms).unwrap();
         assert_close(&lazy.positions, &want);
     }
 
@@ -2161,7 +2223,7 @@ mod tests {
         assert!((eager.frame(1)[0] - 13.5).abs() < 1e-4); // 1.5 + 12
         let idx = build_index(text).unwrap();
         for i in 0..idx.n_frames {
-            let f = decode_frame_at(text, idx.offsets[i], idx.n_atoms).unwrap();
+            let f = decode_frame_at(text, idx.offsets[i] as usize, idx.n_atoms).unwrap();
             assert_eq!(f.positions, eager.frame(i).to_vec(), "frame {i}");
         }
     }
@@ -2297,15 +2359,126 @@ mod tests {
             let idx = build_index(&t).unwrap();
             assert_eq!(idx.n_frames, n - 1, "cut {cut}");
             assert_eq!(idx.offsets.len(), n - 1);
-            let last = *idx.offsets.last().unwrap();
+            let last = *idx.offsets.last().unwrap() as usize;
             let frame = decode_frame_at(&t, last, idx.n_atoms).unwrap();
             assert_eq!(frame.positions, full.frame(n - 2));
-            // The line-fed builder hands out only the complete frames too.
-            let mut builder = LammpstrjIndexBuilder::default();
-            crate::lines::for_each_line(&t, |line, start, _| builder.push_line(line, start))
-                .unwrap();
-            assert_eq!(builder.file_offsets().len(), n - 1);
         }
+    }
+
+    #[test]
+    fn a_dump_cut_off_anywhere_opens_with_its_whole_frames() {
+        let whole = sample_dump();
+        let starts: Vec<usize> = whole
+            .match_indices("ITEM: TIMESTEP")
+            .map(|(start, _)| start)
+            .collect();
+        let n_whole = starts.len() - 1;
+        for end in starts[n_whole] + "ITEM: TIMESTEP".len()..whole.len() {
+            // Within the last line, the frame may well be read, with other numbers.
+            let text = &whole[..end];
+            if text[..end].lines().count() == whole.lines().count() {
+                break;
+            }
+            let data = parse_lammpstrj(text).expect(text);
+            let structure = parse_lammpstrj_structure(text).expect(text);
+            let index = build_index(text).expect(text);
+            assert_eq!(data.n_frames, n_whole, "{text}");
+            assert_eq!(structure.extra_frame_count(), n_whole - 1, "{text}");
+            assert_eq!(index.n_frames, n_whole, "{text}");
+            assert_eq!(data.warnings.len(), 1, "{text}");
+            assert_eq!(structure.warnings, data.warnings, "{text}");
+            assert_eq!(index.warnings, data.warnings, "{text}");
+        }
+    }
+
+    /// The index does not read the coordinates, so it may take a dump that the whole
+    /// parse refuses, but not the other way round, and must find the same frames.
+    #[test]
+    fn a_damaged_dump_is_indexed_as_it_is_parsed() {
+        for text in [sample_dump(), velocity_dump()] {
+            for text in damaged(text) {
+                let Ok(data) = parse_lammpstrj(&text) else {
+                    continue;
+                };
+                let index = build_index(&text).expect(&text);
+                assert_eq!(index.n_atoms, data.n_atoms, "{text}");
+                assert_eq!(index.n_frames, data.n_frames, "{text}");
+                assert_eq!(index.offsets.len(), data.n_frames, "{text}");
+                assert_eq!(index.timestep_ps, data.timestep_ps, "{text}");
+                assert_eq!(index.box_matrix, data.box_matrix, "{text}");
+                assert_eq!(index.warnings, data.warnings, "{text}");
+                let cells = index.frame_cells.unwrap_or_default();
+                for (frame, cell) in cells.iter().enumerate() {
+                    assert_eq!(Some(&cell[..]), data.frame_cell(frame), "{text}");
+                }
+                if other_types(&text) {
+                    assert!(index.heterogeneous || index.varies_types, "{text}");
+                }
+            }
+        }
+    }
+
+    /// Whether the frames of `text`, read whole, differ in the types of their atoms.
+    fn other_types(text: &str) -> bool {
+        let structure = parse_lammpstrj_structure(text).expect(text);
+        structure.hetero.is_some_and(|h| h.varies_topology)
+    }
+
+    #[test]
+    fn atoms_that_change_their_type_are_noticed_in_every_frame() {
+        let frame = |step: usize, columns: &str, atoms: &[&str]| {
+            format!(
+                "ITEM: TIMESTEP\n{step}\nITEM: NUMBER OF ATOMS\n3\n\
+                 ITEM: BOX BOUNDS pp pp pp\n0 10\n0 10\n0 10\n\
+                 ITEM: ATOMS {columns}\n{}\n",
+                atoms.join("\n")
+            )
+        };
+        let first = frame(0, "id type x y z", &["1 1 0 0 0", "2 2 1 1 1", "3 1 2 2 2"]);
+        for (other, varies) in [
+            // Other coordinates, another order of the atoms or of the columns.
+            (
+                frame(1, "id type x y z", &["1 1 3 0 0", "2 2 4 1 1", "3 1 5 2 2"]),
+                false,
+            ),
+            (
+                frame(1, "id type x y z", &["3 1 2 2 2", "1 1 0 0 0", "2 2 1 1 1"]),
+                false,
+            ),
+            (
+                frame(
+                    1,
+                    "x type y id z",
+                    &["0 1 0 1 0", " 1\t2  1 2 1", "2 1 2 3 2"],
+                ),
+                false,
+            ),
+            // Another type, and two atoms that trade theirs.
+            (
+                frame(1, "id type x y z", &["1 1 0 0 0", "2 2 1 1 1", "3 2 2 2 2"]),
+                true,
+            ),
+            (
+                frame(1, "id type x y z", &["1 2 0 0 0", "2 1 1 1 1", "3 1 2 2 2"]),
+                true,
+            ),
+        ] {
+            // In the last frame, or only in the middle of the run.
+            for text in [
+                format!("{first}{other}"),
+                format!("{first}{other}{first}"),
+                format!("{first}{first}{other}{first}"),
+            ] {
+                assert_eq!(build_index(&text).unwrap().varies_types, varies, "{text}");
+                assert_eq!(other_types(&text), varies, "{text}");
+            }
+            // A last frame that is dropped does not count.
+            let cut = format!("{first}{first}{}", &other[..other.len() - 10]);
+            let index = build_index(&cut).unwrap();
+            assert_eq!((index.n_frames, index.varies_types), (2, false), "{cut}");
+        }
+        let untyped = frame(0, "id x y z", &["1 0 0 0", "2 1 1 1", "3 2 2 2"]);
+        assert!(!build_index(&untyped.repeat(2)).unwrap().varies_types);
     }
 
     #[test]

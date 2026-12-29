@@ -133,6 +133,8 @@ const { wasmMock } = vi.hoisted(() => {
       timestep_ps = 2;
       has_box = true;
       vector_channel_names = "velocity";
+      varying_types = false;
+      warnings = "";
       constructor(public kind: string) {}
       scan(window: Uint8Array) {
         this.next_offset += window.length;
@@ -162,6 +164,7 @@ const { wasmMock } = vi.hoisted(() => {
       timestep_ps = NaN;
       has_cell = true;
       vector_channel_names = "velocity";
+      warnings = "";
       frame_len = 8;
       frame_start(i: number) {
         return 16 + i * 8;

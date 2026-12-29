@@ -982,9 +982,6 @@ enum TextIndex {
 pub struct TextFrameIndexer {
     builder: Option<TextIndexBuilder>,
     index: Option<TextIndex>,
-    /// File offsets of the frames the index decodes (extra frames for a
-    /// structure, every frame for a dump).
-    offsets: Vec<u64>,
     next_offset: u64,
 }
 
@@ -1001,7 +998,6 @@ impl TextFrameIndexer {
         Ok(TextFrameIndexer {
             builder: Some(builder),
             index: None,
-            offsets: Vec::new(),
             next_offset: 0,
         })
     }
@@ -1047,18 +1043,9 @@ impl TextFrameIndexer {
             .take()
             .ok_or_else(|| JsError::new("TextFrameIndexer already finished"))?;
         let index = match builder {
-            TextIndexBuilder::Xyz(b) => {
-                self.offsets = b.file_offsets().to_vec();
-                b.finish().map(TextIndex::Xyz)
-            }
-            TextIndexBuilder::Pdb(b) => {
-                self.offsets = b.file_offsets().to_vec();
-                b.finish(file_len as u64).map(TextIndex::Pdb)
-            }
-            TextIndexBuilder::Lammpstrj(b) => {
-                self.offsets = b.file_offsets().to_vec();
-                b.finish().map(TextIndex::Lammpstrj)
-            }
+            TextIndexBuilder::Xyz(b) => b.finish().map(TextIndex::Xyz),
+            TextIndexBuilder::Pdb(b) => b.finish(file_len as u64).map(TextIndex::Pdb),
+            TextIndexBuilder::Lammpstrj(b) => b.finish().map(TextIndex::Lammpstrj),
         }
         .map_err(|e| JsError::new(&e))?;
         self.index = Some(index);
@@ -1084,12 +1071,20 @@ impl TextFrameIndexer {
     /// for a dump).
     #[wasm_bindgen(getter)]
     pub fn n_frames(&self) -> Result<u32, JsError> {
-        self.finished()?;
-        Ok(self.offsets.len() as u32)
+        Ok(self.frame_offsets()?.len() as u32)
     }
 
-    /// True when frames vary in atom count (or, for XYZ, cell / per-frame
-    /// properties): the host reparses such a file eagerly.
+    /// File offsets of the frames in `offsets`.
+    fn frame_offsets(&self) -> Result<&[u64], JsError> {
+        Ok(match self.finished()? {
+            TextIndex::Xyz(i) => &i.offsets,
+            TextIndex::Pdb(i) => &i.offsets,
+            TextIndex::Lammpstrj(i) => &i.offsets,
+        })
+    }
+
+    /// True when frames vary in atom count (or, for XYZ, elements, cell or
+    /// per-frame properties): the host reparses such a file eagerly.
     #[wasm_bindgen(getter)]
     pub fn heterogeneous(&self) -> Result<bool, JsError> {
         Ok(match self.finished()? {
@@ -1101,8 +1096,7 @@ impl TextFrameIndexer {
 
     /// Byte offset of each indexed frame in the file.
     pub fn offsets(&self) -> Result<Float64Array, JsError> {
-        self.finished()?;
-        let offsets: Vec<f64> = self.offsets.iter().map(|&o| o as f64).collect();
+        let offsets: Vec<f64> = self.frame_offsets()?.iter().map(|&o| o as f64).collect();
         Ok(Float64Array::from(&offsets[..]))
     }
 
@@ -1205,6 +1199,21 @@ impl TextFrameIndexer {
     pub fn vector_channel_names(&self) -> Result<String, JsError> {
         Ok(match self.finished()? {
             TextIndex::Lammpstrj(i) => i.vector_channel_names.join("\n"),
+            _ => String::new(),
+        })
+    }
+
+    /// Dump only: true when the type of an atom changes between frames.
+    #[wasm_bindgen(getter)]
+    pub fn varying_types(&self) -> Result<bool, JsError> {
+        Ok(matches!(self.finished()?, TextIndex::Lammpstrj(i) if i.varies_types))
+    }
+
+    /// Newline-joined warnings: what the index leaves out of a damaged file.
+    #[wasm_bindgen(getter)]
+    pub fn warnings(&self) -> Result<String, JsError> {
+        Ok(match self.finished()? {
+            TextIndex::Lammpstrj(i) => i.warnings.join("\n"),
             _ => String::new(),
         })
     }
@@ -1348,6 +1357,15 @@ impl BinaryFrameLayout {
         match &self.inner {
             BinaryLayout::Dcd(_) => String::new(),
             BinaryLayout::Netcdf(l) => l.vector_channel_names().join("\n"),
+        }
+    }
+
+    /// Newline-joined warnings: what the layout leaves out of a damaged file.
+    #[wasm_bindgen(getter)]
+    pub fn warnings(&self) -> String {
+        match &self.inner {
+            BinaryLayout::Dcd(l) => l.warnings.join("\n"),
+            BinaryLayout::Netcdf(l) => l.warnings.join("\n"),
         }
     }
 
@@ -1579,7 +1597,7 @@ pub fn netcdf_timestep(n_frames: u32, t0: f32, t1: f32) -> f32 {
 #[wasm_bindgen]
 pub struct LammpstrjDecoder {
     text: String,
-    offsets: Vec<usize>,
+    offsets: Vec<u64>,
     n_atoms: usize,
     n_frames: u32,
     timestep_ps: f32,
@@ -1672,7 +1690,7 @@ impl LammpstrjDecoder {
             .offsets
             .get(frame as usize)
             .ok_or_else(|| JsError::new("frame index out of range"))?;
-        let decoded = lammpstrj::decode_frame_at(&self.text, offset, self.n_atoms)
+        let decoded = lammpstrj::decode_frame_at(&self.text, offset as usize, self.n_atoms)
             .map_err(|e| JsError::new(&e))?;
         Ok(Float32Array::from(&decoded.positions[..]))
     }
@@ -1684,7 +1702,7 @@ impl LammpstrjDecoder {
             .offsets
             .get(frame as usize)
             .ok_or_else(|| JsError::new("frame index out of range"))?;
-        let decoded = lammpstrj::decode_frame_at(&self.text, offset, self.n_atoms)
+        let decoded = lammpstrj::decode_frame_at(&self.text, offset as usize, self.n_atoms)
             .map_err(|e| JsError::new(&e))?;
         let mut flat: Vec<f32> = Vec::new();
         for v in &decoded.vectors {
@@ -1702,7 +1720,7 @@ impl LammpstrjDecoder {
 pub struct StructureFrameDecoder {
     text: String,
     kind: String,
-    offsets: Vec<usize>,
+    offsets: Vec<u64>,
     n_atoms: usize,
     n_frames: u32,
     heterogeneous: bool,
@@ -1774,8 +1792,8 @@ impl StructureFrameDecoder {
             .get(frame as usize)
             .ok_or_else(|| JsError::new("frame index out of range"))?;
         let coords = match self.kind.as_str() {
-            "pdb" => parser::decode_model_at(&self.text, offset, self.n_atoms),
-            _ => xyz::decode_frame_at(&self.text, offset, self.n_atoms),
+            "pdb" => parser::decode_model_at(&self.text, offset as usize, self.n_atoms),
+            _ => xyz::decode_frame_at(&self.text, offset as usize, self.n_atoms),
         }
         .map_err(|e| JsError::new(&e))?;
         Ok(Float32Array::from(&coords[..]))

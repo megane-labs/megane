@@ -485,16 +485,14 @@ pub struct XyzIndex {
     /// Number of extra frames (excludes frame 0).
     pub n_extra_frames: usize,
     /// Byte offset of each extra frame's count line.
-    pub offsets: Vec<usize>,
-    /// True when the file is *heterogeneous* — some frame's atom count or
-    /// per-frame `Lattice=` differs from frame 0, or an extra frame declares
-    /// extractable per-atom `Properties=` channels. The lazy positions-only
-    /// decode path cannot represent such frames, so the host falls back to an
-    /// eager parse (which builds the full `HeteroFrames` side table and the
-    /// frame-synced channels). Detected cheaply from the count and comment
-    /// lines without decoding any atom coordinates.
-    /// (A same-atom-count frame that varies only in element identity is not
-    /// detectable here without parsing atoms and is left to the eager path.)
+    pub offsets: Vec<u64>,
+    /// True when the file is *heterogeneous* — some frame's atom count,
+    /// element symbols or per-frame `Lattice=` differ from frame 0, or an extra
+    /// frame declares extractable per-atom `Properties=` channels. The lazy
+    /// positions-only decode path cannot represent such frames, so the host
+    /// falls back to an eager parse (which builds the full `HeteroFrames` side
+    /// table and the frame-synced channels). Detected cheaply, without decoding
+    /// any atom coordinates.
     pub heterogeneous: bool,
     /// Byte offset just past frame 0's last line: `text[..frame0_end]` holds
     /// all of frame 0, so it can be parsed without the rest of the file.
@@ -595,7 +593,7 @@ enum XyzScan {
     Count,
     /// Expecting the comment line of a frame of `n_atoms` atoms.
     Comment { start: u64, n_atoms: usize },
-    /// Skipping `remaining` atom lines of a frame.
+    /// Skipping `remaining` atom lines of a frame, but for their symbols.
     Atoms {
         start: u64,
         n_atoms: usize,
@@ -603,6 +601,20 @@ enum XyzScan {
         lattice: Option<[f32; 9]>,
         has_channels: bool,
     },
+}
+
+/// `symbols`, a number for the element symbols of a frame, with that of the
+/// atom on `line` added.
+fn add_symbol(symbols: u64, line: &str) -> u64 {
+    let mut symbol = 0u64;
+    for &byte in line.as_bytes() {
+        if byte != b' ' && byte != b'\t' {
+            symbol = symbol << 8 | byte as u64;
+        } else if symbol != 0 {
+            break;
+        }
+    }
+    (symbols.rotate_left(5) ^ symbol).wrapping_mul(0x517c_c1b7_2722_0a95)
 }
 
 /// The [`build_index`] scan, fed one line at a time (see `crate::lines`), so a
@@ -616,6 +628,9 @@ pub struct XyzIndexBuilder {
     offsets: Vec<u64>,
     heterogeneous: bool,
     frame0_end: u64,
+    /// See [`add_symbol`]: of the current frame so far, and of frame 0.
+    symbols: u64,
+    first_symbols: u64,
 }
 
 impl XyzIndexBuilder {
@@ -624,6 +639,7 @@ impl XyzIndexBuilder {
         self.line_no += 1;
         // Most lines of the file: counted down without moving the scan state.
         if let XyzScan::Atoms { remaining, .. } = &mut self.scan {
+            self.symbols = add_symbol(self.symbols, line);
             if *remaining > 1 {
                 *remaining -= 1;
                 return Ok(());
@@ -642,6 +658,7 @@ impl XyzIndexBuilder {
             }
             XyzScan::Comment { start, n_atoms } => {
                 let lattice = parse_lattice(line);
+                self.symbols = 0;
                 // An extra frame that declares extractable per-atom properties
                 // needs the eager parser (which turns them into channels); the
                 // positions-only lazy decode would silently drop them.
@@ -687,10 +704,11 @@ impl XyzIndexBuilder {
                 // frame 0 is the eager snapshot — not an extra frame
                 self.first_n_atoms = Some(n_atoms);
                 self.first_lattice = lattice;
+                self.first_symbols = self.symbols;
                 self.frame0_end = end;
             }
             Some(n0) => {
-                if n_atoms != n0 {
+                if n_atoms != n0 || self.symbols != self.first_symbols {
                     self.heterogeneous = true;
                 }
                 // A present-and-different per-frame cell also makes the file
@@ -714,15 +732,10 @@ impl XyzIndexBuilder {
         Ok(XyzIndex {
             n_atoms,
             n_extra_frames: self.offsets.len(),
-            offsets: self.offsets.into_iter().map(|o| o as usize).collect(),
+            offsets: self.offsets,
             heterogeneous: self.heterogeneous,
             frame0_end: self.frame0_end,
         })
-    }
-
-    /// Byte offset of each extra frame's count line, as file offsets.
-    pub fn file_offsets(&self) -> &[u64] {
-        &self.offsets
     }
 }
 
@@ -830,7 +843,7 @@ mod tests {
     fn frame0_parses_from_the_text_before_frame0_end() {
         let text = "3\nfirst\nO 0 0 0\nH 0.96 0 0\nH 0 0.96 0\n\n3\nsecond\nO 1 0 0\nH 1.96 0 0\nH 1 0.96 0\n";
         let idx = build_index(text).unwrap();
-        assert_eq!(idx.offsets, vec![text.find("3\nsecond").unwrap()]);
+        assert_eq!(idx.offsets, vec![text.find("3\nsecond").unwrap() as u64]);
         let head = &text[..idx.frame0_end as usize];
         assert!(head.ends_with("H 0 0.96 0\n"));
         let a = parse_frame0(head).unwrap();
@@ -850,6 +863,35 @@ mod tests {
         // A zero-atom frame is complete after its comment line.
         let zero = build_index("0\nempty\n0\nagain\n").unwrap();
         assert_eq!(zero.offsets, vec![8]);
+    }
+
+    #[test]
+    fn the_index_notices_an_element_that_changes_in_any_frame() {
+        let first = "3\na\nO 0 0 0\nH 1 0 0\nH 0 1 0\n";
+        for (other, varies) in [
+            ("3\nb\nO 5 5 5\n  H\t6 5 5\nH 5 6 5 extra\n", false),
+            ("3\nb\nS 0 0 0\nH 1 0 0\nH 0 1 0\n", true),
+            ("3\nb\nO 0 0 0\nH 1 0 0\nHe 0 1 0\n", true),
+            ("3\nb\nH 0 0 0\nO 1 0 0\nH 0 1 0\n", true),
+        ] {
+            for text in [
+                format!("{first}{other}"),
+                format!("{first}{other}{first}"),
+                format!("{first}{first}{other}{first}"),
+            ] {
+                let whole = parse(&text).unwrap().hetero;
+                assert_eq!(whole.is_some_and(|h| h.varies_topology), varies, "{text}");
+                assert_eq!(build_index(&text).unwrap().heterogeneous, varies, "{text}");
+            }
+            // A last frame that is dropped does not count.
+            let cut = format!("{first}{first}{}", &other[..other.len() - 14]);
+            let index = build_index(&cut).unwrap();
+            assert_eq!(
+                (index.n_extra_frames, index.heterogeneous),
+                (1, false),
+                "{cut}"
+            );
+        }
     }
 
     #[test]
@@ -1278,7 +1320,7 @@ H 2.0 0.0 0.0 1.0 1.1 1.2
 
         // Every extra frame decoded lazily is byte-identical to the eager frame.
         for k in 0..idx.n_extra_frames {
-            let p = decode_frame_at(&text, idx.offsets[k], idx.n_atoms).unwrap();
+            let p = decode_frame_at(&text, idx.offsets[k] as usize, idx.n_atoms).unwrap();
             assert_eq!(p, eager.frame(k).to_vec(), "extra frame {k}");
         }
     }

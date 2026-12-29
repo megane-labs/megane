@@ -184,6 +184,8 @@ interface WasmBinaryFrameLayout {
   readonly has_cell: boolean;
   /** Newline-joined per-atom vector channel names (NetCDF velocity/force). */
   readonly vector_channel_names: string;
+  /** Newline-joined warnings, e.g. a dropped incomplete last frame (DCD). */
+  readonly warnings: string;
   frame_start(frame: number): number;
   readonly frame_len: number;
   decode(bytes: Uint8Array, frame: number): WasmDecodedBinaryFrame;
@@ -621,7 +623,7 @@ function getParserForExtension(ext: string): ParseFn {
 }
 
 /**
- * Split a WASM result's newline-delimited warnings and log each one to the
+ * Split newline-delimited warnings of the WASM module and log each one to the
  * console, which is how parse warnings reach the user.
  */
 function splitWarnings(text: string | undefined): string[] {
@@ -1030,10 +1032,11 @@ async function frameIndexOf(
   read: BlobRangeReader,
   window?: number,
 ): Promise<FrameIndex> {
-  const held = await rangedSource(file)?.frames?.(kind);
-  return (
-    held ?? scanFrames(wasmModule!, kind, file.size, (start, end) => read(file, start, end), window)
-  );
+  const frames =
+    (await rangedSource(file)?.frames?.(kind)) ??
+    (await scanFrames(wasmModule!, kind, file.size, (s, e) => read(file, s, e), window));
+  splitWarnings(frames.warnings);
+  return frames;
 }
 
 /** What the viewer needs of a trajectory's frame index; rejects one of another structure. */
@@ -1188,26 +1191,6 @@ function decodeTextFrame(kind: TextFrameKind, bytes: Uint8Array, nAtoms: number)
 }
 
 /**
- * Whether the last frame of an XYZ or a LAMMPS dump holds other elements than
- * its frame 0. The index counts a frame's atoms without reading them, so a run
- * that changes what they are looks like one that only moves them. A last frame
- * that does not parse (the file ends in the middle of a line) counts as the
- * same. (The PDB parser takes every model's elements from model 0.)
- */
-function hasOtherElements(
-  lastFrame: string,
-  kind: "xyz" | "lammpstrj",
-  frame0: StructureParseResult,
-): boolean {
-  try {
-    const { elements } = parseStructurePrefixCore(lastFrame, kind, true).snapshot;
-    return frame0.snapshot.elements.some((element, atom) => element !== elements[atom]);
-  } catch {
-    return false;
-  }
-}
-
-/**
  * {@link indexStructureCore} for a multi-frame XYZ / PDB that stays in its
  * File: the extra-frame index comes from windows of the file, frame 0 from
  * just the bytes that hold it (a PDB's model 0 plus the records after the
@@ -1235,17 +1218,11 @@ export async function indexStructureFileCore(
   if (kind === "pdb" && frames.tailStart < file.size) {
     text += decode(await read(file, frames.tailStart, file.size));
   }
-  const frame0 = parseStructurePrefixCore(text, kind, true);
-  const nFrames = frames.offsets.length;
-  let { heterogeneous } = frames;
-  if (kind === "xyz" && nFrames > 0 && !heterogeneous) {
-    const lastFrame = await read(file, frames.offsets[nFrames - 1], frames.framesEnd);
-    heterogeneous = hasOtherElements(decode(lastFrame), kind, frame0);
-  }
+  const { nAtoms, offsets, heterogeneous } = frames;
   return {
     decoder: scannedFileDecoder(file, kind, frames, read),
-    index: { nAtoms: frames.nAtoms, nFrames, heterogeneous },
-    frame0,
+    index: { nAtoms, nFrames: offsets.length, heterogeneous },
+    frame0: parseStructurePrefixCore(text, kind, true),
   };
 }
 
@@ -1355,19 +1332,13 @@ export async function indexDumpStructureCore(
   frame0: StructureParseResult;
 }> {
   const frames = await frameIndexOf(file, "lammpstrj", read, window);
-  const { offsets, framesEnd } = frames;
-  const last = offsets.length - 1;
-  const frameText = async (frame: number): Promise<string> => {
-    const end = frame < last ? offsets[frame + 1] : framesEnd;
-    return new TextDecoder().decode(await read(file, offsets[frame], end));
-  };
-  const frame0 = parseStructurePrefixCore(await frameText(0), "lammpstrj", true);
+  const { nAtoms, offsets, framesEnd, heterogeneous, typesVary } = frames;
+  const text = new TextDecoder().decode(await read(file, offsets[0], offsets[1] ?? framesEnd));
+  const frame0 = parseStructurePrefixCore(text, "lammpstrj", true);
   const index: StructureIndexResult = {
-    nAtoms: frames.nAtoms,
-    nFrames: last,
-    heterogeneous:
-      frames.heterogeneous ||
-      (last > 0 && hasOtherElements(await frameText(last), "lammpstrj", frame0)),
+    nAtoms,
+    nFrames: offsets.length - 1,
+    heterogeneous: heterogeneous || typesVary,
   };
   const dump = scannedFileDecoder(file, "lammpstrj", frames, read);
   const decoder: FileFrameDecoder = {
@@ -1411,6 +1382,7 @@ export async function indexBinaryTrajectoryFileCore(
     }
   }
   const owned = layout;
+  splitWarnings(owned.warnings);
   try {
     const nAtoms = owned.n_atoms;
     const nFrames = owned.n_frames;

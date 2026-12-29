@@ -326,6 +326,8 @@ pub struct DcdLayout {
     pub frame_bytes: u64,
     /// Each frame carries a unit cell.
     pub has_cell: bool,
+    /// What `parse_dcd` warns of: a last frame that the file ends inside.
+    pub warnings: Vec<String>,
     le: bool,
 }
 
@@ -335,14 +337,19 @@ pub fn read_layout(head: &[u8], file_len: u64) -> Result<DcdLayout, String> {
     let h = read_header(head)?;
     let coord_record = 4 + h.n_atoms as u64 * 4 + 4;
     let frame_bytes = if h.has_cell { 4 + 48 + 4 } else { 0 } + 3 * coord_record;
-    let whole = file_len.saturating_sub(h.frames_start as u64) / frame_bytes;
-    let n_frames = if h.nset > 0 {
-        whole.min(h.nset as u64)
-    } else {
-        whole
-    } as usize;
+    let frames_bytes = file_len.saturating_sub(h.frames_start as u64);
+    let whole = (frames_bytes / frame_bytes) as usize;
+    let n_frames = if h.nset > 0 { whole.min(h.nset) } else { whole };
     if n_frames == 0 {
         return Err("no frames found in DCD file".into());
+    }
+    let mut warnings = Vec::new();
+    let rest = frames_bytes % frame_bytes;
+    if rest > 0 && n_frames != h.nset {
+        warnings.push(format!(
+            "DCD: frame {} is incomplete; the last {rest} bytes of the file were dropped",
+            n_frames + 1
+        ));
     }
     Ok(DcdLayout {
         n_atoms: h.n_atoms,
@@ -351,6 +358,7 @@ pub fn read_layout(head: &[u8], file_len: u64) -> Result<DcdLayout, String> {
         frames_start: h.frames_start as u64,
         frame_bytes,
         has_cell: h.has_cell,
+        warnings,
         le: h.le,
     })
 }
@@ -876,23 +884,34 @@ mod tests {
         // it) or X record: the two complete frames are kept, and the drop is
         // reported instead of passing silently.
         for cut in [33, 40, 48, 49, 60, 97, 100, 103] {
-            let r = parse_dcd(&blob[..blob.len() - cut]).unwrap();
-            assert_eq!(r.n_frames, 2, "cut {cut}");
-            assert_eq!(r.warnings.len(), 1, "cut {cut}: {:?}", r.warnings);
-            let w = &r.warnings[0];
-            assert!(
-                w.starts_with("DCD: frame 3 is incomplete"),
-                "cut {cut}: {w}"
-            );
-            assert!(
-                w.contains(&format!("{} bytes", 104 - cut)),
-                "cut {cut}: {w}"
-            );
+            let cut_blob = &blob[..blob.len() - cut];
+            let r = parse_dcd(cut_blob).unwrap();
+            let layout = read_layout(cut_blob, cut_blob.len() as u64).unwrap();
+            assert_eq!((r.n_frames, layout.n_frames), (2, 2), "cut {cut}");
+            for warnings in [r.warnings, layout.warnings] {
+                assert_eq!(warnings.len(), 1, "cut {cut}: {warnings:?}");
+                let w = &warnings[0];
+                assert!(
+                    w.starts_with("DCD: frame 3 is incomplete"),
+                    "cut {cut}: {w}"
+                );
+                assert!(
+                    w.contains(&format!("{} bytes", 104 - cut)),
+                    "cut {cut}: {w}"
+                );
+            }
         }
-        // A file that ends on a frame boundary drops nothing.
-        let r = parse_dcd(&blob[..blob.len() - 104]).unwrap();
-        assert_eq!(r.n_frames, 2);
-        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        // A file that ends on a frame boundary drops nothing, and what follows
+        // the frames the header counts is none.
+        let mut counted = blob[..blob.len() - 40].to_vec();
+        counted[8..12].copy_from_slice(&2i32.to_le_bytes());
+        for whole in [&blob[..blob.len() - 104], &counted] {
+            let r = parse_dcd(whole).unwrap();
+            let layout = read_layout(whole, whole.len() as u64).unwrap();
+            assert_eq!((r.n_frames, layout.n_frames), (2, 2));
+            assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+            assert!(layout.warnings.is_empty(), "{:?}", layout.warnings);
+        }
     }
 
     #[test]

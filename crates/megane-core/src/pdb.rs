@@ -565,7 +565,7 @@ pub struct PdbIndex {
     /// Number of extra models (excludes model 0).
     pub n_extra_frames: usize,
     /// Byte offset of each extra model's `MODEL` record line.
-    pub offsets: Vec<usize>,
+    pub offsets: Vec<u64>,
     /// True when some model's atom count differs from model 0. The lazy
     /// positions-only decode path cannot represent a jagged ensemble, so the
     /// host falls back to an eager parse (which builds the `HeteroFrames` side
@@ -719,17 +719,12 @@ impl PdbIndexBuilder {
         Ok(PdbIndex {
             n_atoms,
             n_extra_frames: self.offsets.len(),
-            offsets: self.offsets.iter().map(|&o| o as usize).collect(),
+            offsets: self.offsets,
             heterogeneous: self.heterogeneous,
             frame0_end: self.frame0_end,
             tail_start: self.last_endmdl_end,
             frame0_needs_whole_file: self.frame0_needs_whole_file,
         })
-    }
-
-    /// Byte offset of each extra model's `MODEL` line, as file offsets.
-    pub fn file_offsets(&self) -> &[u64] {
-        &self.offsets
     }
 }
 
@@ -820,7 +815,7 @@ mod tests {
         );
         let idx = build_index(&models).unwrap();
         assert_eq!(idx.n_extra_frames, 1);
-        let frame = decode_model_at(&models, idx.offsets[0], 3).unwrap();
+        let frame = decode_model_at(&models, idx.offsets[0] as usize, 3).unwrap();
         assert_eq!(frame[0], 17.047);
         // An offset that is not a character boundary is an error, not a panic.
         assert!(decode_model_at(&models, models.find('\u{e9}').unwrap() + 1, 3).is_err());
@@ -1134,7 +1129,7 @@ END
         assert_eq!(model0.n_file_bonds, eager.n_file_bonds);
         if !idx.heterogeneous {
             for k in 0..idx.n_extra_frames {
-                let p = decode_model_at(text, idx.offsets[k], idx.n_atoms).unwrap();
+                let p = decode_model_at(text, idx.offsets[k] as usize, idx.n_atoms).unwrap();
                 assert_eq!(p, eager.frame(k).to_vec(), "extra model {k}");
             }
         }
@@ -1258,8 +1253,11 @@ END
         let idx = build_index(&short).unwrap();
         assert!(idx.heterogeneous);
         assert_eq!(idx.n_extra_frames, 2);
-        assert!(decode_model_at(&short, idx.offsets[0], 2).is_err());
-        assert_eq!(decode_model_at(&short, idx.offsets[0], 1).unwrap()[0], 5.0);
+        assert!(decode_model_at(&short, idx.offsets[0] as usize, 2).is_err());
+        assert_eq!(
+            decode_model_at(&short, idx.offsets[0] as usize, 1).unwrap()[0],
+            5.0
+        );
         assert_eq!(parse(&short).unwrap().frame_atom_count(0), 1);
     }
 
@@ -1327,7 +1325,8 @@ ENDMDL
         assert_eq!(idx.n_extra_frames, 2);
         // Lazy positions-only decode matches the eager frames for the uniform case.
         for k in 0..idx.n_extra_frames {
-            let p = decode_model_at(UNIFORM_MODEL_PDB, idx.offsets[k], idx.n_atoms).unwrap();
+            let p =
+                decode_model_at(UNIFORM_MODEL_PDB, idx.offsets[k] as usize, idx.n_atoms).unwrap();
             assert_eq!(p, eager.frame(k).to_vec(), "extra model {k}");
         }
     }
@@ -1369,7 +1368,9 @@ ENDMDL
         let idx = build_index(MULTI_MODEL_PDB).unwrap();
         // A model that stops at ENDMDL before the expected atom count is reached
         // (here: asking for more atoms than the model holds) is rejected.
-        assert!(decode_model_at(MULTI_MODEL_PDB, idx.offsets[0], idx.n_atoms + 1).is_err());
+        assert!(
+            decode_model_at(MULTI_MODEL_PDB, idx.offsets[0] as usize, idx.n_atoms + 1).is_err()
+        );
         // An offset past the end of the data is rejected outright.
         assert!(decode_model_at(MULTI_MODEL_PDB, MULTI_MODEL_PDB.len() + 1, idx.n_atoms).is_err());
     }

@@ -33,10 +33,16 @@ export interface FrameIndex {
   /** Where the last frame's bytes end. */
   framesEnd: number;
   /**
-   * True when frames vary in atom count (or, for XYZ, in cell / per-frame
-   * properties): they cannot be decoded one by one into the first frame's shape.
+   * True when frames vary in atom count (or, for XYZ, in elements, cell or
+   * per-frame properties): they cannot be decoded one by one into the first
+   * frame's shape.
    */
   heterogeneous: boolean;
+  /**
+   * LAMMPS dumps only: true when an atom changes its type between frames, so
+   * that frame 0's do not do for a dump that is opened on its own.
+   */
+  typesVary: boolean;
   timestepPs: number;
   /** Time of each frame (ps); empty unless the format stores it (XTC). */
   times: Float32Array;
@@ -57,6 +63,8 @@ export interface FrameIndex {
   tailStart: number;
   /** …unless model 0 needs records from between the later models. */
   frame0NeedsWholeFile: boolean;
+  /** What was left out of a damaged file, newline-delimited (empty when clean). */
+  warnings: string;
 }
 
 /** Windowed XTC frame indexer (see `XtcIndexer` in megane-wasm). */
@@ -102,6 +110,10 @@ interface WasmTextFrameIndexer {
   /** Dump only: frame `frame`'s box; empty unless the box changes between frames. */
   frame_cell(frame: number): Float32Array;
   readonly vector_channel_names: string;
+  /** Dump only: true when an atom changes its type between frames. */
+  readonly varying_types: boolean;
+  /** Newline-joined warnings. */
+  readonly warnings: string;
   free(): void;
 }
 
@@ -161,6 +173,7 @@ async function scanXtcFrames(
       offsets,
       framesEnd: size,
       heterogeneous: false,
+      typesVary: false,
       timestepPs: indexer.timestep_ps,
       times: indexer.times(),
       box: indexer.has_box ? indexer.box_matrix() : null,
@@ -170,6 +183,7 @@ async function scanXtcFrames(
       frame0End: 0,
       tailStart: 0,
       frame0NeedsWholeFile: false,
+      warnings: "",
     };
   } finally {
     indexer.free();
@@ -207,6 +221,7 @@ async function scanTextFrames(
       offsets,
       framesEnd: indexer.frames_end(size),
       heterogeneous: indexer.heterogeneous,
+      typesVary: indexer.varying_types,
       timestepPs: indexer.timestep_ps,
       times: new Float32Array(0),
       box: hasBox ? indexer.box_matrix() : null,
@@ -216,6 +231,7 @@ async function scanTextFrames(
       frame0End: indexer.frame0_end,
       tailStart: indexer.tail_start,
       frame0NeedsWholeFile: indexer.frame0_needs_whole_file,
+      warnings: indexer.warnings,
     };
   } finally {
     indexer.free();

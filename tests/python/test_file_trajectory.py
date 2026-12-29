@@ -155,6 +155,27 @@ def test_a_record_span_past_the_file_reserves_only_the_file(tmp_path: Path) -> N
     np.testing.assert_array_equal(traj.get_frame(0), np.arange(9, dtype=np.float32).reshape(3, 3))
 
 
+def test_a_file_that_was_cut_off_keeps_its_whole_frames(tmp_path: Path) -> None:
+    # The header of an interrupted copy still counts the frames that never came.
+    data = (FIXTURES / "water.nc").read_bytes()
+    cut = data[:-40]  # the last frame loses its cell and some of its coordinates
+    whole = _eager(FIXTURES / "water.nc", "netcdf")
+    path = tmp_path / "cut.nc"
+    path.write_bytes(cut)
+
+    traj = open_file_trajectory(str(path), "netcdf")
+    assert traj.n_frames == whole.n_frames - 1
+    for i in range(traj.n_frames):
+        np.testing.assert_array_equal(traj.get_frame(i), whole.get_frame(i))
+    with pytest.raises(ValueError):
+        traj.get_frame(traj.n_frames)
+
+    result = megane_parser.parse_netcdf(cut)
+    assert result.n_frames == traj.n_frames
+    assert len(result.warnings) == 1 and "the file ends inside frame" in result.warnings[0]
+    assert megane_parser.parse_netcdf(data).warnings == []
+
+
 def test_reader_errors() -> None:
     with pytest.raises(ValueError, match="unsupported"):
         megane_parser.TrajectoryFile(str(FIXTURES / "water.dcd"), "trr")
