@@ -196,6 +196,11 @@ test.beforeAll(async () => {
 test.afterAll(() => {
   stopCodeServer(cs);
   cs = null;
+  // The widget specs click their notebooks in the file list of this folder, and
+  // the list only has the rows that fit on the screen.
+  for (const f of [...Object.keys(TRAJECTORY_PIPELINE_FILES), LARGE_XYZ]) {
+    rmSync(join(WORKSPACE, f), { force: true });
+  }
 });
 
 /** Go to a frame of the timeline and expect its first atom at `x`. */
