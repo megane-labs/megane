@@ -1128,6 +1128,19 @@ pub fn parse_lammpstrj_structure(text: &str) -> Result<ParsedStructure, String> 
     parse_lammpstrj_structure_source(TextSource::Whole(text.into()))
 }
 
+/// Parse the first frame of a dump from its beginning. Fails when that may end
+/// inside the frame: no other one follows, and it is not the whole file.
+pub(crate) fn parse_frame0_prefix(
+    text: &str,
+    is_whole_file: bool,
+) -> Result<ParsedStructure, String> {
+    match text.match_indices("ITEM: TIMESTEP").nth(1) {
+        Some((end, _)) => parse_lammpstrj_structure(&text[..end]),
+        None if is_whole_file => parse_lammpstrj_structure(text),
+        None => Err("dump frame 0 not fully contained in prefix".into()),
+    }
+}
+
 /// [`parse_lammpstrj_structure`] for a file that need not be held whole.
 pub fn parse_lammpstrj_structure_source(source: TextSource) -> Result<ParsedStructure, String> {
     // Frame-0 topology.

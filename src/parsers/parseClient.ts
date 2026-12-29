@@ -38,6 +38,7 @@ import {
   readBlobBuffer,
   readBlobText,
 } from "./fileBytes";
+import { joinBuffers } from "../utils/buffers";
 import { isCrossOriginAsset } from "../utils/workerAssets";
 import { unpackLabels } from "./labels";
 import { bondSearch, rememberBonds, type BondSearch } from "../pipeline/distanceBonds";
@@ -49,7 +50,6 @@ import type {
   LazyTrajectoryKind,
   FileStructureKind,
 } from "./parseCore";
-import type { TextFrameKind } from "./frameIndex";
 import type {
   ParseRequest,
   ParseResponse,
@@ -99,6 +99,8 @@ export const WORKER_IDLE_MS = 10_000;
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
 /** WASM heap the live worker last reported; 0 once it is terminated. */
 let workerHeapBytes = 0;
+/** The bond search the live worker was last sent for a frame: it keeps it for the next ones. */
+let sentSearch: BondSearch | null = null;
 /** Lazy decoders alive in the worker (trajectory ids not yet disposed). */
 const liveDecoders = new Set<number>();
 /** The ranged files those decoders (and the ones being built) read through this thread. */
@@ -111,6 +113,13 @@ function cancelIdleRelease(): void {
   }
 }
 
+function dropWorker(): void {
+  worker?.terminate();
+  worker = null;
+  workerHeapBytes = 0;
+  sentSearch = null;
+}
+
 function workerIdle(): boolean {
   return pending.size === 0 && liveDecoders.size === 0;
 }
@@ -121,11 +130,7 @@ function scheduleIdleRelease(): void {
   idleTimer = setTimeout(() => {
     idleTimer = null;
     // Re-check: a decoder handle is registered only after its index response.
-    if (worker && workerIdle()) {
-      worker.terminate();
-      worker = null;
-      workerHeapBytes = 0;
-    }
+    if (workerIdle()) dropWorker();
   }, WORKER_IDLE_MS);
 }
 
@@ -192,11 +197,7 @@ function tearDown(reason: string): void {
     entry.reject(new Error(reason));
   }
   pending.clear();
-  if (worker) {
-    worker.terminate();
-    worker = null;
-  }
-  workerHeapBytes = 0;
+  dropWorker();
 }
 
 /**
@@ -522,7 +523,9 @@ export async function decodeTrajectoryFrame0(
   // the phase-1 partial read so loadXtc falls back to the single full-read index
   // (the pre-two-phase behaviour). Used by the perf profiler to measure the win.
   if ((globalThis as Record<string, unknown>).__MEGANE_TRAJ_FRAME0__ === false) return null;
-  return withGrowingPrefix(file, async (file, size) => {
+  // An XTC frame has at most 3 × 32 bits and a few flags per atom, behind a header.
+  const most = kind === "xtc" ? expectedNAtoms * 16 + 1024 : undefined;
+  const attempt = async (file: File, size: number): Promise<Float32Array> => {
     const id = nextId++;
     const buffer = await readBlobBuffer(file, 0, size);
     const { positions, bonds } = await send<TrajectoryFrame0Result>(
@@ -539,7 +542,8 @@ export async function decodeTrajectoryFrame0(
     );
     if (bondSearch && bonds) rememberBonds(positions, bondSearch, bonds);
     return positions;
-  });
+  };
+  return withGrowingPrefix(file, attempt, most);
 }
 
 /**
@@ -552,9 +556,13 @@ export async function decodeTrajectoryFrame(
   frame: number,
   bondSearch?: BondSearch | null,
 ): Promise<DecodedLazyFrame> {
-  const id = nextId++;
+  const request: ParseRequest = { id: nextId++, op: "decodeFrame", trajectoryId, frame };
+  if (bondSearch) {
+    request.bondSearch = bondSearch === sentSearch ? "same" : bondSearch;
+    sentSearch = bondSearch;
+  }
   const { positions, vectors, vectorChannelCount, box, bonds } = await send<DecodeFrameResult>(
-    { id, op: "decodeFrame", trajectoryId, frame, ...(bondSearch && { bondSearch }) },
+    request,
     [],
   );
   if (bondSearch && bonds) {
@@ -608,36 +616,45 @@ const PREFIX_MAX_BYTES = 256 * 1024 * 1024;
 // First prefix of a ranged file, whose bytes come over a channel (~20 MB/s in
 // code-server): enough for frame 0 of tens of thousands of atoms.
 const RANGED_PREFIX_INITIAL_BYTES = 1024 * 1024;
-// Bounded tail read that captures a multi-MODEL PDB's trailing CONECT section
-// (written once after the last ENDMDL) so frame 0 gets explicit bonds.
-const PDB_TAIL_BYTES = 4 * 1024 * 1024;
-// Bounded tail read holding an ASE .traj's offset table, which ASE rewrites at
-// the end of the file as frames are appended: 1 MiB holds ~130k frames' entries.
-const TRAJ_TAIL_BYTES = 1024 * 1024;
+/**
+ * How much of a file's end is read for frame 0. A multi-MODEL PDB writes its
+ * `CONECT` records once, after the last `ENDMDL`, and they apply to every model:
+ * with them frame 0 gets its explicit bonds instead of distance-inferred ones. ASE
+ * rewrites a .traj's offset table at the end of the file as frames are appended:
+ * 1 MiB holds ~130k frames' entries.
+ */
+const TAIL_BYTES: Record<FileStructureKind, number> = {
+  xyz: 0,
+  pdb: 4 * 1024 * 1024,
+  lammpstrj: 0,
+  traj: 1024 * 1024,
+};
 
 /**
  * Run `attempt` on the first {@link PREFIX_INITIAL_BYTES} of `file`, doubling
- * the prefix each time it throws (frame 0 did not fit) up to the whole file or
- * {@link PREFIX_MAX_BYTES}. Returns `null` — the caller then reads the whole
- * file — when it never succeeds, or at once when the worker has crashed. Each
- * attempt gets the file to read from: a ranged one keeps what earlier attempts
- * read, so growing the prefix fetches only what is new.
+ * the prefix each time it throws (frame 0 did not fit) up to `most` bytes or the
+ * whole file. Returns `null` — the caller then reads the whole file — when it
+ * never succeeds, or at once when the worker has crashed. Each attempt gets the
+ * file to read from: a ranged one keeps what earlier attempts read, so growing
+ * the prefix fetches only what is new.
  */
 async function withGrowingPrefix<T>(
   file: File,
   attempt: (file: File, size: number) => Promise<T>,
+  most = PREFIX_MAX_BYTES,
 ): Promise<T | null> {
   const source = rangedSource(file);
   const from = source
     ? rangedFile(file.name, file.size, { read: cachedReader(file.size, source.read) })
     : file;
-  let size = Math.min(file.size, source ? RANGED_PREFIX_INITIAL_BYTES : PREFIX_INITIAL_BYTES);
+  const end = Math.min(file.size, most);
+  let size = Math.min(end, source ? RANGED_PREFIX_INITIAL_BYTES : PREFIX_INITIAL_BYTES);
   for (;;) {
     try {
       return await attempt(from, size);
     } catch {
-      if (workerUnavailable() || size >= file.size || size >= PREFIX_MAX_BYTES) return null;
-      size = Math.min(file.size, size * 2);
+      if (workerUnavailable() || size >= end) return null;
+      size = Math.min(end, size * 2);
     }
   }
 }
@@ -645,66 +662,38 @@ async function withGrowingPrefix<T>(
 /**
  * Parse ONLY frame 0 from the FIRST chunk of a large multi-frame structure file,
  * for size-independent first paint: the read + parse cost is one frame, not the
- * whole file. Reads a bounded prefix (trimmed to the last newline so no atom line
- * is cut), growing if frame 0 doesn't fit. Returns `null` (caller falls back to a
- * full read) when the worker is unavailable, frame 0 exceeds the max prefix, or
- * the parse fails.
+ * whole file. Reads a bounded prefix, growing if frame 0 doesn't fit. Returns
+ * `null` (caller falls back to a full read) when the worker is unavailable, frame
+ * 0 exceeds the max prefix, or the parse fails.
  *
- * For PDB it ALSO reads a bounded TAIL in parallel: multi-MODEL PDB writes its
- * `CONECT` records once, after the last `ENDMDL`, and they apply to every model.
- * Concatenating `head(model 0) + tail(CONECT)` gives frame 0 its explicit bonds
- * instead of distance-inferred ones — without reading the whole file.
+ * Of a format that keeps some of frame 0 at the end of the file ({@link TAIL_BYTES})
+ * it ALSO reads a bounded TAIL in parallel.
  */
 export async function parseStructurePrefix(
   file: File,
   kind: FileStructureKind,
 ): Promise<StructureParseResult | null> {
   if (workerUnavailable()) return null;
-  if (kind === "traj") {
-    // Frame 0 follows the header; the offset table locating it is usually in
-    // the last bytes (see `parseStructureHead`).
-    return withGrowingPrefix(file, async (file, size) => {
-      const tailStart = Math.max(size, file.size - TRAJ_TAIL_BYTES);
-      const [head, tail] = await Promise.all([
-        readBlobBuffer(file, 0, size),
-        readBlobBuffer(file, tailStart),
-      ]);
-      return sendTrajFrame0(head, tail, file.size);
-    });
-  }
   return withGrowingPrefix(file, async (file, size) => {
-    const isWholeFile = size >= file.size;
-    // Read the head (frame 0) and — for PDB — the trailing CONECT section in
-    // parallel. The tail starts at/after the head so the two never overlap.
-    const wantTail = kind === "pdb" && !isWholeFile && file.size - size > 0;
-    const tailStart = Math.max(size, file.size - PDB_TAIL_BYTES);
-    const [rawHead, rawTail] = await Promise.all([
-      readBlobText(file, 0, size),
-      wantTail ? readBlobText(file, tailStart) : Promise.resolve(""),
-    ]);
-    return sendStructurePrefix(rawHead, rawTail, kind, isWholeFile);
+    // The tail starts at/after the head's end so the two never overlap.
+    const tailStart = Math.max(size, file.size - TAIL_BYTES[kind]);
+    const ends = [readBlobBuffer(file, 0, size)];
+    if (tailStart < file.size) ends.push(readBlobBuffer(file, tailStart));
+    return sendFrame0(joinBuffers(await Promise.all(ends)), size, file.size, kind);
   });
 }
 
-/**
- * Parse frame 0 in the worker from a head chunk and (PDB) a tail chunk of text.
- * A partial trailing head line and the partial leading tail line are trimmed so
- * no record is cut mid-way where the two chunks are stitched together. Rejects
- * when frame 0 is not fully in the head.
- */
-function sendStructurePrefix(
-  rawHead: string,
-  rawTail: string,
-  kind: TextFrameKind,
-  isWholeFile: boolean,
+/** Parse frame 0 in the worker from a file's first and last bytes (moved there). */
+function sendFrame0(
+  bytes: ArrayBuffer,
+  headLength: number,
+  totalSize: number,
+  kind: FileStructureKind,
 ): Promise<StructureParseResult> {
-  const head = isWholeFile ? rawHead : rawHead.slice(0, rawHead.lastIndexOf("\n") + 1);
-  const tail = rawTail ? rawTail.slice(rawTail.indexOf("\n") + 1) : "";
-  const text = tail ? head + tail : head;
   const id = nextId++;
   return send<StructureParseResult>(
-    { id, op: "structurePrefix", wasm: resolveWasmUrl(), kind, text, isWholeFile },
-    [],
+    { id, op: "frame0", wasm: resolveWasmUrl(), kind, bytes, headLength, totalSize },
+    [bytes],
   );
 }
 
@@ -712,11 +701,9 @@ function sendStructurePrefix(
  * Parse frame 0 of a large file from just its first bytes (`head`) and last
  * bytes (`tail`), `totalSize` long in all — what a host that delivers a file
  * in pieces has before the rest arrives (see `src/hosts/progressiveFile.ts`).
- * `kind` picks the reader: the prefix parse of a multi-frame text file (PDB
- * takes its trailing CONECT records from `tail`), or the ASE `.traj` reader,
- * which finds frame 0 through the offset table in `tail`. The tail must start
- * at or after the head's end. Returns `null` when the worker is unavailable or
- * the chunks do not hold frame 0; the caller then waits for the whole file.
+ * The tail must start at or after the head's end. Returns `null` when the worker
+ * is unavailable or the chunks do not hold frame 0; the caller then waits for the
+ * whole file.
  */
 export async function parseStructureHead(
   head: Uint8Array,
@@ -725,28 +712,10 @@ export async function parseStructureHead(
   kind: FileStructureKind,
 ): Promise<StructureParseResult | null> {
   if (workerUnavailable()) return null;
-  try {
-    if (kind === "traj")
-      return await sendTrajFrame0(head.slice().buffer, tail.slice().buffer, totalSize);
-    const isWholeFile = head.length >= totalSize;
-    const decoder = new TextDecoder();
-    const rawTail = kind === "pdb" && !isWholeFile ? decoder.decode(tail) : "";
-    return await sendStructurePrefix(decoder.decode(head), rawTail, kind, isWholeFile);
-  } catch {
-    return null;
-  }
-}
-
-/** Parse a `.traj`'s frame 0 in the worker from its head and tail bytes (moved there). */
-function sendTrajFrame0(
-  head: ArrayBuffer,
-  tail: ArrayBuffer,
-  totalSize: number,
-): Promise<StructureParseResult> {
-  return send<StructureParseResult>(
-    { id: nextId++, op: "trajFrame0", wasm: resolveWasmUrl(), head, tail, totalSize },
-    [head, tail],
-  );
+  const ends = TAIL_BYTES[kind] > 0 ? [head, tail] : [head];
+  // The caller keeps its chunks: the worker gets a copy.
+  const bytes = joinBuffers(ends.map((end) => end.slice().buffer));
+  return sendFrame0(bytes, head.length, totalSize, kind).catch(() => null);
 }
 
 /**

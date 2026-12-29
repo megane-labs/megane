@@ -11,8 +11,7 @@
 import {
   ensureInit,
   parseStructureCore,
-  parseStructurePrefixCore,
-  parseTrajFrame0Core,
+  parseFrame0Core,
   parseTrajectoryCore,
   collectResultBuffers,
   defaultBondsCore,
@@ -32,7 +31,6 @@ import {
 } from "./parseCore";
 import { cachedReader, rangedFile } from "./fileBytes";
 import { packLabels } from "./labels";
-import type { DistanceBonds } from "./inferBondsJS";
 import type {
   PackedStructure,
   ParseRequest,
@@ -42,7 +40,8 @@ import type {
   ReadRangeRequest,
   WasmSource,
 } from "./parseMessages";
-import { bondBuffers, packBonds, searchBonds, type BondSearch } from "../pipeline/distanceBonds";
+import { bondBuffers, searchFrameBonds, type BondSearch } from "../pipeline/distanceBonds";
+import { withBytes } from "../utils/buffers";
 
 interface WorkerSelf {
   onmessage: ((e: MessageEvent) => void) | null;
@@ -54,11 +53,6 @@ const ctx = self as unknown as WorkerSelf;
 /** Post a response, stamped with the heap size so the main thread can report it. */
 function respond(response: ParseResponse, transfer?: Transferable[]): void {
   ctx.postMessage({ ...response, wasmBytes: wasmHeapBytes() }, transfer);
-}
-
-/** Find the bonds of some positions that were just decoded. */
-function bondsOf(positions: Float32Array, search: BondSearch): DistanceBonds {
-  return packBonds(searchBonds(positions, search));
 }
 
 /** A parsed structure as it is posted, and the buffers to transfer with it. */
@@ -76,6 +70,8 @@ function packStructure(result: StructureParseResult): [PackedStructure, Transfer
 // dump via `indexStructure` with a file) reads each frame from the file; one
 // built from bytes holds the whole file in WASM memory for its lifetime.
 const decoders = new Map<number, LazyFrameDecoder>();
+/** The bond search last sent with a `decodeFrame`, for the requests that say `"same"`. */
+let keptSearch: BondSearch | undefined;
 
 /** Ranges asked of the page and not answered yet, by read id. */
 const pendingReads = new Map<
@@ -144,51 +140,34 @@ ctx.onmessage = async (e: MessageEvent<ParseRequest | ReadRangeReply>) => {
   try {
     if (req.op === "structure") {
       await init(req.wasm);
-      const bytes = req.bytes ?? (req.file ? await req.file.arrayBuffer() : undefined);
-      const [result, transfer] = packStructure(
-        parseStructureCore({
-          ext: req.ext,
-          text: req.text,
-          bytes: bytes ? new Uint8Array(bytes) : undefined,
-        }),
-      );
+      const { ext, text } = req;
+      const content = req.bytes ?? (await req.file?.arrayBuffer());
+      const parse = (bytes?: Uint8Array) => parseStructureCore({ ext, text, bytes });
+      const [result, transfer] = packStructure(content ? withBytes(content, parse) : parse());
       respond({ id: req.id, ok: true, op: "structure", result } satisfies ParseResponse, transfer);
     } else if (req.op === "trajectory") {
       await init(req.wasm);
-      const result = parseTrajectoryCore({
-        kind: req.kind,
-        text: req.text,
-        bytes: req.bytes ? new Uint8Array(req.bytes) : undefined,
-        expectedNAtoms: req.expectedNAtoms,
-      });
+      const { kind, text, expectedNAtoms } = req;
+      const parse = (bytes?: Uint8Array) =>
+        parseTrajectoryCore({ kind, text, bytes, expectedNAtoms });
+      const result = req.bytes ? withBytes(req.bytes, parse) : parse();
       const transfer = collectResultBuffers(result);
       respond({ id: req.id, ok: true, op: "trajectory", result } satisfies ParseResponse, transfer);
-    } else if (req.op === "structurePrefix") {
+    } else if (req.op === "frame0") {
       await init(req.wasm);
-      // Parse frame 0 from a bounded prefix; throws if frame 0 isn't fully in it.
+      // Throws if frame 0 isn't fully in the bytes.
+      const { kind, headLength, totalSize } = req;
       const [result, transfer] = packStructure(
-        parseStructurePrefixCore(req.text, req.kind, req.isWholeFile),
+        withBytes(req.bytes, (bytes) => parseFrame0Core(bytes, kind, headLength, totalSize)),
       );
-      respond(
-        { id: req.id, ok: true, op: "structurePrefix", result } satisfies ParseResponse,
-        transfer,
-      );
-    } else if (req.op === "trajFrame0") {
-      await init(req.wasm);
-      // Frame 0 of a .traj from its head + tail; throws if they don't hold it.
-      const [result, transfer] = packStructure(
-        parseTrajFrame0Core(new Uint8Array(req.head), new Uint8Array(req.tail), req.totalSize),
-      );
-      respond({ id: req.id, ok: true, op: "trajFrame0", result } satisfies ParseResponse, transfer);
+      respond({ id: req.id, ok: true, op: "frame0", result } satisfies ParseResponse, transfer);
     } else if (req.op === "trajectoryFrame0") {
       await init(req.wasm);
       // Decode frame 0 from a bounded prefix; throws if the prefix is too small.
-      const positions = decodeTrajectoryFrame0Core(
-        new Uint8Array(req.bytes),
-        req.kind,
-        req.expectedNAtoms,
+      const positions = withBytes(req.bytes, (bytes) =>
+        decodeTrajectoryFrame0Core(bytes, req.kind, req.expectedNAtoms),
       );
-      const bonds = req.bondSearch && bondsOf(positions, req.bondSearch);
+      const bonds = req.bondSearch && searchFrameBonds(positions, req.bondSearch);
       respond(
         {
           id: req.id,
@@ -262,12 +241,14 @@ ctx.onmessage = async (e: MessageEvent<ParseRequest | ReadRangeReply>) => {
         transfer,
       );
     } else if (req.op === "decodeFrame") {
+      // Before anything is awaited: the next request may already bring another.
+      if (req.bondSearch && req.bondSearch !== "same") keptSearch = req.bondSearch;
+      const search = req.bondSearch && keptSearch;
       const decoder = decoders.get(req.trajectoryId);
       if (!decoder) throw new Error(`unknown trajectoryId ${req.trajectoryId}`);
       const { positions, vectors, box } = await decodeLazyFrameCore(decoder, req.frame);
       const vectorChannelCount = vectors.length > 0 ? vectors.length / (decoder.n_atoms * 3) : 0;
-      const { bondSearch: search } = req;
-      const bonds = search && bondsOf(positions, { ...search, box: box ?? search.box });
+      const bonds = search && searchFrameBonds(positions, { ...search, box: box ?? search.box });
       const transfer: Transferable[] = [positions.buffer, ...bondBuffers(bonds)];
       if (vectors.length > 0) transfer.push(vectors.buffer);
       if (box) transfer.push(box.buffer);

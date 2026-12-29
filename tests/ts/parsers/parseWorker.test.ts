@@ -335,23 +335,6 @@ describe("parse.worker onmessage", () => {
     for (const post of posts) expect(post.wasmBytes).toBe(0);
   });
 
-  it("parses a .traj's frame 0 from head and tail chunks", async () => {
-    const { handler, posts } = await loadWorker();
-    await handler({
-      data: {
-        id: 8,
-        op: "trajFrame0",
-        wasm: undefined,
-        head: new ArrayBuffer(4),
-        tail: new ArrayBuffer(2),
-        totalSize: 100,
-      },
-    });
-    expect(posts[0]).toMatchObject({ id: 8, ok: true, op: "trajFrame0" });
-    const result = posts[0].result as { snapshot: { nAtoms: number } };
-    expect(result.snapshot.nAtoms).toBe(4);
-  });
-
   it("parses a structure request and posts an ok response", async () => {
     const { handler, posts } = await loadWorker();
     await handler({
@@ -365,12 +348,15 @@ describe("parse.worker onmessage", () => {
 
   it("reads a structure File itself and parses its bytes", async () => {
     const { handler, posts } = await loadWorker();
-    const spy = vi.spyOn(wasmMock, "parse_structure_bytes");
     // jsdom's Blob has no arrayBuffer(); the worker only needs that method.
-    const file = { arrayBuffer: async () => new Uint8Array([65, 84, 79, 77, 10]).buffer };
+    const { buffer } = new Uint8Array([65, 84, 79, 77, 10]);
+    const file = { arrayBuffer: async () => buffer };
+    const spy = vi.spyOn(wasmMock, "parse_structure_bytes");
     await handler({ data: { id: 4, op: "structure", wasm: undefined, ext: ".gro", file } });
-    expect(spy).toHaveBeenCalledWith(".gro", new Uint8Array([65, 84, 79, 77, 10]));
+    expect(spy).toHaveBeenCalledExactlyOnceWith(".gro", expect.any(Uint8Array));
     expect((posts[0].result as { snapshot: { nAtoms: number } }).snapshot.nAtoms).toBe(5);
+    // Parsed, they are of no more use.
+    expect(buffer.byteLength).toBe(0);
     spy.mockRestore();
   });
 
@@ -789,7 +775,7 @@ describe("parse.worker onmessage", () => {
       const { file } = recordingFile(32);
       const open = { op: "indexTrajectoryFile", kind: "netcdf", trajectoryId: 610, file };
       await handler({ data: { id: 61, ...open, wasm: undefined, expectedNAtoms: 3 } });
-      const bondsOf = async (search?: BondSearch) => {
+      const bondsOf = async (search?: BondSearch | "same") => {
         const request = { op: "decodeFrame", trajectoryId: 610, frame: 1, bondSearch: search };
         await handler({ data: { id: 62, ...request } });
         return (posts[posts.length - 1].result as DecodeFrameResult).bonds;
@@ -799,18 +785,21 @@ describe("parse.worker onmessage", () => {
       expect(await bondsOf()).toBeUndefined();
       cell = new Float32Array(0);
       expect(await bondsOf(searchIn(cube(11)))).toEqual(bond);
+      expect(await bondsOf()).toBeUndefined();
+      expect(await bondsOf("same")).toEqual(bond);
       expect((await bondsOf(searchIn(cube(20))))!.pairs).toHaveLength(0);
+      expect((await bondsOf("same"))!.pairs).toHaveLength(0);
       vi.restoreAllMocks();
     });
 
     it("come with the frame 0 of a trajectory's first bytes", async () => {
       const { handler, posts } = await loadWorker();
       vi.spyOn(wasmMock, "decode_trajectory_frame0").mockImplementation(() => across.slice());
-      const request = { op: "trajectoryFrame0", kind: "xtc", bytes: new ArrayBuffer(4) };
       for (const search of [searchIn(cube(11)), undefined]) {
-        await handler({
-          data: { id: 63, ...request, wasm: undefined, expectedNAtoms: 3, bondSearch: search },
-        });
+        const bytes = new ArrayBuffer(4);
+        const request = { op: "trajectoryFrame0", kind: "xtc", bytes, expectedNAtoms: 3 };
+        await handler({ data: { id: 63, ...request, wasm: undefined, bondSearch: search } });
+        expect(bytes.byteLength).toBe(0);
       }
       vi.restoreAllMocks();
       expect(posts.map((post) => (post.result as TrajectoryFrame0Result).bonds)).toEqual([
@@ -887,22 +876,39 @@ describe("parse.worker onmessage", () => {
     expect(posts[0].error).toMatch(/atom count/);
   });
 
-  it("parses frame 0 from a structure prefix", async () => {
+  it("parses frame 0 from a structure file's first and last bytes", async () => {
     const { handler, posts } = await loadWorker();
-    await handler({
-      data: {
-        id: 45,
-        op: "structurePrefix",
-        wasm: undefined,
-        kind: "xyz",
-        text: "3\n\nO 0 0 0\nH 1 0 0\nH 0 1 0\n",
-        isWholeFile: false,
-      },
+    // The bytes are freed after the call: keep what they were.
+    const calls: unknown[][] = [];
+    const noted = (args: unknown[]) =>
+      calls.push(args.map((arg) => (arg instanceof Uint8Array ? Array.from(arg) : arg)));
+    const text = vi.spyOn(wasmMock, "parse_structure_prefix").mockImplementation((...args) => {
+      noted(args);
+      return { ...wasmMock.parse_xyz() };
     });
-    expect(posts[0].ok).toBe(true);
-    expect(posts[0].op).toBe("structurePrefix");
-    const result = posts[0].result as { snapshot: { nAtoms: number } };
-    expect(result.snapshot.nAtoms).toBe(3);
+    const traj = vi.spyOn(wasmMock, "parse_traj_frame0").mockImplementation((...args) => {
+      noted(args);
+      return { ...wasmMock.parse_xyz(), n_atoms: 4 };
+    });
+    const ask = async (kind: string, totalSize: number) => {
+      const bytes = new Uint8Array([1, 2, 3, 9]).buffer;
+      const request = { op: "frame0", wasm: undefined, kind, bytes, headLength: 3, totalSize };
+      await handler({ data: { id: 45, ...request } });
+      expect(bytes.byteLength).toBe(0);
+      const { result, ...answer } = posts.at(-1)!;
+      expect(answer).toMatchObject({ id: 45, ok: true, op: "frame0" });
+      return (result as PackedStructure).snapshot.nAtoms;
+    };
+    expect(await ask("pdb", 100)).toBe(3);
+    expect(await ask("xyz", 4)).toBe(3);
+    expect(await ask("traj", 100)).toBe(4);
+    expect(calls).toEqual([
+      [[1, 2, 3, 9], 3, "pdb", false],
+      [[1, 2, 3, 9], 3, "xyz", true],
+      [[1, 2, 3], [9], 100],
+    ]);
+    text.mockRestore();
+    traj.mockRestore();
   });
 
   it("decodes only frame 0 of a trajectory from a bounded prefix", async () => {

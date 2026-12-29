@@ -17,8 +17,8 @@ import {
   indexDumpFileCore,
   indexDumpStructureCore,
   decodeLazyFrameCore,
+  parseFrame0Core,
   parseStructureCore,
-  parseStructurePrefixCore,
   parseTrajectoryCore,
   readAheadReader,
   type BlobRangeReader,
@@ -422,59 +422,102 @@ describe("indexDumpStructureCore", () => {
     const whole = [0, bytes.length];
     expect(reads).toEqual([whole, whole]); // to find its frames, and to parse the one
   });
+});
 
-  it("reads frame 0 from the file's first bytes once they hold it", () => {
-    const text = dumpText(3);
-    const second = text.indexOf("ITEM: TIMESTEP", 1);
-    const whole = { ...eagerParse(text), frames: [], meta: null };
-    const cut = text.slice(0, second + "ITEM: TIMESTEP\n10\n".length);
-    expect(parseStructurePrefixCore(cut, "lammpstrj", false)).toEqual(whole);
-    // Not a frame the file ends in, as far as these bytes tell.
-    expect(() => parseStructurePrefixCore(text.slice(0, second), "lammpstrj", false)).toThrow(
-      /ends inside frame 0/,
-    );
-    expect(parseStructurePrefixCore(text.slice(0, second), "lammpstrj", true)).toEqual(whole);
+describe("parseFrame0Core", () => {
+  it.each([
+    { kind: "xyz", text: xyzText(3), second: "3\nframe 1" },
+    { kind: "pdb", text: pdbText(3), second: "MODEL        2" },
+    { kind: "lammpstrj", text: dumpText(3), second: "ITEM: TIMESTEP\n10" },
+  ] as const)("finds frame 0 in the first bytes of a file ($kind)", ({ kind, text, second }) => {
+    const whole = parseStructureCore({ ext: `.${kind}`, text });
+    const bytes = enc.encode(text);
+    // The first bytes end inside a line of the second frame, the last begin inside one.
+    const headLength = text.indexOf(second) + second.length - 1;
+    const tailStart = kind === "pdb" ? bytes.length - 40 : bytes.length;
+    const ends = Uint8Array.from([...bytes.slice(0, headLength), ...bytes.slice(tailStart)]);
+    const frame0 = parseFrame0Core(ends, kind, headLength, bytes.length);
+    expect(frame0).toEqual({ ...whole, frames: [], meta: null });
+    // Bytes that end inside the first frame may not pass for a shorter one.
+    const cut = bytes.slice(0, text.indexOf(second) - 10);
+    expect(() => parseFrame0Core(cut, kind, cut.length, bytes.length)).toThrow();
+  });
+
+  it("takes the bytes of a whole file as they are", () => {
+    const text = xyzText(1).trimEnd(); // its last line has no line break
+    const frame0 = parseFrame0Core(enc.encode(text), "xyz");
+    expect(frame0).toEqual(parseStructureCore({ ext: ".xyz", text }));
   });
 });
+
+/** What a read brought: how long it still is. */
+const lengths = (buffers: ArrayBuffer[]) => buffers.map((buffer) => buffer.byteLength);
 
 describe("readAheadReader", () => {
   const bytes = Uint8Array.from({ length: 100 }, (_, i) => i);
   const file = new Blob([bytes]);
 
-  it("serves ranges inside the last spans it read without reading again", async () => {
-    const { read, reads } = recordingReader(bytes);
+  /** A reader of `file` with spans of 30 bytes, and what it read from it. */
+  function reader() {
+    const reads: [number, number][] = [];
+    const buffers: ArrayBuffer[] = [];
+    const read: BlobRangeReader = async (_blob, start, end) => {
+      reads.push([start, end]);
+      buffers.push(bytes.slice(start, end).buffer);
+      return buffers.at(-1)!;
+    };
     const r = readAheadReader(file, read, 30);
-    expect(Array.from(await r(10, 12))).toEqual([10, 11]);
-    expect(Array.from(await r(20, 22))).toEqual([20, 21]);
+    const get = (start: number, end: number) => r(start, end, (got) => Array.from(got));
+    return { get, reads, buffers };
+  }
+
+  it("serves ranges inside the last spans it read without reading again", async () => {
+    const { get, reads, buffers } = reader();
+    expect(await get(10, 12)).toEqual([10, 11]);
+    expect(await get(20, 22)).toEqual([20, 21]);
     expect(reads).toEqual([[10, 40]]);
-    await r(50, 52); // a second span…
-    await r(12, 14); // …the first is still held
+    await get(50, 52); // a second span…
+    expect(await get(12, 14)).toEqual([12, 13]); // …the first is still held
     expect(reads).toEqual([
       [10, 40],
       [50, 80],
     ]);
-    await r(90, 95); // a third drops the oldest
-    await r(10, 12);
+    expect(lengths(buffers)).toEqual([30, 30]);
+    await get(90, 95); // a third drops the oldest, and frees it
+    expect(lengths(buffers)).toEqual([0, 30, 10]);
+    expect(await get(10, 12)).toEqual([10, 11]);
     expect(reads).toHaveLength(4);
   });
 
   it("shares one read between requests made at once", async () => {
-    const { read, reads } = recordingReader(bytes);
-    const r = readAheadReader(file, read, 30);
-    const got = await Promise.all([r(0, 5), r(5, 10), r(25, 30)]);
+    const { get, reads } = reader();
+    const got = await Promise.all([get(0, 5), get(5, 10), get(25, 30)]);
     expect(got.map((g) => g[0])).toEqual([0, 5, 25]);
     expect(reads).toEqual([[0, 30]]);
   });
 
+  it("frees a span it drops once nobody waits for it any more", async () => {
+    const { get, buffers } = reader();
+    const got = await Promise.all([get(0, 2), get(3, 5), get(40, 42), get(70, 72), get(1, 3)]);
+    expect(got).toEqual([
+      [0, 1],
+      [3, 4],
+      [40, 41],
+      [70, 71],
+      [1, 2],
+    ]);
+    expect(lengths(buffers)).toEqual([0, 0, 30, 30]);
+  });
+
   it("reads a range larger than a span on its own, and stops at the end", async () => {
-    const { read, reads } = recordingReader(bytes);
-    const r = readAheadReader(file, read, 30);
-    expect((await r(0, 60)).length).toBe(60);
-    expect((await r(90, 100)).length).toBe(10);
+    const { get, reads, buffers } = reader();
+    expect(await get(0, 60)).toHaveLength(60);
+    expect(await get(90, 100)).toHaveLength(10);
     expect(reads).toEqual([
       [0, 60],
       [90, 100],
     ]);
+    expect(lengths(buffers)).toEqual([0, 10]);
   });
 
   it("forgets a span whose read failed", async () => {
@@ -484,8 +527,9 @@ describe("readAheadReader", () => {
       return bytes.slice(s, e).buffer;
     };
     const r = readAheadReader(file, read, 30);
-    await expect(r(0, 4)).rejects.toThrow("gone");
+    const get = (start: number, end: number) => r(start, end, (got) => Array.from(got));
+    await expect(Promise.all([get(0, 4), get(50, 54), get(80, 84)])).rejects.toThrow("gone");
     fail = false;
-    expect(Array.from(await r(0, 2))).toEqual([0, 1]);
+    expect(await get(0, 2)).toEqual([0, 1]);
   });
 });

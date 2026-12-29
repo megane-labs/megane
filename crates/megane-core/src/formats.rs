@@ -28,7 +28,7 @@
 //!   `parse_psf_bonds` (bond pairs only).
 
 use crate::parser::ParsedStructure;
-use crate::reader::{decode_text, TextSource};
+use crate::reader::{decode_text, into_text, TextSource};
 use crate::trajectory::TrajectoryData;
 use std::borrow::Cow;
 
@@ -437,6 +437,37 @@ pub fn parse_structure<'a>(
     format.parse(input.into())
 }
 
+/// Parse the first frame of a multi-frame text file (`"xyz"`, `"pdb"` or
+/// `"lammpstrj"`) before the rest of it is there. `data` holds the first
+/// `head_len` bytes of the file and, behind them, the last ones of a PDB, which
+/// has the CONECT records of its models there. Fails if the frame may not be all
+/// in the first ones.
+pub fn parse_frame0_prefix(
+    kind: &str,
+    mut data: Vec<u8>,
+    head_len: usize,
+    is_whole_file: bool,
+) -> Result<ParsedStructure, String> {
+    if !is_whole_file {
+        // Bytes are missing in between: leave out the two lines they cut.
+        let (head, tail) = data.split_at(head_len.min(data.len()));
+        let is_break = |byte: &u8| *byte == b'\n';
+        let from = head.iter().rposition(is_break).map_or(0, |at| at + 1);
+        let to = tail
+            .iter()
+            .position(is_break)
+            .map_or(data.len(), |at| head.len() + at + 1);
+        data.drain(from..to);
+    }
+    let text = into_text(data);
+    match kind {
+        "xyz" => crate::xyz::parse_frame0(&text),
+        "pdb" => crate::pdb::parse_frame0_prefix(&text, is_whole_file),
+        "lammpstrj" => crate::lammpstrj::parse_frame0_prefix(&text, is_whole_file),
+        _ => Err(format!("no first frame to parse in a {kind} file")),
+    }
+}
+
 impl TrajectoryFormat {
     /// The file extensions (lowercase, with the leading dot) a trajectory of
     /// this format is attached by. Mirrors `TRAJECTORY_EXTS` in
@@ -544,6 +575,58 @@ mod tests {
         ($name:literal) => {
             include_bytes!(concat!("../../../tests/fixtures/", $name))
         };
+    }
+
+    #[test]
+    fn frame0_is_parsed_from_the_ends_of_a_file() {
+        let atom = |serial: usize, x: f32| {
+            format!("ATOM  {serial:>5}  C   LIG A   1    {x:>8.3}   0.000   0.000  1.00  0.00           C\n")
+        };
+        let model = |n| format!("MODEL {n}\n{}{}ENDMDL\n", atom(1, 0.0), atom(2, 9.0));
+        let pdb = format!(
+            "{}{}{}CONECT    1    2\nEND\n",
+            model(1),
+            model(2),
+            model(3)
+        );
+        let parse = |kind: &str, head: &str, tail: &str, is_whole_file| {
+            let data = [head, tail].concat().into_bytes();
+            parse_frame0_prefix(kind, data, head.len(), is_whole_file)
+        };
+
+        // Cut inside an atom of model 2 and one of model 3.
+        let cut = pdb.len() - 90;
+        let head_len = model(1).len() + 40;
+        let got = parse("pdb", &pdb[..head_len], &pdb[cut..], false).unwrap();
+        let whole = crate::pdb::parse_frame0(&pdb).unwrap();
+        assert_eq!(got.positions, whole.positions);
+        assert_eq!((&got.bonds, got.n_file_bonds), (&whole.bonds, 1));
+        assert!(got.warnings.is_empty());
+        // Without the end the bond is not known, and without its end model 1 is not.
+        let got = parse("pdb", &pdb[..head_len], "", false).unwrap();
+        assert_eq!(got.n_file_bonds, 0);
+        assert!(parse("pdb", &pdb[..60], "", false).is_err());
+
+        // A frame that ends at the last line break before the cut, or after it.
+        let xyz = "2\n\nC 0 0 0\nC 1 0 0\n2\n\nC 0 0 0\nC 2 0 0\n";
+        assert_eq!(parse("xyz", &xyz[..22], "", false).unwrap().n_atoms, 2);
+        assert!(parse("xyz", &xyz[..18], "", false).is_err());
+        // The last line of a whole file needs no line break.
+        assert_eq!(parse("xyz", &xyz[..19], "", true).unwrap().n_atoms, 2);
+
+        let frame = |x: f32| {
+            format!("ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n1\nITEM: BOX BOUNDS pp pp pp\n0 9\n0 9\n0 9\nITEM: ATOMS id type x y z\n1 1 {x} 0 0\n")
+        };
+        let dump = [frame(1.0), frame(2.0)].concat();
+        let one = frame(1.0).len();
+        for (end, is_whole_file) in [(one + 15, false), (one, true), (dump.len(), true)] {
+            let got = parse("lammpstrj", &dump[..end], "", is_whole_file).unwrap();
+            assert_eq!(got.positions, [1.0, 0.0, 0.0]);
+            assert!(got.frame_positions_flat.is_empty());
+        }
+        assert!(parse("lammpstrj", &dump[..one], "", false).is_err());
+
+        assert!(parse("gro", "", "", true).is_err());
     }
 
     #[test]

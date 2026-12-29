@@ -9,9 +9,11 @@
  * index to the webview, which then fetches only the frames it shows.
  * `parseCore.ts` has the decoding half.
  *
- * The WASM module is a parameter and nothing is imported, so the extension
- * host bundles this module without the rest of the parsers.
+ * The WASM module is a parameter and no parser is imported, so the extension
+ * host bundles this module without the rest of them.
  */
+
+import { withBytes } from "../utils/buffers";
 
 /** Reads the bytes `[start, end)` of a file into a buffer the caller owns. */
 export type RangeReader = (start: number, end: number) => Promise<ArrayBuffer>;
@@ -161,7 +163,7 @@ async function scanXtcFrames(
       const start = indexer.next_offset;
       const end = Math.min(start + indexer.window_len, size);
       const atEof = end === size;
-      indexer.scan(new Uint8Array(await read(start, end)), atEof);
+      withBytes(await read(start, end), (window) => indexer.scan(window, atEof));
       if (atEof) break;
       // A window holds at least one frame's header, so the scan always moves on.
       if (indexer.next_offset <= start) throw new Error("XTC index scan made no progress");
@@ -203,7 +205,7 @@ async function scanTextFrames(
     while (indexer.next_offset < size) {
       const start = indexer.next_offset;
       const end = Math.min(start + window, size);
-      const used = indexer.scan(new Uint8Array(await read(start, end)), end === size);
+      const used = withBytes(await read(start, end), (bytes) => indexer.scan(bytes, end === size));
       if (used > 0) {
         window = firstWindow;
         continue;

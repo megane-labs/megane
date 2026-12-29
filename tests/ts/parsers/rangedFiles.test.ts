@@ -44,7 +44,7 @@ vi.mock("@/parsers/parse.worker?worker", () => ({
 vi.stubGlobal("Worker", class {});
 
 const { ensureInit, parseStructureCore, parseTrajectoryCore } = await import("@/parsers/parseCore");
-const { rangedFile, readBlobText } = await import("@/parsers/fileBytes");
+const { RANGE_BLOCK_BYTES, rangedFile, readBlobText } = await import("@/parsers/fileBytes");
 const { scanFrames } = await import("@/parsers/frameIndex");
 const client = await import("@/parsers/parseClient");
 const mainThread = await import("@/parsers/parseClientSync");
@@ -200,7 +200,7 @@ describe("a ranged trajectory", () => {
     const eager = parseTrajectoryCore({ kind: "xtc", bytes: XTC, expectedNAtoms: XTC_ATOMS });
     const frame0 = await client.decodeTrajectoryFrame0(file, "xtc", XTC_ATOMS);
     expect(frame0).toEqual(eager.frames[0].positions);
-    expect(bytesRead()).toBe(1024 * 1024);
+    expect(bytesRead()).toBe(RANGE_BLOCK_BYTES);
     expect(bytesRead()).toBeLessThan(XTC.length);
   });
 

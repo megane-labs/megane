@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DistanceBonds } from "@/parsers/inferBondsJS";
-import { bondSearch, findBonds, searchBonds } from "@/pipeline/distanceBonds";
+import {
+  bondBuffers,
+  bondSearch,
+  findBonds,
+  packBonds,
+  searchBonds,
+  type BondSearch,
+} from "@/pipeline/distanceBonds";
 import type { FrameBondsRequest } from "@/stream/bonds.worker";
 
 /** The workers the page started. */
@@ -13,6 +20,7 @@ class FakeWorker {
   onerror: (() => void) | null = null;
   readonly requests: FrameBondsRequest[] = [];
   readonly terminate = vi.fn();
+  private search!: BondSearch;
 
   constructor() {
     if (refusal) throw refusal;
@@ -25,8 +33,9 @@ class FakeWorker {
 
   /** Answer the oldest request that has no answer yet. */
   answer(): void {
-    const { positions, search } = this.requests.shift()!;
-    this.onmessage!({ data: searchBonds(positions, search) });
+    const { positions, box, search } = this.requests.shift()!;
+    this.search = search ?? this.search;
+    this.onmessage!({ data: searchBonds(positions, { ...this.search, box }) });
   }
 }
 
@@ -89,6 +98,31 @@ describe("findFrameBonds", () => {
     expect(message[6 + 3]).toBe(1.5);
   });
 
+  it("sends the atoms once, and again when they or the criterion change", () => {
+    const { findFrameBonds, MIN_ATOMS } = frameBonds;
+    const { positions, search } = row(MIN_ATOMS);
+    const message = new Uint8Array(3 * MIN_ATOMS);
+    const atoms = { ...search, elements: message.subarray(8, 8 + MIN_ATOMS) };
+    const cell = Float32Array.from([50, 0, 0, 0, 50, 0, 0, 0, 50]);
+    const sent = (next: BondSearch) => {
+      findFrameBonds(positions, next, () => {});
+      return workers[0].requests.pop()!;
+    };
+    const { box, search: first } = sent(atoms);
+    expect(box).toBeNull();
+    expect(first!.elements.buffer.byteLength).toBe(MIN_ATOMS);
+    expect(sent({ ...atoms }).search).toBeUndefined();
+    // The cell of a frame may be its own.
+    const inCell = sent({ ...atoms, box: cell });
+    expect(Float32Array.from(inCell.box!)).toEqual(cell);
+    expect(inCell.search).toBeUndefined();
+    expect(sent({ ...atoms, scale: 1.1 }).search).toMatchObject({ scale: 1.1 });
+    expect(sent({ ...atoms, scale: 1.1 }).search).toBeUndefined();
+    expect(sent({ ...atoms, elements: atoms.elements.slice() }).search).toBeDefined();
+    expect(cell).toHaveLength(9);
+    expect(message).toHaveLength(3 * MIN_ATOMS);
+  });
+
   it("leaves small systems, and frames nobody bonds by distance, to the viewer", () => {
     const { findFrameBonds, MIN_ATOMS } = frameBonds;
     const small = row(MIN_ATOMS - 1);
@@ -116,6 +150,8 @@ describe("findFrameBonds", () => {
     expect(workers[0].terminate).toHaveBeenCalled();
     find();
     expect(workers).toHaveLength(2);
+    // The new worker does not know the atoms.
+    expect(workers[1].requests[0].search).toBeDefined();
   });
 
   it("hands the frames on without bonds when the worker fails, and starts no other", () => {
@@ -148,14 +184,27 @@ describe("findFrameBonds", () => {
 });
 
 describe("bonds.worker", () => {
-  it("answers with the bonds, packed and transferred", async () => {
+  it("answers with the bonds, packed and transferred, and keeps no positions", async () => {
     const { positions, search } = row(4);
     const post = vi.spyOn(self, "postMessage").mockImplementation(() => {});
     await import("@/stream/bonds.worker");
-    self.onmessage!(new MessageEvent("message", { data: { positions, search } }));
-    self.onmessage = null;
+    const ask = (request: Omit<FrameBondsRequest, "positions">) => {
+      const data = { positions: positions.slice(), ...request };
+      self.onmessage!(new MessageEvent("message", { data }));
+      expect(data.positions).toHaveLength(0);
+      const [bonds, options] = post.mock.lastCall!;
+      expect(options).toEqual({ transfer: bondBuffers(bonds) });
+      return bonds;
+    };
     const bonds = findBonds(positions, search);
     expect(bonds.pairs).toEqual(new Uint32Array([0, 1]));
-    expect(post).toHaveBeenCalledExactlyOnceWith(bonds, { transfer: [expect.any(ArrayBuffer)] });
+    expect(ask({ box: null, search })).toEqual(bonds);
+    // The atoms of the request before, in a cell of its own: the last atom, at x = 9,
+    // is next to the first one's repeat at x = 10.
+    const box = Float32Array.from([10, 0, 0, 0, 10, 0, 0, 0, 10]);
+    const inCell = findBonds(positions, { ...search, box });
+    expect(inCell.pairs).toHaveLength(4);
+    expect(ask({ box })).toEqual(packBonds(inCell));
+    self.onmessage = null;
   });
 });

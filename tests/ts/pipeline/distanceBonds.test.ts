@@ -9,6 +9,7 @@ import {
   rememberBonds,
   rememberedBytes,
   searchBonds,
+  searchFrameBonds,
   type BondSearch,
   type DistanceBondParams,
 } from "@/pipeline/distanceBonds";
@@ -149,6 +150,24 @@ describe("packBonds", () => {
     // An atom that diffused through more than a hundred cells.
     const far = new Int32Array([0, 0, 0, 128, 0, 0]);
     expect(packBonds({ pairs, shifts: far }).shifts).toBe(far);
+  });
+});
+
+describe("searchFrameBonds", () => {
+  it("gives the bonds packed, and frees what they were packed from", () => {
+    const { positions, search } = atoms();
+    const infer = vi.spyOn(kernel, "inferDistanceBonds");
+    const found = () => infer.mock.results.at(-1)!.value as kernel.DistanceBonds;
+    const bonds = searchFrameBonds(positions, search);
+    expect(bonds).toEqual(packBonds(searchBonds(positions, search)));
+    expect(bonds.shifts).toBeInstanceOf(Int8Array);
+    expect((infer.mock.results[0].value as kernel.DistanceBonds).shifts).toHaveLength(0);
+    // Shifts that did not fit are sent as they are.
+    positions[9] = 9.3 + 200 * 10;
+    const far = searchFrameBonds(positions, search);
+    expect(far.shifts).toBe(found().shifts);
+    expect(Array.from(far.shifts!)).toEqual([0, 0, 0, -201, 0, 0]);
+    expect(searchFrameBonds(positions, { ...search, box: null }).shifts).toBeNull();
   });
 });
 

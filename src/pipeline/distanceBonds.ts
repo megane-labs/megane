@@ -19,6 +19,7 @@ import {
   type DistanceBondOptions,
   type DistanceBonds,
 } from "../parsers/inferBondsJS";
+import { freeArray } from "../utils/buffers";
 import type { Node } from "@xyflow/react";
 import type { Frame } from "../types";
 import type { PipelineNodeData } from "./execute";
@@ -112,6 +113,14 @@ export function packBonds({ pairs, shifts }: DistanceBonds): DistanceBonds {
   return { pairs, shifts: shifts.every((n, i) => n === packed[i]) ? packed : shifts };
 }
 
+/** Find the bonds at `positions` in a worker, which sends them as they are and keeps nothing. */
+export function searchFrameBonds(positions: Float32Array, search: BondSearch): DistanceBonds {
+  const found = searchBonds(positions, search);
+  const bonds = packBonds(found);
+  if (found.shifts && found.shifts !== bonds.shifts) freeArray(found.shifts);
+  return bonds;
+}
+
 /** The buffers a worker transfers with `bonds`. */
 export function bondBuffers(bonds: DistanceBonds | undefined): Transferable[] {
   return [bonds?.pairs, bonds?.shifts].flatMap((array) => (array ? [array.buffer] : []));
@@ -145,7 +154,8 @@ export function findBonds(positions: Float32Array, search: BondSearch): Distance
   return known && isSameSearch(known.search, search) ? known.bonds : searchBonds(positions, search);
 }
 
-function isSameSearch(a: BondSearch, b: BondSearch): boolean {
+/** Whether `a` and `b` find the same bonds at any positions; arrays are compared by identity. */
+export function isSameSearch(a: BondSearch, b: BondSearch): boolean {
   return (
     a.elements === b.elements &&
     a.nAtoms === b.nAtoms &&

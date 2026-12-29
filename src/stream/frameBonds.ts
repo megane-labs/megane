@@ -7,7 +7,7 @@
  */
 
 import BondsWorker from "./bonds.worker?worker&inline";
-import { rememberBonds, type BondSearch } from "../pipeline/distanceBonds";
+import { isSameSearch, rememberBonds, type BondSearch } from "../pipeline/distanceBonds";
 import type { DistanceBonds } from "../parsers/inferBondsJS";
 import type { FrameBondsRequest } from "./bonds.worker";
 
@@ -18,11 +18,13 @@ export const MIN_ATOMS = 5_000;
 export const IDLE_MS = 10_000;
 
 let worker: Worker | null = null;
+/** The search the worker was last sent. */
+let sent: BondSearch | null = null;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
 /** A page may not let a worker start from a script inside the bundle. */
 let unavailable = typeof Worker === "undefined";
 /** What the worker was sent and has not answered, the oldest first. */
-const waiting: (FrameBondsRequest & { done: () => void })[] = [];
+const waiting: { positions: Float32Array; search: BondSearch; done: () => void }[] = [];
 
 /**
  * Find the bonds at `positions` and keep them with `rememberBonds`, then call
@@ -41,9 +43,14 @@ export function findFrameBonds(
   }
   clearTimeout(idleTimer);
   waiting.push({ positions, search, done });
-  // The page keeps its positions: the worker gets a copy, without what else
-  // may be in their buffer.
-  const request: FrameBondsRequest = { positions: positions.slice(), search };
+  // The page keeps its arrays: the worker gets copies, without what else may be
+  // in their buffers (the atoms' may hold a whole structure).
+  const box = search.box?.slice() ?? null;
+  const request: FrameBondsRequest = { positions: positions.slice(), box };
+  if (!sent || !isSameSearch({ ...sent, box: search.box }, search)) {
+    request.search = { ...search, elements: search.elements.slice(), box };
+    sent = search;
+  }
   target.postMessage(request, [request.positions.buffer]);
 }
 
@@ -67,6 +74,7 @@ function bondsWorker(): Worker | null {
 function stop(): void {
   worker?.terminate();
   worker = null;
+  sent = null;
 }
 
 function giveUp(): void {

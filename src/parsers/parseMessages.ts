@@ -12,7 +12,7 @@ import type {
   FileStructureKind,
   StructureIndexResult,
 } from "./parseCore";
-import type { FrameIndex, TextFrameKind } from "./frameIndex";
+import type { FrameIndex } from "./frameIndex";
 import type { DistanceBonds } from "./inferBondsJS";
 import type { PackedLabels } from "./labels";
 import type { BondSearch } from "../pipeline/distanceBonds";
@@ -138,29 +138,22 @@ export interface IndexStructureResult {
 }
 
 /**
- * Request: parse ONLY frame 0 from a bounded prefix of a large multi-frame
- * structure file (for instant first paint). Fails if frame 0 is not fully
+ * Request: parse ONLY frame 0 of a large multi-frame structure file from its
+ * first and last bytes, for instant first paint. Fails if frame 0 is not fully
  * contained (the caller grows the prefix / falls back).
  */
-export interface StructurePrefixRequest {
+export interface Frame0Request {
   id: number;
-  op: "structurePrefix";
+  op: "frame0";
   wasm: WasmSource;
-  kind: TextFrameKind;
-  text: string;
-  isWholeFile: boolean;
-}
-
-/**
- * Request: parse ONLY frame 0 of an ASE `.traj` from the file's head and tail
- * bytes (`totalSize` long in all), before the rest of the file has arrived.
- */
-export interface TrajFrame0Request {
-  id: number;
-  op: "trajFrame0";
-  wasm: WasmSource;
-  head: ArrayBuffer;
-  tail: ArrayBuffer;
+  kind: FileStructureKind;
+  /**
+   * The file's first `headLength` bytes. Behind them, its last ones if they are
+   * needed: a PDB's CONECT records or the offset table of an ASE `.traj`.
+   */
+  bytes: ArrayBuffer;
+  headLength: number;
+  /** How long the whole file is. */
   totalSize: number;
 }
 
@@ -188,8 +181,11 @@ export interface DecodeFrameRequest {
   op: "decodeFrame";
   trajectoryId: number;
   frame: number;
-  /** Find the frame's bonds as well, in its own cell if it carries one. */
-  bondSearch?: BondSearch;
+  /**
+   * Find the frame's bonds as well, in its own cell if it carries one. `"same"`
+   * is the search of the request before that had one.
+   */
+  bondSearch?: BondSearch | "same";
 }
 
 /**
@@ -213,15 +209,14 @@ export interface DisposeTrajectoryRequest {
 export type ParseRequest =
   | StructureParseRequest
   | TrajectoryParseRequest
-  | StructurePrefixRequest
+  | Frame0Request
   | TrajectoryFrame0Request
   | IndexStructureRequest
   | IndexTrajectoryRequest
   | IndexTrajectoryFileRequest
   | DecodeFrameRequest
   | DisposeTrajectoryRequest
-  | InitRequest
-  | TrajFrame0Request;
+  | InitRequest;
 
 /** Response payload for a `decodeFrame` request: one frame's positions (+ vectors). */
 export interface DecodeFrameResult {
@@ -243,15 +238,14 @@ export interface ParseResponse {
   op:
     | "structure"
     | "trajectory"
-    | "structurePrefix"
+    | "frame0"
     | "trajectoryFrame0"
     | "indexStructure"
     | "indexTrajectory"
     | "indexTrajectoryFile"
     | "decodeFrame"
     | "disposeTrajectory"
-    | "init"
-    | "trajFrame0";
+    | "init";
   result?:
     | PackedStructure
     | XTCParseResult
