@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-30
+
 ### Changed
 
 - **Large files open faster, play more smoothly and take less memory on every host.** Before → now for a `.megane.json` with 100,002 atoms that list no bonds and 200 XTC frames (91 MB):
