@@ -27,11 +27,8 @@ import { OVERLAY_INSET } from "./overlayLayout";
 import { MoleculeRenderer, type MeganeCameraState } from "../renderer/MoleculeRenderer";
 import { latticeVectors, type ViewAxis } from "../renderer/cameraOrientation";
 import { useAtomSelection } from "../hooks/useAtomSelection";
-import {
-  useFrameDistanceBonds,
-  hasDistanceBondNode,
-  distanceBondParams,
-} from "../hooks/useFrameDistanceBonds";
+import { useFrameDistanceBonds } from "../hooks/useFrameDistanceBonds";
+import { distanceBondParams } from "../pipeline/distanceBonds";
 import { useViewportStateSync } from "../hooks/useViewportStateSync";
 import { useControlledPlayback } from "../hooks/useControlledPlayback";
 import { createPipelineStore, type PipelineStore } from "../pipeline/store";
@@ -47,6 +44,10 @@ interface WidgetViewerProps {
   currentFrame: number;
   totalFrames: number;
   onSeek: (frame: number) => void;
+  /** Where the frames that `onSeek` moves to come from, if they take time to come. */
+  frames?: FrameProvider | null;
+  /** Called when the playhead has come to rest (paused, or a scrub has ended). */
+  onRest?: () => void;
   selectedAtoms?: number[];
   onMeasurementChange?: (measurement: Measurement | null) => void;
   pipelineJson?: string;
@@ -138,6 +139,8 @@ export function WidgetViewer({
   currentFrame,
   totalFrames,
   onSeek,
+  frames = null,
+  onRest,
   selectedAtoms,
   onMeasurementChange,
   pipelineJson,
@@ -187,7 +190,7 @@ export function WidgetViewer({
 
   // The playhead is the Python model's `frame_index`, so playback is
   // controlled: ticks go out through `onSeek` and come back as `currentFrame`.
-  const playback = useControlledPlayback({ currentFrame, totalFrames, onSeek });
+  const playback = useControlledPlayback({ currentFrame, totalFrames, onSeek, frames, onRest });
 
   // Sync external atom selection from Python
   useEffect(() => {
@@ -279,13 +282,14 @@ export function WidgetViewer({
     } else if (
       !provider ||
       provider.meta.nFrames !== totalFrames ||
-      provider.meta.nAtoms !== nAtoms
+      provider.meta.nAtoms !== nAtoms ||
+      provider.source !== frames
     ) {
-      provider = new HostFrameProvider({ nFrames: totalFrames, timestepPs: 0, nAtoms });
+      provider = new HostFrameProvider({ nFrames: totalFrames, timestepPs: 0, nAtoms }, frames);
     }
     hostProviderRef.current = provider;
     if (state.fileProvider !== provider) state.setFileProvider(provider);
-  }, [snapshot, nodeSnapshotsData, pipelineJson, totalFrames, pipelineStore]);
+  }, [snapshot, nodeSnapshotsData, pipelineJson, totalFrames, frames, pipelineStore]);
 
   // Quick Style → Python. Debounced so dragging a slider sends one update, and
   // flushed on unmount so the last change is not lost.
@@ -346,14 +350,13 @@ export function WidgetViewer({
 
   // Per-frame bond recalculation for distance mode, on the structure and the
   // frame as drawn.
-  const hasDistanceBond = useStore(pipelineStore, (s) => hasDistanceBondNode(s.nodes));
   const distanceBond = useStore(pipelineStore, (s) => distanceBondParams(s.nodes));
   useFrameDistanceBonds({
     rendererRef,
     snapshot: effectiveSnapshot,
     frame: displayFrame,
-    enabled: hasDistanceBond,
     bondParams: distanceBond,
+    provider: trajectoryProvider ?? frames,
     onBondCount: setBondCount,
   });
 

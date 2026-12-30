@@ -198,11 +198,12 @@ describe("WebSocketClient", () => {
     expect(MockWebSocket.instances).toHaveLength(1);
   });
 
-  it("send() is a no-op when readyState is not OPEN", () => {
+  it("send() sends nothing and says so when readyState is not OPEN", () => {
     const client = new WebSocketClient("ws://x", () => {});
+    expect(client.send({ type: "ping" })).toBe(false);
     client.connect();
     // Socket is in CONNECTING state.
-    client.send({ type: "ping" });
+    expect(client.send({ type: "ping" })).toBe(false);
     expect(MockWebSocket.instances[0].send).not.toHaveBeenCalled();
   });
 
@@ -211,7 +212,7 @@ describe("WebSocketClient", () => {
     client.connect();
     MockWebSocket.instances[0].fireOpen();
 
-    client.send({ type: "request_frame", frame: 7 });
+    expect(client.send({ type: "request_frame", frame: 7 })).toBe(true);
     expect(MockWebSocket.instances[0].send).toHaveBeenCalledTimes(1);
     expect(MockWebSocket.instances[0].send).toHaveBeenCalledWith(
       JSON.stringify({ type: "request_frame", frame: 7 }),

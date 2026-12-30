@@ -1,9 +1,12 @@
 import { describe, expect, it, vi, afterEach, beforeEach } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import {
+  REST_DELAY_MS,
   useControlledPlayback,
   type ControlledPlaybackOptions,
 } from "@/hooks/useControlledPlayback";
+import type { FrameProvider } from "@/pipeline/types";
+import type { Frame } from "@/types";
 
 /**
  * Drives the hook like WidgetViewer does: the host owns the playhead and
@@ -141,5 +144,88 @@ describe("useControlledPlayback", () => {
     expect(p.current.loopEnd).toBe(19);
     act(() => p.setProps({ totalFrames: 0 }));
     expect(p.current.loopEnd).toBe(0);
+  });
+
+  /** A provider whose frames come when `arrive` says so. */
+  function slowFrames() {
+    const here = new Set<number>();
+    const wanted = new Set<number>();
+    const frames = {
+      getFrame: vi.fn((index: number) => {
+        wanted.add(index);
+        return here.has(index) ? ({ frameId: index } as Frame) : null;
+      }),
+      pending: vi.fn((index: number) => wanted.has(index) && !here.has(index)),
+      setLoopRange: vi.fn(),
+    };
+    return {
+      ...frames,
+      provider: frames as unknown as FrameProvider,
+      arrive: (index: number) => here.add(index),
+    };
+  }
+
+  it("waits for a frame that is on its way, asking for the first one at once", () => {
+    const frames = slowFrames();
+    const p = setup(10);
+    act(() => p.setProps({ frames: frames.provider }));
+    act(() => p.current.onFpsChange(10));
+    act(() => p.current.onPlayPause());
+    expect(frames.getFrame.mock.calls).toEqual([[1]]);
+    act(() => vi.advanceTimersByTime(500));
+    expect(p.seeks).toEqual([]);
+    frames.arrive(1);
+    act(() => vi.advanceTimersByTime(500));
+    expect(p.seeks).toEqual([1]);
+    frames.arrive(2);
+    frames.arrive(3);
+    act(() => vi.advanceTimersByTime(500));
+    expect(p.seeks).toEqual([1, 2, 3]);
+  });
+
+  it("goes past a frame that will not come", () => {
+    const frames = slowFrames();
+    frames.pending.mockReturnValue(false);
+    const p = setup(10);
+    act(() => p.setProps({ frames: frames.provider }));
+    act(() => p.current.onFpsChange(10));
+    act(() => p.current.onPlayPause());
+    act(() => vi.advanceTimersByTime(200));
+    expect(p.seeks).toEqual([1, 2]);
+  });
+
+  it("tells the frame provider the loop range", () => {
+    const frames = slowFrames();
+    const p = setup(10);
+    act(() => p.setProps({ frames: frames.provider }));
+    expect(frames.setLoopRange).toHaveBeenLastCalledWith(0, 9);
+    act(() => p.current.onLoopRangeChange(2, 5));
+    expect(frames.setLoopRange).toHaveBeenLastCalledWith(2, 5);
+    const other = slowFrames();
+    act(() => p.setProps({ frames: other.provider }));
+    expect(other.setLoopRange).toHaveBeenLastCalledWith(2, 5);
+  });
+
+  it("tells the host when the playhead has come to rest", () => {
+    const onRest = vi.fn();
+    const p = setup(100);
+    act(() => p.setProps({ onRest }));
+    act(() => p.current.onPlayPause());
+    act(() => vi.advanceTimersByTime(10 * REST_DELAY_MS));
+    expect(onRest).not.toHaveBeenCalled();
+    act(() => p.current.onPlayPause());
+    act(() => vi.advanceTimersByTime(REST_DELAY_MS - 1));
+    expect(onRest).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(1));
+    expect(onRest).toHaveBeenCalledTimes(1);
+
+    // Dragging the timeline: not at rest until the pointer stops.
+    for (const frame of [40, 41, 42]) {
+      act(() => p.current.onSeek(frame));
+      act(() => vi.advanceTimersByTime(REST_DELAY_MS - 1));
+    }
+    expect(onRest).toHaveBeenCalledTimes(1);
+    act(() => vi.advanceTimersByTime(1));
+    expect(onRest).toHaveBeenCalledTimes(2);
   });
 });

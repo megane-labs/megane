@@ -62,6 +62,19 @@ describe("MoleculeRenderer.applyAtomColorOverrides", () => {
     expect(rgbAt(atom.getColorBuffer(), 0)[0]).toBeCloseTo(0.9, BYTE_DIGITS);
   });
 
+  it("recolors the bonds drawn, not the structure's own", () => {
+    const { renderer, atom, bond } = makeRendererWithMeshes();
+    // The add_bond node drew the pair the other way round.
+    renderer.updateBondsExt(new Uint32Array([1, 0]), null, null, null, 0);
+
+    renderer.applyAtomColorOverrides(new Float32Array([1, 0, 0, 0, 0, 1]));
+
+    const half = (name: string): number[] =>
+      rgbAt(bond.mesh.geometry.getAttribute(name).array as Uint8ClampedArray, 0);
+    expect(half("instanceColorA")).toEqual(rgbAt(atom.getColorBuffer(), 1));
+    expect(half("instanceColorB")).toEqual(rgbAt(atom.getColorBuffer(), 0));
+  });
+
   it("is a no-op when called with the same override reference twice", () => {
     const { renderer, atom } = makeRendererWithMeshes();
     const overrides = new Float32Array(6);

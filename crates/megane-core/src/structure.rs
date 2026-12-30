@@ -23,6 +23,7 @@ use std::collections::HashSet;
 /// All indices below address the EXTRA frames (frame 0 lives in
 /// [`ParsedStructure::positions`]/`elements`/`bonds`/`box_matrix`), matching the
 /// `frame_positions_flat` convention.
+#[derive(PartialEq)]
 pub struct HeteroFrames {
     /// Prefix-sum of atom counts over EXTRA frames, in atoms. Length
     /// `extra_count + 1`; extra frame `i` occupies
@@ -314,7 +315,7 @@ impl HeteroFramesBuilder {
 ///
 /// Derives [`Default`] so parsers spell out only the channels they fill and
 /// end the literal with `..Default::default()` (empty vecs, `None` options).
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct ParsedStructure {
     pub n_atoms: usize,
     pub positions: Vec<f32>,

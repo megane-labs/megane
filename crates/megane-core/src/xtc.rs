@@ -104,148 +104,152 @@ impl<'a> XdrReader<'a> {
 
 // ---------- Bitstream reader for compressed coords ----------
 
+/// Reads the compressed bitstream of one frame, borrowed from the file buffer.
+/// Bits past its end are zero: the C reference decodes from a larger buffer
+/// that is filled with zeros.
+///
+/// The hot loop needs these methods inlined, which `opt-level = "s"` would not
+/// do by itself.
 struct BitReader<'a> {
-    buf: &'a [u8],
-    cnt: usize,
-    lastbits: u32,
-    lastbyte: u32,
+    data: &'a [u8],
+    /// Position in bits (64-bit: on wasm32 a stream can have more bits than
+    /// `usize` counts).
+    pos: u64,
 }
 
-impl<'a> BitReader<'a> {
-    /// Borrow the compressed bitstream directly — no per-frame copy. The caller
-    /// (`decompress_coords`) hands us a slice that already lives in the file
-    /// buffer, so this avoids a full `to_vec()` of every frame's bitstream.
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            buf: data,
-            cnt: 0,
-            lastbits: 0,
-            lastbyte: 0,
-        }
+/// For a cursor `n` bits into a byte, the bits of each of the eight groups that
+/// [`BitReader::peek`] returns which come from the byte the group starts in.
+static FIRST_BYTE_BITS: [u64; 8] = {
+    let mut masks = [0; 8];
+    let mut n = 0;
+    while n < masks.len() {
+        masks[n] = u64::from_ne_bytes([0xff << n; 8]);
+        n += 1;
+    }
+    masks
+};
+
+impl BitReader<'_> {
+    /// The next 64 bits in groups of eight, the first group in the lowest byte.
+    #[inline(always)]
+    fn peek(&self) -> u64 {
+        // The eight bytes from the cursor's byte on, and those one byte later.
+        let at = (self.pos >> 3) as usize;
+        let (first, second) = match self.data.get(at..at + 9) {
+            Some(bytes) => Self::words(bytes.try_into().unwrap()),
+            None => Self::words(&Self::padded(self.data, at)),
+        };
+        let shift = self.pos & 7;
+        let from_first = FIRST_BYTE_BITS[shift as usize];
+        ((first << shift) & from_first) | ((second >> (8 - shift)) & !from_first)
     }
 
-    /// Read one byte from the buffer, returning 0 past the end.
-    /// The C reference allocates a much larger buffer than the compressed data,
-    /// so reads past the actual data hit zero-filled padding. We emulate that.
-    fn read_byte(&mut self) -> u32 {
-        if self.cnt < self.buf.len() {
-            let b = self.buf[self.cnt] as u32;
-            self.cnt += 1;
-            b
+    #[inline(always)]
+    fn words(bytes: &[u8; 9]) -> (u64, u64) {
+        let [first @ .., _] = bytes;
+        let [_, second @ ..] = bytes;
+        (u64::from_le_bytes(*first), u64::from_le_bytes(*second))
+    }
+
+    /// The nine bytes of `data` at `at` when it ends before the last of them.
+    #[cold]
+    fn padded(data: &[u8], at: usize) -> [u8; 9] {
+        let mut bytes = [0; 9];
+        let rest = data.get(at..).unwrap_or_default();
+        bytes[..rest.len()].copy_from_slice(rest);
+        bytes
+    }
+
+    /// Read a number of `n` bits (1..=32), stored most significant bit first.
+    #[inline(always)]
+    fn read(&mut self, n: u32) -> u32 {
+        let value = self.peek().swap_bytes() >> (64 - n);
+        self.pos += n as u64;
+        value as u32
+    }
+
+    /// Read three integers packed into one number of `n` bits (up to 72):
+    /// `(n0 * size1 + n1) * size2 + n2`, stored least significant byte first
+    /// with what is left of `n` in the last byte. `reciprocal` is that of both
+    /// sizes (see `RECIPROCALS`), or 0 to divide by them.
+    #[inline(always)]
+    fn read_triple(&mut self, n: u32, size1: u32, size2: u32, reciprocal: u64) -> [i32; 3] {
+        let (size1, size2) = (size1 as u64, size2 as u64);
+        // The number, or its lower 64 bits.
+        let low_bits = n.min(64);
+        let last_bits = (low_bits - 1) % 8 + 1;
+        let mask = u64::MAX >> (64 - low_bits);
+        let whole_bytes = mask >> last_bits;
+        let groups = self.peek();
+        let number = (groups & whole_bytes) | ((groups >> (8 - last_bits)) & mask & !whole_bytes);
+        self.pos += low_bits as u64;
+
+        let (upper, n0);
+        if reciprocal != 0 {
+            upper = (number * reciprocal) >> RECIPROCAL_BITS;
+            n0 = (upper * reciprocal) >> RECIPROCAL_BITS;
         } else {
-            self.cnt += 1;
-            0
+            upper = if n <= 64 {
+                number / size2
+            } else {
+                divide_wide(self.read(n - 64), number, size2)
+            };
+            n0 = upper / size1;
         }
-    }
-
-    fn decode_bits(&mut self, mut num_of_bits: u32) -> u32 {
-        let mask = (1u32 << num_of_bits) - 1;
-        let mut num: u32 = 0;
-
-        while num_of_bits >= 8 {
-            self.lastbyte = (self.lastbyte << 8) | self.read_byte();
-            num |= (self.lastbyte >> self.lastbits) << (num_of_bits - 8);
-            num_of_bits -= 8;
-        }
-        if num_of_bits > 0 {
-            if self.lastbits < num_of_bits {
-                self.lastbits += 8;
-                self.lastbyte = (self.lastbyte << 8) | self.read_byte();
-            }
-            self.lastbits -= num_of_bits;
-            num |= (self.lastbyte >> self.lastbits) & ((1u32 << num_of_bits) - 1);
-        }
-        num & mask
-    }
-
-    fn decode_ints(&mut self, num_of_ints: usize, num_of_bits: u32, sizes: &[u32]) -> [i32; 3] {
-        // Coordinates are always 3D, so this hot-loop helper (called once per atom
-        // per frame) returns a fixed-size stack array instead of heap-allocating a
-        // Vec on every call.
-        debug_assert_eq!(num_of_ints, 3, "decode_ints only decodes 3D coordinates");
-        let mut bytes = [0u32; 32];
-        let mut num_of_bytes: usize = 0;
-        let mut remaining_bits = num_of_bits;
-
-        while remaining_bits > 8 {
-            bytes[num_of_bytes] = self.decode_bits(8);
-            num_of_bytes += 1;
-            remaining_bits -= 8;
-        }
-        if remaining_bits > 0 {
-            bytes[num_of_bytes] = self.decode_bits(remaining_bits);
-            num_of_bytes += 1;
-        }
-
-        let mut nums = [0i32; 3];
-        for i in (1..num_of_ints).rev() {
-            let mut num: u32 = 0;
-            for j in (0..num_of_bytes).rev() {
-                num = (num << 8) | bytes[j];
-                let p = num / sizes[i];
-                bytes[j] = p;
-                num -= p * sizes[i];
-            }
-            nums[i] = num as i32;
-        }
-        nums[0] = (bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) | (bytes[3] << 24)) as i32;
-
-        nums
+        // Only a number of more than 64 bits wraps here, back to its remainder.
+        let n1 = upper - n0 * size1;
+        let n2 = number.wrapping_sub(upper.wrapping_mul(size2));
+        // The first integer keeps its lower 32 bits, as in the C reference;
+        // only damaged data has more.
+        [n0 as i32, n1 as i32, n2 as i32]
     }
 }
 
-// ---------- Helper functions ----------
-
-fn sizeofint(size: u32) -> u32 {
-    let mut num: u32 = 1;
-    let mut bits: u32 = 0;
-    while size >= num && bits < 32 {
-        bits += 1;
-        num <<= 1;
-    }
-    bits
+/// `(high << 64 | low) / size` in 32-bit digits, for a quotient below 2^64.
+#[cold]
+fn divide_wide(high: u32, low: u64, size: u64) -> u64 {
+    let digits = ((high as u64) << 32) | (low >> 32);
+    let rest = ((digits % size) << 32) | (low & 0xffff_ffff);
+    ((digits / size) << 32) | (rest / size)
 }
 
-fn sizeofints(num_of_ints: usize, sizes: &[u32]) -> u32 {
-    let mut bytes = [0u32; 32];
-    let mut num_of_bytes: usize = 1;
-    bytes[0] = 1;
+/// Scale of `RECIPROCALS`.
+const RECIPROCAL_BITS: u32 = 42;
 
-    for &size in sizes.iter().take(num_of_ints) {
-        let mut tmp: u64 = 0;
-        for byte in bytes.iter_mut().take(num_of_bytes) {
-            tmp += *byte as u64 * size as u64;
-            *byte = (tmp & 0xff) as u32;
-            tmp >>= 8;
-        }
-        while tmp != 0 {
-            bytes[num_of_bytes] = (tmp & 0xff) as u32;
-            num_of_bytes += 1;
-            tmp >>= 8;
-        }
+/// `2^RECIPROCAL_BITS / MAGICINTS[idx]`, rounded up, for every `smallidx` up to
+/// 32: multiplying by it and shifting right by `RECIPROCAL_BITS` divides a
+/// number of `idx` bits by the magic integer, faster than a 64-bit division.
+static RECIPROCALS: [u64; 33] = {
+    let mut reciprocals = [0; 33];
+    let mut idx = FIRSTIDX;
+    while idx < reciprocals.len() {
+        let size = MAGICINTS[idx] as u64;
+        let reciprocal = (1u64 << RECIPROCAL_BITS).div_ceil(size);
+        // The product fits in 64 bits, and it is exact as long as rounding the
+        // reciprocal up adds less than 1 / size to a quotient.
+        assert!(reciprocal <= u64::MAX >> idx);
+        assert!((reciprocal * size - (1 << RECIPROCAL_BITS)) << idx <= 1 << RECIPROCAL_BITS);
+        reciprocals[idx] = reciprocal;
+        idx += 1;
     }
-
-    let mut num: u32 = 1;
-    let mut num_of_bits: u32 = 0;
-    let last = num_of_bytes - 1;
-    while bytes[last] >= num {
-        num_of_bits += 1;
-        num *= 2;
-    }
-    num_of_bits + last as u32 * 8
-}
+    reciprocals
+};
 
 // ---------- Decompress one frame's coordinates ----------
 
-/// GROMACS XTC stores coordinates in nanometers; convert to Angstroms.
-fn nm_to_angstrom(mut coords: Vec<f32>) -> Vec<f32> {
-    for v in &mut coords {
-        *v *= 10.0;
-    }
-    coords
+/// `a + b - offset` in every dimension. It wraps, which only damaged data can
+/// cause.
+#[inline(always)]
+fn add(a: [i32; 3], b: [i32; 3], offset: i32) -> [i32; 3] {
+    [
+        a[0].wrapping_add(b[0]).wrapping_sub(offset),
+        a[1].wrapping_add(b[1]).wrapping_sub(offset),
+        a[2].wrapping_add(b[2]).wrapping_sub(offset),
+    ]
 }
 
-/// One frame's coordinates in Å, whichever way the frame stores them.
+/// One frame's coordinates in Å, whichever way the frame stores them. XTC
+/// stores nm.
 fn decompress_coords(xdr: &mut XdrReader, natoms: usize) -> Result<Vec<f32>, String> {
     // Read lsize (number of atoms in coordinate block)
     let lsize = xdr.read_i32()? as usize;
@@ -253,19 +257,14 @@ fn decompress_coords(xdr: &mut XdrReader, natoms: usize) -> Result<Vec<f32>, Str
         return Err(format!("coord block size {} != natoms {}", lsize, natoms));
     }
 
-    // Checked (wasm32): room for natoms*3 ints plus the run-length overshoot pad.
+    // Checked (wasm32).
     let size3 = natoms
         .checked_mul(3)
-        .filter(|&n| n <= usize::MAX - 36)
         .ok_or_else(|| format!("XTC atom count {natoms} is too large"))?;
 
-    // Small atom count: plain XDR floats, in nm like the compressed ones
+    // Small atom count: plain XDR floats
     if natoms <= 9 {
-        let mut coords = Vec::with_capacity(size3);
-        for _ in 0..size3 {
-            coords.push(xdr.read_f32()?);
-        }
-        return Ok(nm_to_angstrom(coords));
+        return (0..size3).map(|_| Ok(xdr.read_f32()? * 10.0)).collect();
     }
 
     // Read precision
@@ -296,35 +295,15 @@ fn decompress_coords(xdr: &mut XdrReader, natoms: usize) -> Result<Vec<f32>, Str
             .ok_or_else(|| format!("invalid XTC coordinate range {}..{}", minint[i], maxint[i]))?;
     }
 
-    // Determine encoding mode
-    let mut bitsizeint = [0u32; 3];
-    let bitsize = if (sizeint[0] | sizeint[1] | sizeint[2]) > 0x00ff_ffff {
-        bitsizeint[0] = sizeofint(sizeint[0]);
-        bitsizeint[1] = sizeofint(sizeint[1]);
-        bitsizeint[2] = sizeofint(sizeint[2]);
-        0
-    } else {
-        sizeofints(3, &sizeint)
-    };
-
     let smallidx_raw = xdr.read_i32()?;
-    let mut smallidx = usize::try_from(smallidx_raw)
+    let smallidx = usize::try_from(smallidx_raw)
         .ok()
         .filter(|i| (FIRSTIDX..=LASTIDX).contains(i))
         .ok_or_else(|| format!("invalid XTC smallidx {smallidx_raw}"))?;
-    let tmp_idx = if smallidx > 0 { smallidx - 1 } else { 0 };
-    let tmp_idx = if FIRSTIDX > tmp_idx {
-        FIRSTIDX
-    } else {
-        tmp_idx
-    };
-    let mut smaller = MAGICINTS[tmp_idx] / 2;
-    let mut smallnum = MAGICINTS[smallidx] / 2;
-    let mut sizesmall = [MAGICINTS[smallidx]; 3];
 
     // Read compressed bitstream
     let nbytes = xdr.read_u32()? as usize;
-    let bitstream_data = xdr.read_opaque(nbytes)?;
+    let data = xdr.read_opaque(nbytes)?;
 
     // `natoms` comes from the frame header, so check it against the bitstream
     // before sizing buffers from it. Every atom costs at least two bits: an
@@ -337,117 +316,89 @@ fn decompress_coords(xdr: &mut XdrReader, natoms: usize) -> Result<Vec<f32>, Str
         ));
     }
 
-    let mut bits = BitReader::new(bitstream_data);
+    let mut output = vec![0f32; size3];
+    let atoms = output.as_chunks_mut().0;
+    // A large coordinate is packed, unless one of its ranges is too large.
+    if sizeint.iter().all(|&size| size <= 0x00ff_ffff) {
+        let count: u128 = sizeint.iter().map(|&size| size as u128).product();
+        let n = u128::BITS - count.leading_zeros();
+        decode_atoms(data, smallidx, inv_precision, atoms, move |bits| {
+            add(bits.read_triple(n, sizeint[1], sizeint[2], 0), minint, 0)
+        })?;
+    } else {
+        let widths = sizeint.map(|size| u32::BITS - size.leading_zeros());
+        decode_atoms(data, smallidx, inv_precision, atoms, move |bits| {
+            add(widths.map(|n| bits.read(n) as i32), minint, 0)
+        })?;
+    }
+    Ok(output)
+}
 
-    // Decompress.
-    // The run-length inner loop can advance `i` past natoms (up to +10 atoms).
-    // The C reference allocates a much larger buffer; we add padding here.
-    let mut coords = vec![0i32; size3 + 36];
-    let mut output = Vec::with_capacity(size3);
-    let mut prevcoord = [0i32; 3];
+/// Decode the atoms of a compressed frame into `atoms`. They come in groups of a
+/// large (absolute) coordinate, which `read_large` reads, and a run of small
+/// ones, each stored as its distance from the one before it.
+fn decode_atoms(
+    data: &[u8],
+    mut smallidx: usize,
+    inv_precision: f32,
+    atoms: &mut [[f32; 3]],
+    read_large: impl Fn(&mut BitReader) -> [i32; 3],
+) -> Result<(), String> {
+    let mut bits = BitReader { data, pos: 0 };
+    let natoms = atoms.len();
+    let mut slots = atoms.iter_mut();
+    // A run can go past the last atom; those it has too many are dropped.
+    let mut push = |[x, y, z]: [i32; 3]| {
+        if let Some(slot) = slots.next() {
+            *slot = [
+                x as f32 * inv_precision * 10.0,
+                y as f32 * inv_precision * 10.0,
+                z as f32 * inv_precision * 10.0,
+            ];
+        }
+    };
 
-    // `run` and `is_smaller` persist across iterations of the outer loop,
-    // matching the C xdrfile reference. When flag=0 the decoder reuses the
-    // previous run length to read delta coordinates from the bitstream.
-    let mut run: usize = 0;
-    let mut is_smaller: i32;
-
-    let mut i: usize = 0;
+    let mut run = 0;
+    let mut i = 0;
     while i < natoms {
-        // Read large (absolute) coordinate
-        let this = i * 3;
-        if bitsize == 0 {
-            coords[this] = bits.decode_bits(bitsizeint[0]) as i32;
-            coords[this + 1] = bits.decode_bits(bitsizeint[1]) as i32;
-            coords[this + 2] = bits.decode_bits(bitsizeint[2]) as i32;
+        let large = read_large(&mut bits);
+
+        // One bit tells whether five more follow, with the length of the run
+        // and the step of `smallidx`. Without them the last length applies.
+        let mut step = 0;
+        if bits.read(1) == 1 {
+            let value = bits.read(5) as usize;
+            run = value / 3;
+            step = (value % 3) as isize - 1;
+        }
+
+        if run == 0 {
+            push(large);
         } else {
-            let decoded = bits.decode_ints(3, bitsize, &sizeint);
-            coords[this] = decoded[0];
-            coords[this + 1] = decoded[1];
-            coords[this + 2] = decoded[2];
-        }
-
-        i += 1;
-        coords[this] += minint[0];
-        coords[this + 1] += minint[1];
-        coords[this + 2] += minint[2];
-
-        prevcoord[0] = coords[this];
-        prevcoord[1] = coords[this + 1];
-        prevcoord[2] = coords[this + 2];
-
-        // Read run-length flag
-        let flag = bits.decode_bits(1);
-        is_smaller = 0;
-        if flag == 1 {
-            let run_val = bits.decode_bits(5) as i32;
-            is_smaller = run_val % 3;
-            run = (run_val - is_smaller) as usize;
-            is_smaller -= 1;
-        }
-
-        // Decode run of small (delta) coordinates
-        if run > 0 {
-            for k in (0..run).step_by(3) {
-                let ri = i * 3;
-                let decoded = bits.decode_ints(3, smallidx as u32, &sizesmall);
-                coords[ri] = decoded[0];
-                coords[ri + 1] = decoded[1];
-                coords[ri + 2] = decoded[2];
-                i += 1;
-
-                coords[ri] += prevcoord[0] - smallnum as i32;
-                coords[ri + 1] += prevcoord[1] - smallnum as i32;
-                coords[ri + 2] += prevcoord[2] - smallnum as i32;
-
+            let size = MAGICINTS[smallidx];
+            let half = (size / 2) as i32;
+            let reciprocal = RECIPROCALS.get(smallidx).copied().unwrap_or(0);
+            let mut previous = large;
+            for k in 0..run {
+                let delta = bits.read_triple(smallidx as u32, size, size, reciprocal);
+                previous = add(previous, delta, half);
+                push(previous);
+                // The first two atoms of a group are stored in reverse order.
                 if k == 0 {
-                    // Swap first run coord with the large coord
-                    std::mem::swap(&mut coords[ri], &mut prevcoord[0]);
-                    std::mem::swap(&mut coords[ri + 1], &mut prevcoord[1]);
-                    std::mem::swap(&mut coords[ri + 2], &mut prevcoord[2]);
-
-                    output.push(prevcoord[0] as f32 * inv_precision);
-                    output.push(prevcoord[1] as f32 * inv_precision);
-                    output.push(prevcoord[2] as f32 * inv_precision);
-                } else {
-                    prevcoord[0] = coords[ri];
-                    prevcoord[1] = coords[ri + 1];
-                    prevcoord[2] = coords[ri + 2];
+                    push(large);
                 }
-                output.push(coords[ri] as f32 * inv_precision);
-                output.push(coords[ri + 1] as f32 * inv_precision);
-                output.push(coords[ri + 2] as f32 * inv_precision);
             }
-        } else {
-            output.push(coords[this] as f32 * inv_precision);
-            output.push(coords[this + 1] as f32 * inv_precision);
-            output.push(coords[this + 2] as f32 * inv_precision);
         }
+        i += 1 + run;
 
-        // Adjust smallidx; a step out of the table is a corrupt bitstream (the
-        // C reference rejects the zero magic integer below FIRSTIDX too).
+        // A step out of the table is a corrupt bitstream (the C reference
+        // rejects the zero magic integer below FIRSTIDX too).
         smallidx = smallidx
-            .checked_add_signed(is_smaller as isize)
+            .checked_add_signed(step)
             .filter(|i| (FIRSTIDX..=LASTIDX).contains(i))
             .ok_or("invalid sizesmall in xdr3dfcoord")?;
-        if is_smaller < 0 {
-            smallnum = smaller;
-            if smallidx > FIRSTIDX {
-                smaller = MAGICINTS[smallidx - 1] / 2;
-            } else {
-                smaller = 0;
-            }
-        } else if is_smaller > 0 {
-            smaller = smallnum;
-            smallnum = MAGICINTS[smallidx] / 2;
-        }
-        sizesmall = [MAGICINTS[smallidx]; 3];
     }
-
-    // Truncate output to exactly natoms*3 (run-length can overshoot)
-    output.truncate(size3);
-
-    Ok(nm_to_angstrom(output))
+    Ok(())
 }
 
 // ---------- Frame header + index scan (shared by eager and lazy paths) ----------
@@ -542,9 +493,10 @@ pub struct XtcIndex {
 /// Builds an [`XtcIndex`] from consecutive windows of a file instead of the
 /// whole of it, so a host can index a file it never loads into memory: hand
 /// [`scan`](Self::scan) the file's bytes from [`next_offset`](Self::next_offset)
-/// on, again and again, until that offset reaches the end of the file. A
-/// window needs only [`FRAME_PEEK_BYTES`] of each frame; the compressed
-/// coordinates past them are skipped without being read.
+/// on ([`window_len`](Self::window_len) of them), again and again, until that
+/// offset reaches the end of the file. A window needs only
+/// [`FRAME_PEEK_BYTES`] of each frame; the compressed coordinates past them
+/// are skipped without being read.
 #[derive(Default)]
 pub struct XtcIndexBuilder {
     n_atoms: usize,
@@ -565,6 +517,16 @@ impl XtcIndexBuilder {
     /// File offset of the next frame header, where the next window starts.
     pub fn next_offset(&self) -> u64 {
         self.next
+    }
+
+    /// How many bytes to read for the next window. Going from header to header
+    /// is faster than reading large frames whole, while of small ones many are
+    /// read faster at once than one by one.
+    pub fn window_len(&self) -> u32 {
+        match self.offsets.last() {
+            Some(last) if self.next - last < 256 * 1024 => 4 * 1024 * 1024,
+            _ => 4 * 1024,
+        }
     }
 
     /// Index every frame whose header lies in `window` (the file's bytes from
@@ -670,7 +632,7 @@ pub fn decode_frame_at(data: &[u8], offset: usize, natoms: usize) -> Result<Vec<
 /// Parse an XTC binary trajectory and return all frames.
 pub fn parse_xtc(data: &[u8]) -> Result<XtcData, String> {
     let mut xdr = XdrReader::new(data);
-    // Frame-major flat coordinates (frame count unknown up front → amortized growth).
+    // Frame-major flat coordinates.
     let mut frame_positions_flat: Vec<f32> = Vec::new();
     let mut n_frames: usize = 0;
     let mut n_atoms: usize = 0;
@@ -710,6 +672,15 @@ pub fn parse_xtc(data: &[u8]) -> Result<XtcData, String> {
 
         // Decompress coordinate data straight into the flat buffer.
         let positions = decompress_coords(&mut xdr, n_atoms)?;
+        if n_frames == 0 {
+            // Room for all frames at once, as a buffer that grows is copied and
+            // takes up to twice the memory. When the headers do not add up,
+            // this loop reports what is wrong.
+            if let Ok(index) = build_index(data) {
+                let size = positions.len().saturating_mul(index.n_frames);
+                let _ = frame_positions_flat.try_reserve_exact(size);
+            }
+        }
         frame_positions_flat.extend_from_slice(&positions);
         n_frames += 1;
     }
@@ -811,6 +782,37 @@ mod tests {
             "/../../tests/fixtures/1crn_vibration.xtc"
         ))
         .expect("read XTC")
+    }
+
+    /// The windows a host reads to index `data`: their starts and lengths.
+    fn windows_read(data: &[u8]) -> Vec<(usize, usize)> {
+        let mut builder = XtcIndexBuilder::new();
+        let mut windows = Vec::new();
+        while (builder.next_offset() as usize) < data.len() {
+            let start = builder.next_offset() as usize;
+            let end = (start + builder.window_len() as usize).min(data.len());
+            windows.push((start, end - start));
+            builder.scan(&data[start..end], end == data.len()).unwrap();
+        }
+        let index = builder.finish(data.len() as u64).unwrap();
+        assert_eq!(index.offsets, build_index(data).unwrap().offsets);
+        windows
+    }
+
+    #[test]
+    fn the_index_scan_skips_large_frames_and_reads_small_ones_together() {
+        let large = compressed_frame(10, 9, &[0; 300_000]);
+        let starts = [0, large.len(), 2 * large.len()];
+        assert_eq!(
+            windows_read(&large.repeat(3)),
+            starts.map(|start| (start, 4096))
+        );
+        let small = compressed_frame(10, 9, &[0; 6000]);
+        let rest = 499 * small.len();
+        assert_eq!(
+            windows_read(&small.repeat(500)),
+            [(0, 4096), (small.len(), rest)]
+        );
     }
 
     /// Index `data` the way a host reading a file in `window`-byte pieces does.
@@ -1045,6 +1047,18 @@ mod tests {
     /// integer 0 (one bit per large coordinate), then `smallidx` and the
     /// bitstream `bits`.
     fn compressed_frame(natoms: i32, smallidx: i32, bits: &[u8]) -> Vec<u8> {
+        ranged_frame(natoms, 1000.0, [[0, 0]; 3], smallidx, bits)
+    }
+
+    /// One compressed frame whose integers lie in `ranges` (first and last of
+    /// each dimension).
+    fn ranged_frame(
+        natoms: i32,
+        precision: f32,
+        ranges: [[i32; 2]; 3],
+        smallidx: i32,
+        bits: &[u8],
+    ) -> Vec<u8> {
         let mut d = Vec::new();
         d.extend_from_slice(&XTC_MAGIC.to_be_bytes());
         d.extend_from_slice(&natoms.to_be_bytes());
@@ -1052,8 +1066,12 @@ mod tests {
         d.extend_from_slice(&0f32.to_be_bytes()); // time
         d.extend_from_slice(&[0u8; 36]); // box
         d.extend_from_slice(&natoms.to_be_bytes()); // lsize
-        d.extend_from_slice(&1000f32.to_be_bytes()); // precision
-        d.extend_from_slice(&[0u8; 24]); // minint = maxint = 0
+        d.extend_from_slice(&precision.to_be_bytes());
+        for end in 0..2 {
+            for range in ranges {
+                d.extend_from_slice(&range[end].to_be_bytes()); // minint, then maxint
+            }
+        }
         d.extend_from_slice(&smallidx.to_be_bytes());
         d.extend_from_slice(&(bits.len() as u32).to_be_bytes());
         d.extend_from_slice(bits);
@@ -1146,5 +1164,338 @@ mod tests {
         huge[88..92].copy_from_slice(&0xFFFF_FFFEu32.to_be_bytes());
         assert!(parse_xtc(&huge).is_err());
         assert!(build_index(&huge).is_err());
+    }
+
+    /// The decoder as the C reference spells it out, one byte and one division
+    /// at a time. `decompress_coords` must match it bit for bit.
+    mod reference {
+        use super::super::{XdrReader, FIRSTIDX, LASTIDX, MAGICINTS};
+
+        struct BitReader<'a> {
+            buf: &'a [u8],
+            cnt: usize,
+            lastbits: u32,
+            lastbyte: u32,
+        }
+
+        impl BitReader<'_> {
+            fn read_byte(&mut self) -> u32 {
+                self.cnt += 1;
+                self.buf.get(self.cnt - 1).map_or(0, |&b| b as u32)
+            }
+
+            fn decode_bits(&mut self, mut num_of_bits: u32) -> u32 {
+                let mask = (1u32 << num_of_bits) - 1;
+                let mut num: u32 = 0;
+                while num_of_bits >= 8 {
+                    self.lastbyte = (self.lastbyte << 8) | self.read_byte();
+                    num |= (self.lastbyte >> self.lastbits) << (num_of_bits - 8);
+                    num_of_bits -= 8;
+                }
+                if num_of_bits > 0 {
+                    if self.lastbits < num_of_bits {
+                        self.lastbits += 8;
+                        self.lastbyte = (self.lastbyte << 8) | self.read_byte();
+                    }
+                    self.lastbits -= num_of_bits;
+                    num |= (self.lastbyte >> self.lastbits) & ((1u32 << num_of_bits) - 1);
+                }
+                num & mask
+            }
+
+            fn decode_ints(&mut self, num_of_bits: u32, sizes: &[u32; 3]) -> [i32; 3] {
+                let mut bytes = [0u32; 32];
+                let mut num_of_bytes = 0;
+                let mut remaining_bits = num_of_bits;
+                while remaining_bits > 8 {
+                    bytes[num_of_bytes] = self.decode_bits(8);
+                    num_of_bytes += 1;
+                    remaining_bits -= 8;
+                }
+                if remaining_bits > 0 {
+                    bytes[num_of_bytes] = self.decode_bits(remaining_bits);
+                    num_of_bytes += 1;
+                }
+                let mut nums = [0i32; 3];
+                for i in (1..3).rev() {
+                    let mut num: u32 = 0;
+                    for j in (0..num_of_bytes).rev() {
+                        num = (num << 8) | bytes[j];
+                        let p = num / sizes[i];
+                        bytes[j] = p;
+                        num -= p * sizes[i];
+                    }
+                    nums[i] = num as i32;
+                }
+                nums[0] = (bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) | (bytes[3] << 24)) as i32;
+                nums
+            }
+        }
+
+        fn sizeofint(size: u32) -> u32 {
+            let mut num: u32 = 1;
+            let mut bits: u32 = 0;
+            while size >= num && bits < 32 {
+                bits += 1;
+                num <<= 1;
+            }
+            bits
+        }
+
+        fn sizeofints(sizes: &[u32; 3]) -> u32 {
+            let mut bytes = [0u32; 32];
+            let mut num_of_bytes: usize = 1;
+            bytes[0] = 1;
+            for &size in sizes {
+                let mut tmp: u64 = 0;
+                for byte in bytes.iter_mut().take(num_of_bytes) {
+                    tmp += *byte as u64 * size as u64;
+                    *byte = (tmp & 0xff) as u32;
+                    tmp >>= 8;
+                }
+                while tmp != 0 {
+                    bytes[num_of_bytes] = (tmp & 0xff) as u32;
+                    num_of_bytes += 1;
+                    tmp >>= 8;
+                }
+            }
+            let mut num: u32 = 1;
+            let mut num_of_bits: u32 = 0;
+            let last = num_of_bytes - 1;
+            while bytes[last] >= num {
+                num_of_bits += 1;
+                num *= 2;
+            }
+            num_of_bits + last as u32 * 8
+        }
+
+        fn add(a: [i32; 3], b: [i32; 3]) -> [i32; 3] {
+            std::array::from_fn(|k| a[k].wrapping_add(b[k]))
+        }
+
+        pub fn decompress_coords(xdr: &mut XdrReader, natoms: usize) -> Result<Vec<f32>, String> {
+            let lsize = xdr.read_i32()? as usize;
+            if lsize != natoms {
+                return Err(format!("coord block size {lsize} != natoms {natoms}"));
+            }
+            if natoms <= 9 {
+                return (0..natoms * 3)
+                    .map(|_| Ok(xdr.read_f32()? * 10.0))
+                    .collect();
+            }
+            let precision = xdr.read_f32()?;
+            if precision == 0.0 {
+                return Err("zero precision in XTC".into());
+            }
+            let inv_precision = 1.0f32 / precision;
+            let mut minint = [0i32; 3];
+            let mut maxint = [0i32; 3];
+            for v in minint.iter_mut().chain(&mut maxint) {
+                *v = xdr.read_i32()?;
+            }
+            let mut sizeint = [0u32; 3];
+            for i in 0..3 {
+                let size = maxint[i] as i64 - minint[i] as i64 + 1;
+                if !(1..=i32::MAX as i64).contains(&size) {
+                    return Err(format!(
+                        "invalid XTC coordinate range {}..{}",
+                        minint[i], maxint[i]
+                    ));
+                }
+                sizeint[i] = size as u32;
+            }
+            let bitsizeint = sizeint.map(sizeofint);
+            let bitsize = if (sizeint[0] | sizeint[1] | sizeint[2]) > 0x00ff_ffff {
+                0
+            } else {
+                sizeofints(&sizeint)
+            };
+            let smallidx_raw = xdr.read_i32()?;
+            if !(FIRSTIDX as i32..=LASTIDX as i32).contains(&smallidx_raw) {
+                return Err(format!("invalid XTC smallidx {smallidx_raw}"));
+            }
+            let mut smallidx = smallidx_raw as usize;
+            let nbytes = xdr.read_u32()? as usize;
+            let buf = xdr.read_opaque(nbytes)?;
+            if natoms > nbytes * 4 + 16 {
+                return Err(format!(
+                    "XTC frame claims {natoms} atoms but its {nbytes}-byte bitstream cannot hold them"
+                ));
+            }
+
+            let mut bits = BitReader {
+                buf,
+                cnt: 0,
+                lastbits: 0,
+                lastbyte: 0,
+            };
+            let mut atoms: Vec<[i32; 3]> = Vec::new();
+            let mut run = 0;
+            let mut i = 0;
+            while i < natoms {
+                let large = if bitsize == 0 {
+                    bitsizeint.map(|n| bits.decode_bits(n) as i32)
+                } else {
+                    bits.decode_ints(bitsize, &sizeint)
+                };
+                let large = add(large, minint);
+                i += 1;
+                let mut is_smaller = 0;
+                if bits.decode_bits(1) == 1 {
+                    let run_val = bits.decode_bits(5) as i32;
+                    is_smaller = run_val % 3 - 1;
+                    run = run_val / 3;
+                }
+                let smallnum = (MAGICINTS[smallidx] / 2) as i32;
+                let mut prevcoord = large;
+                for k in 0..run {
+                    let small = bits.decode_ints(smallidx as u32, &[MAGICINTS[smallidx]; 3]);
+                    prevcoord = add(add(small, prevcoord), [-smallnum; 3]);
+                    i += 1;
+                    atoms.push(prevcoord);
+                    if k == 0 {
+                        atoms.push(large);
+                    }
+                }
+                if run == 0 {
+                    atoms.push(large);
+                }
+                smallidx = (smallidx as i32 + is_smaller) as usize;
+                if !(FIRSTIDX..=LASTIDX).contains(&smallidx) {
+                    return Err("invalid sizesmall in xdr3dfcoord".into());
+                }
+            }
+            atoms.truncate(natoms);
+            let in_nm = atoms.iter().flatten().map(|&c| c as f32 * inv_precision);
+            Ok(in_nm.map(|c| c * 10.0).collect())
+        }
+    }
+
+    /// Decode `frame` with both decoders and compare every bit, or the error.
+    /// Returns whether it decoded.
+    fn matches_reference(frame: &[u8], what: &str) -> bool {
+        let mut xdr = XdrReader::new(frame);
+        let natoms = match read_frame_header(&mut xdr) {
+            Ok(Some(header)) => header.natoms,
+            _ => return false,
+        };
+        let block = xdr.pos;
+        let expected = reference::decompress_coords(&mut xdr, natoms);
+        let end = xdr.pos;
+        xdr.seek(block);
+        let result = decompress_coords(&mut xdr, natoms);
+        assert_eq!(xdr.pos, end, "{what}");
+        let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        let decoded = expected.is_ok();
+        assert_eq!(result.map(bits), expected.map(bits), "{what}");
+        decoded
+    }
+
+    /// A small deterministic random number generator (xorshift).
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            (self.next() >> 16) % n
+        }
+
+        fn bytes(&mut self, n: usize) -> Vec<u8> {
+            (0..n).map(|_| self.below(256) as u8).collect()
+        }
+    }
+
+    #[test]
+    fn fixtures_decode_like_the_reference() {
+        for name in ["1crn_vibration.xtc", "caffeine_water_vibration.xtc"] {
+            let path = format!("{}/../../tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+            let data = std::fs::read(path).expect("read XTC");
+            for &offset in &build_index(&data).expect("index").offsets {
+                let what = format!("{name} at {offset}");
+                assert!(matches_reference(&data[offset as usize..], &what));
+            }
+        }
+        assert!(matches_reference(&tiny_xtc(9, 1), "nine atoms"));
+    }
+
+    #[test]
+    fn any_bitstream_decodes_like_the_reference() {
+        let mut random = Random(1);
+        // Sizes of coordinate ranges: packed into a few bits up to 72, or too
+        // large to pack in one, two or all dimensions.
+        let sizes: [[u64; 3]; 9] = [
+            [1, 1, 1],
+            [7, 1, 300],
+            [1 << 13, 1 << 13, 1 << 13],
+            [60_000, 1, 1 << 20],
+            [3_000_000, 2_500_000, 2_700_000],
+            [0xff_ffff, 0xff_ffff, 0xff_ffff],
+            [1 << 24, 5, 1],
+            [1, i32::MAX as u64, 1 << 25],
+            [i32::MAX as u64; 3],
+        ];
+        let precisions = [1000.0, 1e6, -0.5, 1e-30, 1e30, f32::INFINITY, f32::NAN];
+        let mut decoded = 0;
+        for smallidx in FIRSTIDX..=LASTIDX {
+            for size in sizes {
+                for _ in 0..8 {
+                    let ranges = size.map(|size| {
+                        let last = 1 + random.below(size);
+                        let first = i32::MIN as i64 + random.below((1 << 32) - last) as i64;
+                        [first as i32, (first + last as i64 - 1) as i32]
+                    });
+                    let precision = precisions[random.below(7) as usize];
+                    let natoms = 10 + random.below(40);
+                    // Often too few bytes for the atoms: the rest reads as zeros.
+                    let length = natoms / 4 + random.below(natoms * 12);
+                    let bits = random.bytes(length as usize);
+                    let frame =
+                        ranged_frame(natoms as i32, precision, ranges, smallidx as i32, &bits);
+                    let what = format!("smallidx {smallidx}, ranges {ranges:?}, {length} bytes");
+                    decoded += matches_reference(&frame, &what) as usize;
+                }
+            }
+        }
+        // Only a run of steps beyond an end of the table is an error.
+        assert!(decoded > 4000, "{decoded}");
+    }
+
+    #[test]
+    fn damaged_frames_decode_like_the_reference() {
+        let data = demo_xtc();
+        let frame = &data[..build_index(&data).expect("index").offsets[1] as usize];
+        let mut random = Random(2);
+        let mut decoded = 0;
+        for round in 0..2000 {
+            let mut damaged = frame.to_vec();
+            // Half of the rounds also hit the coordinate block's own header.
+            let from = if round % 2 == 0 { 52 } else { FRAME_PEEK_BYTES };
+            for _ in 0..1 + random.below(4) {
+                let at = from + random.below((frame.len() - from) as u64) as usize;
+                damaged[at] = random.below(256) as u8;
+            }
+            let end = FRAME_PEEK_BYTES + random.below(frame.len() as u64) as usize;
+            damaged.truncate(if round % 8 == 0 { end } else { frame.len() });
+            decoded += matches_reference(&damaged, &format!("round {round}")) as usize;
+        }
+        assert!((500..1990).contains(&decoded), "{decoded}");
+    }
+
+    #[test]
+    fn an_eager_parse_allocates_its_positions_once() {
+        let data = demo_xtc();
+        let positions = parse_xtc(&data).expect("parse").frame_positions_flat;
+        assert_eq!(positions.len(), 100 * 327 * 3);
+        assert_eq!(positions.capacity(), positions.len());
+        // Headers that do not add up leave the error to the frame that has it.
+        let cut = &data[..data.len() - 8];
+        let err = parse_xtc(cut).err().expect("cut short");
+        assert!(err.contains("reading opaque"), "{err}");
     }
 }

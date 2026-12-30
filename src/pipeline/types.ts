@@ -6,6 +6,7 @@
 
 import type { Snapshot, Frame, TrajectoryMeta, BondSource, VectorFrame } from "../types";
 import type { BondRadiusSet } from "../parsers/inferBondsJS";
+import type { BondSearch } from "./distanceBonds";
 
 // ─── Pipeline Data Types ──────────────────────────────────────────────
 
@@ -254,6 +255,34 @@ export interface FrameProvider {
   readonly meta: TrajectoryMeta;
   /** Bytes of frame data the provider keeps in memory (for the performance HUD). */
   heldBytes?(): number;
+  /**
+   * Call `listener` with every frame that becomes available after `getFrame`
+   * answered `null` for it. Returns the unsubscribe function. The player that
+   * shows this provider listens, so whoever creates one has nothing to wire
+   * up. The frame is as the source decoded it: a provider wrapped around the
+   * source passes it on unmapped, and `getFrame` gives the mapped one.
+   */
+  onFrameReady?(listener: (frame: Frame) => void): () => void;
+  /**
+   * Whether frame `index`, for which `getFrame` answered `null`, is on its way,
+   * so that a player should wait for it. False once it has failed or its source
+   * has stopped answering: playback then goes on without it.
+   */
+  pending?(index: number): boolean;
+  /**
+   * Tell the provider which frames the player loops over (`start` to `end`,
+   * inclusive), so that one that fetches frames ahead of the playhead knows
+   * where playback wraps.
+   */
+  setLoopRange?(start: number, end: number): void;
+  /**
+   * Tell the provider how the viewer searches the bonds of a frame (null while
+   * they do not depend on the frame), so that one that gets its frames off the
+   * main thread has them searched there too (see `rememberBonds`). A provider
+   * that changes another's frames passes null on: the other one would search the
+   * positions before the change, for nothing.
+   */
+  setBondSearch?(search: BondSearch | null): void;
 }
 
 /** Bytes of the arrays a frame carries. */
@@ -263,7 +292,8 @@ export function frameBytes(frame: Frame): number {
     (frame.elements?.byteLength ?? 0) +
     (frame.bonds?.byteLength ?? 0) +
     (frame.box?.byteLength ?? 0) +
-    (frame.boxOrigin?.byteLength ?? 0)
+    (frame.boxOrigin?.byteLength ?? 0) +
+    (frame.vectors?.byteLength ?? 0)
   );
 }
 
@@ -315,7 +345,6 @@ export interface TrajectoryData {
 export interface VectorData {
   type: "vector";
   frames: VectorFrame[];
-  nAtoms: number;
   scale: number;
 }
 

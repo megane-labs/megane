@@ -67,6 +67,7 @@ interface MockModel {
   set: ReturnType<typeof vi.fn>;
   save_changes: ReturnType<typeof vi.fn>;
   on: ReturnType<typeof vi.fn>;
+  off: ReturnType<typeof vi.fn>;
   // expose the registered change-event callbacks for tests to invoke
   listeners: Map<string, () => void>;
   // mutable backing store for get()
@@ -87,6 +88,7 @@ function makeMockModel(initial: Record<string, unknown> = {}): MockModel {
     on: vi.fn((event: string, cb: () => void) => {
       listeners.set(event, cb);
     }),
+    off: vi.fn(),
   };
 }
 
@@ -144,12 +146,13 @@ describe("widget.ts — render", () => {
     const expected = [
       "change:_snapshot_data",
       "change:_frame_data",
-      "change:_trajectory_data",
+      "change:_trajectory_epoch",
       "change:frame_index",
       "change:total_frames",
       "change:selected_atoms",
       "change:_node_snapshots_data",
       "change:_pipeline_json",
+      "msg:custom",
     ];
     for (const ev of expected) {
       expect(model.listeners.has(ev), `listener ${ev}`).toBe(true);
@@ -357,8 +360,9 @@ describe("widget.ts — embedded trajectory", () => {
     widgetEntry.render({ model: model as never, el: makeContainer() });
     expect(lastFrame()).toBeNull();
 
+    model.state._trajectory_epoch = 1;
     model.state._trajectory_data = embedded();
-    model.listeners.get("change:_trajectory_data")?.();
+    model.listeners.get("change:_trajectory_epoch")?.();
     expect(lastFrame()?.frameId).toBe(2);
   });
 

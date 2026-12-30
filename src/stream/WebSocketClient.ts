@@ -68,11 +68,11 @@ export class WebSocketClient {
     this.reconnectDelay = Math.min(this.reconnectDelay * 2, MAX_RECONNECT_DELAY);
   }
 
-  /** Send a JSON command to the server. */
-  send(data: Record<string, unknown>): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(data));
-    }
+  /** Send a JSON command to the server. False when there is no open connection to send it on. */
+  send(data: Record<string, unknown>): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    this.ws.send(JSON.stringify(data));
+    return true;
   }
 
   disconnect(): void {

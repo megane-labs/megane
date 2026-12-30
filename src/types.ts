@@ -61,7 +61,8 @@ export type VectorSource = "none" | "file" | "demo";
 /** Per-frame vector data. */
 export interface VectorFrame {
   frame: number;
-  vectors: Float32Array; // length = nAtoms * 3
+  /** Length nAtoms * 3, or 0 while a streamed frame is not decoded. */
+  vectors: Float32Array;
 }
 
 /**
@@ -114,6 +115,9 @@ export interface Frame {
   /** Per-frame box origin (length 3). Set only when the cell varies; otherwise
    *  the renderer reuses the base snapshot's `boxOrigin`. */
   boxOrigin?: Float32Array | null;
+  /** The file's vector channels for this frame, one after the other (length
+   *  nAtoms*3 each). Set only on frames decoded on demand (LazyFrameProvider). */
+  vectors?: Float32Array;
 }
 
 /** Trajectory metadata. */

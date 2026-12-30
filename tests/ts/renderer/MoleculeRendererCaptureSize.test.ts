@@ -63,7 +63,7 @@ describe("MoleculeRenderer.resizeForCapture", () => {
     expect(size.toArray()).toEqual([1920, 1080]);
     setSize.mockClear();
 
-    // What the live rAF loop does while captureGif / captureVideo await nextPaint().
+    // What the live rAF loop does while captureGif / captureVideo wait for a frame.
     internals.animate(0);
     internals.animate(16);
     expect(setSize).not.toHaveBeenCalled();

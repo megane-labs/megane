@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  computeFrameDistanceBonds,
-  distanceBondCriterion,
-  executeAddBond,
-} from "@/pipeline/executors/addBond";
+import { computeFrameDistanceBonds, executeAddBond } from "@/pipeline/executors/addBond";
 import type { BondData, ParticleData } from "@/pipeline/types";
 import type { Snapshot } from "@/types";
 
@@ -158,26 +154,8 @@ describe("executeAddBond — distance source", () => {
   });
 });
 
-describe("distanceBondCriterion", () => {
-  it("resolves the scale and options of each radius set", () => {
-    expect(distanceBondCriterion({})).toEqual({
-      scale: 1.3,
-      options: { radiusSet: "covalent", radii: undefined, metalMetal: undefined },
-    });
-    expect(
-      distanceBondCriterion({ bondScale: 1.5, bondRadii: { Al: 1 }, metalMetalBonds: true }),
-    ).toEqual({
-      scale: 1.5,
-      options: { radiusSet: "covalent", radii: { Al: 1 }, metalMetal: true },
-    });
-    expect(distanceBondCriterion({ bondRadiusSet: "vdw" })).toEqual({
-      scale: 0.6,
-      options: { radiusSet: "vdw", radii: undefined },
-    });
-    expect(distanceBondCriterion({ bondRadiusSet: "vdw", vdwScale: 0.8 }).scale).toBe(0.8);
-  });
-
-  it("drives the per-frame path too", () => {
+describe("computeFrameDistanceBonds", () => {
+  it("bonds by the radius set of the node", () => {
     // Al–C 1.96 Å: bonded covalently, not with the legacy vdW radii.
     const positions = new Float32Array([0, 0, 0, 1.96, 0, 0]);
     const elements = new Uint8Array([13, 6]);

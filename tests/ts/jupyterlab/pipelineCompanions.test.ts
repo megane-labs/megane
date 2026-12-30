@@ -1,3 +1,5 @@
+// @vitest-environment node
+// Node's Response and File read their bytes back; jsdom has no such ones.
 import { describe, it, expect, vi } from "vitest";
 import type { Contents } from "@jupyterlab/services";
 import {
@@ -35,21 +37,12 @@ function fakeContents(
   const getDownloadUrl = vi.fn(async (path: string) => `/files/${path}`);
   const request = vi.fn(async (url: string) => {
     const bytes = raw ? files[url.replace(/^\/files\//, "")] : undefined;
-    return bytes
-      ? { ok: true, arrayBuffer: async () => bytes.slice().buffer }
-      : { ok: false, arrayBuffer: async () => new ArrayBuffer(0) };
+    return bytes ? new Response(bytes.slice()) : new Response(null, { status: 404 });
   });
   return { contents: { get, getDownloadUrl } as unknown as Contents.IManager, get, request };
 }
 
-async function bytesOf(file: File): Promise<Uint8Array> {
-  const buf = await new Promise<ArrayBuffer>((resolve) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as ArrayBuffer);
-    reader.readAsArrayBuffer(file);
-  });
-  return new Uint8Array(buf);
-}
+const bytesOf = async (file: File) => new Uint8Array(await file.arrayBuffer());
 
 describe("path helpers", () => {
   it("dirname / basename split on the last slash", () => {
@@ -165,24 +158,60 @@ describe("fetchCompanion", () => {
 });
 
 describe("fetchPipelineCompanions", () => {
-  it("fetches every companion and drops the unreadable ones", async () => {
+  const pipeline = {
+    nodes: [
+      { id: "g", type: "load_volumetric", fileName: "missing.cube" },
+      { id: "s", type: "load_structure", fileName: "a.traj" },
+      { id: "ab", type: "add_bond", bondFileName: "sub/f.top" },
+    ],
+  };
+
+  it("names every companion at once, and resolves an unreadable one to null", async () => {
     const { contents, request } = fakeContents({
       "work/a.traj": new Uint8Array([1]),
-      "work/f.top": new Uint8Array([2]),
+      "work/sub/f.top": new Uint8Array([2]),
     });
-    const files = await fetchPipelineCompanions(
-      contents,
-      request,
-      {
-        nodes: [
-          { id: "s", type: "load_structure", fileName: "a.traj" },
-          { id: "g", type: "load_volumetric", fileName: "missing.cube" },
-          { id: "ab", type: "add_bond", bondFileName: "f.top" },
-        ],
-      },
-      "work",
-    );
+    const companions = fetchPipelineCompanions(contents, request, pipeline, "work");
+    expect(companions.map((c) => c.name)).toEqual(["a.traj", "missing.cube", "f.top"]);
+    const files = await Promise.all(companions.map((c) => c.file));
+    expect(files.map((f) => f?.name)).toEqual(["a.traj", undefined, "f.top"]);
+    expect(await bytesOf(files[2]!)).toEqual(new Uint8Array([2]));
     expect(request).toHaveBeenCalledTimes(3);
-    expect(files.map((f) => f.name)).toEqual(["a.traj", "f.top"]);
+  });
+
+  it("requests the structures first, and the others together when those are in", async () => {
+    const { contents, request } = fakeContents({ "work/a.traj": new Uint8Array([1]) });
+    const answers: Array<() => void> = [];
+    const paths: string[] = [];
+    const slow = vi.fn((url: string) => {
+      paths.push(url.replace("/files/work/", ""));
+      return new Promise((resolve) => answers.push(() => resolve(request(url))));
+    });
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+    const companions = fetchPipelineCompanions(contents, slow as never, pipeline, "work");
+    await settle();
+    expect(paths).toEqual(["a.traj"]);
+    answers[0]();
+    await settle();
+    expect(paths).toEqual(["a.traj", "missing.cube", "sub/f.top"]);
+    for (const answer of answers) answer();
+    await Promise.all(companions.map((c) => c.file));
+  });
+
+  it("fetches a file once that a structure node and another one name", async () => {
+    const { contents, request } = fakeContents({ "a.traj": new Uint8Array([1]) });
+    const nodes = [
+      { id: "v", type: "load_vector", fileName: "a.traj" },
+      { id: "s", type: "load_structure", fileName: "a.traj" },
+    ];
+    const companions = fetchPipelineCompanions(contents, request, { nodes }, "");
+    expect(companions.map((c) => c.name)).toEqual(["a.traj"]);
+    expect((await companions[0].file)?.name).toBe("a.traj");
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("has nothing to fetch for a pipeline without nodes", () => {
+    const { contents, request } = fakeContents({});
+    expect(fetchPipelineCompanions(contents, request, {}, "")).toEqual([]);
   });
 });

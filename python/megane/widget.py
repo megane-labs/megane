@@ -28,6 +28,18 @@ ANYWIDGET_FRONTEND_RANGE = ">=0.9.0"
 #: embeds in the widget state (and so in a saved notebook), in bytes.
 EMBED_TRAJECTORY_AUTO_LIMIT = 20 * 1024 * 1024
 
+#: ``type`` of the custom messages that carry trajectory frames. The front end
+#: asks with ``{type, epoch, indices}``. Python answers with ``{type, epoch,
+#: failed}``: one MSG_FRAME message per buffer, and the indices it cannot read.
+FRAMES_MESSAGE = "megane:frames"
+
+#: Most frames the front end may ask for in one message.
+FRAMES_REQUEST_LIMIT = 64
+
+#: An answer holds one frame, and more of them only up to this many bytes, so
+#: that the front end keeps hearing from the kernel over a slow connection.
+FRAMES_ANSWER_BYTES = 1024 * 1024
+
 
 def _encode_embedded_trajectory(traj: Trajectory, limit: int | None) -> bytes | None:
     """Encode every frame of *traj* as one MSG_TRAJECTORY message.
@@ -44,6 +56,14 @@ def _encode_embedded_trajectory(traj: Trajectory, limit: int | None) -> bytes | 
             return None
         frames.append(frame)
     return encode_trajectory(frames)
+
+
+def _encode_frame(trajectories: list[Trajectory], idx: int) -> bytes | None:
+    """Encode frame *idx* of the first trajectory that has it, if any does."""
+    for traj in trajectories:
+        if 0 <= idx < traj.n_frames:
+            return encode_trajectory_frame(traj, idx)
+    return None
 
 
 class MolecularViewer(anywidget.AnyWidget):
@@ -100,6 +120,15 @@ class MolecularViewer(anywidget.AnyWidget):
     frame_index = traitlets.Int(0).tag(sync=True)
     total_frames = traitlets.Int(0).tag(sync=True)
 
+    # Counts the trajectories this viewer has been given. Requests for frames
+    # and their answers name it, so that no frame of a previous trajectory is
+    # ever shown.
+    _trajectory_epoch = traitlets.Int(0).tag(sync=True)
+    # Set by the front end, together with frame_index, to the frame it moves to
+    # and draws from the frames it has asked for (FRAMES_MESSAGE). While both
+    # are equal, _frame_data is not sent; -1 asks for it again.
+    _front_end_frame = traitlets.Int(-1).tag(sync=True)
+
     # External event triggers (Python → JS)
     selected_atoms = traitlets.List(traitlets.Int(), []).tag(sync=True)
 
@@ -148,6 +177,7 @@ class MolecularViewer(anywidget.AnyWidget):
         super().__init__(*args, **kwargs)
         self._event_handlers: dict[str, list[Callable]] = defaultdict(list)
         self._pipeline_ref: Pipeline | None = None
+        self.on_msg(self._on_frames_request)
 
     def load(
         self,
@@ -177,8 +207,6 @@ class MolecularViewer(anywidget.AnyWidget):
                 *pdb_path* is ignored and both structure and trajectory
                 are read from the .traj file.
         """
-        import pathlib
-
         warnings.warn(
             "MolecularViewer.load() is deprecated and will be removed in a future major release. "
             "Use set_pipeline() with a Pipeline instead. "
@@ -186,16 +214,24 @@ class MolecularViewer(anywidget.AnyWidget):
             DeprecationWarning,
             stacklevel=2,
         )
-        self._trajectory_data = b""
+        # One state update, so the front end never pairs the new structure with
+        # the previous one's frame.
+        with self.hold_sync():
+            trajectory = self._load_files(pdb_path, xtc, traj)
+            self._trajectory_epoch += 1
+            self._trajectory = trajectory
+            self._trajectory_data = b""
+            self._start_over()
+
+    def _load_files(self, pdb_path: str, xtc: str | None, traj: str | None) -> Trajectory | None:
+        """Read the files given to :meth:`load`: take the structure over, return the trajectory."""
         if traj is not None:
             from megane.parsers.traj import load_traj
 
             structure, trajectory = load_traj(traj)
             self._structure = structure
             self._snapshot_data = encode_snapshot(structure)
-            self._trajectory = trajectory
-            self.total_frames = trajectory.n_frames
-            return
+            return trajectory
 
         ext = pathlib.Path(pdb_path).suffix.lower()
 
@@ -206,15 +242,12 @@ class MolecularViewer(anywidget.AnyWidget):
             structure, trajectory = load_xyz_trajectory(pdb_path)
             self._structure = structure
             self._snapshot_data = encode_snapshot(structure)
-            if trajectory.n_frames > 1:
-                self._trajectory = trajectory
-                self.total_frames = trajectory.n_frames
             if xtc is not None:
                 raise ValueError(
                     "xtc= cannot be combined with an .xyz structure path; "
                     "use set_pipeline() with LoadTrajectory(xyz=...) instead."
                 )
-            return
+            return trajectory if trajectory.n_frames > 1 else None
 
         # Generic structure dispatch — covers PDB, GRO, MOL, SDF, CIF,
         # LAMMPS .data / .lammps. Falls back to the historic load_pdb
@@ -230,45 +263,94 @@ class MolecularViewer(anywidget.AnyWidget):
         self._structure = structure
         self._snapshot_data = encode_snapshot(structure)
 
-        if xtc is not None:
-            if ext not in (".pdb", ""):
-                raise ValueError(
-                    f"xtc= requires a PDB topology file; got {ext!r}. "
-                    "Use set_pipeline() with LoadTrajectory(xtc=...) for non-PDB topologies."
-                )
-            from megane.parsers.xtc import load_trajectory
+        if xtc is None:
+            return None
+        if ext not in (".pdb", ""):
+            raise ValueError(
+                f"xtc= requires a PDB topology file; got {ext!r}. "
+                "Use set_pipeline() with LoadTrajectory(xtc=...) for non-PDB topologies."
+            )
+        from megane.parsers.xtc import load_trajectory
 
-            self._trajectory = load_trajectory(pdb_path, xtc, n_atoms=structure.n_atoms)
-            self.total_frames = self._trajectory.n_frames
+        return load_trajectory(pdb_path, xtc, n_atoms=structure.n_atoms)
 
     @traitlets.observe("frame_index")
     def _on_frame_change(self, change: dict) -> None:
-        """Send new frame data when frame_index changes."""
+        """Send the new frame, unless the front end draws it by itself."""
         idx = change["new"]
+        if idx != self._front_end_frame:
+            self._send_frame(idx)
+        self._fire_event("frame_change", {"frame_index": idx})
 
+    @traitlets.observe("_front_end_frame")
+    def _on_front_end_frame_change(self, change: dict) -> None:
+        """Send the current frame once the front end asks for ``_frame_data`` again.
+
+        It does so when the playhead has come to rest, so that a notebook saved
+        then holds the frame on screen.
+        """
+        if change["new"] < 0:
+            self._send_frame(self.frame_index)
+
+    def _trajectories(self) -> list[Trajectory]:
+        """Where frames come from: the pipeline's trajectories, then :meth:`load`'s."""
+        trajectories = list(self._pipeline_ref._trajectories.values()) if self._pipeline_ref is not None else []
+        if self._trajectory is not None:
+            trajectories.append(self._trajectory)
+        return trajectories
+
+    def _send_frame(self, idx: int) -> None:
+        """Put frame *idx* into ``_frame_data``, if there is such a frame."""
         # An embedded trajectory is played back by the front end itself.
         if self._trajectory_data:
-            self._fire_event("frame_change", {"frame_index": idx})
             return
+        frame = _encode_frame(self._trajectories(), idx)
+        if frame is not None:
+            self._frame_data = frame
 
-        # Legacy trajectory (from viewer.load())
-        if self._trajectory is not None:
-            if 0 <= idx < self._trajectory.n_frames:
-                self._frame_data = encode_trajectory_frame(self._trajectory, idx)
+    def _start_over(self) -> None:
+        """Go to frame 0 of the trajectory there is now, drawn from the structure itself."""
+        trajectories = self._trajectories()
+        self.total_frames = trajectories[0].n_frames if trajectories else 0
+        self.frame_index = 0
+        self._front_end_frame = -1
+        # Cleared last: going to frame 0 may have filled it.
+        self._frame_data = b""
 
-        # Pipeline trajectory (from set_pipeline())
-        if self._pipeline_ref is not None:
-            for traj in self._pipeline_ref._trajectories.values():
-                if 0 <= idx < traj.n_frames:
-                    self._frame_data = encode_trajectory_frame(traj, idx)
-                    break
-
-        self._fire_event(
-            "frame_change",
-            {
-                "frame_index": idx,
-            },
-        )
+    def _on_frames_request(self, _widget: object, content: object, _buffers: object) -> None:
+        """Answer the front end's request for frames (see :data:`FRAMES_MESSAGE`)."""
+        if not isinstance(content, dict) or content.get("type") != FRAMES_MESSAGE:
+            return
+        # Listed before the epoch is compared: a cell may be replacing them in
+        # another thread, and it counts the epoch up first.
+        trajectories = self._trajectories()
+        epoch, indices = content.get("epoch"), content.get("indices")
+        if (
+            epoch != self._trajectory_epoch
+            or not isinstance(indices, list)
+            or len(indices) > FRAMES_REQUEST_LIMIT
+            or any(type(idx) is not int for idx in indices)
+        ):
+            return
+        frames: list[bytes] = []
+        failed: list[int] = []
+        size = 0
+        for idx in indices:
+            try:
+                frame = _encode_frame(trajectories, idx)
+            except (OSError, ValueError):
+                # Reported when the playhead gets there: the front end leaves
+                # a frame it could not have to _frame_data.
+                frame = None
+            if frame is None:
+                failed.append(idx)
+                continue
+            if frames and size + len(frame) > FRAMES_ANSWER_BYTES:
+                self.send({"type": FRAMES_MESSAGE, "epoch": epoch, "failed": []}, frames)
+                frames, size = [], 0
+            frames.append(frame)
+            size += len(frame)
+        self.send({"type": FRAMES_MESSAGE, "epoch": epoch, "failed": failed}, frames)
 
     @traitlets.observe("_measurement_json")
     def _on_measurement_change(self, change: dict) -> None:
@@ -362,9 +444,9 @@ class MolecularViewer(anywidget.AnyWidget):
     ) -> None:
         """Apply a pipeline to this viewer.
 
-        By default the trajectory stays in the kernel and each frame is sent
-        when it is shown, so playback needs a running kernel. Embedding sends
-        every frame to the front end up front instead: playback then works
+        By default the trajectory stays in the kernel, which sends frames as
+        playback comes to them, so playback needs a running kernel. Embedding
+        sends every frame to the front end up front instead: playback then works
         without a kernel, including in a notebook reopened from its saved
         widget state, at the cost of storing the frames in that state.
 
@@ -412,7 +494,8 @@ class MolecularViewer(anywidget.AnyWidget):
         # be drawn onto a structure with the same atom count, and a stale
         # total_frames would show a timeline for a static structure.
         with self.hold_sync():
-            # Store trajectory refs for lazy loading (_on_frame_change reads it)
+            self._trajectory_epoch += 1
+            # Store trajectory refs for lazy loading (_trajectories reads it)
             self._pipeline_ref = pipeline
             self._trajectory_data = trajectory_data
             if pipeline is None:
@@ -423,15 +506,8 @@ class MolecularViewer(anywidget.AnyWidget):
                 self._node_snapshots_data = dict(pipeline._node_data)
                 # Send pipeline config JSON
                 self._pipeline_json = json.dumps(pipeline.to_dict())
-            # Back to the state of a viewer given this pipeline first: frame 0,
-            # drawn from the pipeline itself (a frame_index change would send
-            # the new trajectory's frame, so _frame_data is cleared after it).
-            self.frame_index = 0
-            self._frame_data = b""
-            if first_traj is not None:
-                self.total_frames = first_traj.n_frames
-            else:
-                self.total_frames = self._trajectory.n_frames if self._trajectory is not None else 0
+            # Back to the state of a viewer given this pipeline first.
+            self._start_over()
 
     def _fire_event(self, event_name: str, data) -> None:
         """Invoke all registered callbacks for an event."""

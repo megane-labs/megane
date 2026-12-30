@@ -5,10 +5,13 @@ function reply(data: unknown) {
   window.dispatchEvent(new MessageEvent("message", { data }));
 }
 
+/** The File a payload stands for, as `createHostFiles` builds it. */
+const open = vi.fn((payload: { filename: string }) => new File([], payload.filename));
+
 describe("createMessageFileSource", () => {
   it("posts a pickFile request and resolves with the host's file", async () => {
     const post = vi.fn();
-    const source = createMessageFileSource(post);
+    const source = createMessageFileSource(post, open);
     expect(source.mode).toBe("native");
     expect(source.label).toBe("Open from remote...");
 
@@ -23,19 +26,15 @@ describe("createMessageFileSource", () => {
     reply(undefined);
     reply({ type: "loadFile" });
     reply({ type: "pickFileResult", id: 99 });
-    reply({
-      type: "pickFileResult",
-      id: 1,
-      filename: "a.pdb",
-      contentBytes: new TextEncoder().encode("ATOM").buffer,
-    });
-    const file = await pending;
-    expect(file?.name).toBe("a.pdb");
-    expect(file?.size).toBe(4);
+    expect(open).not.toHaveBeenCalled();
+    const file = { filename: "a.pdb", fileId: 1, size: 4 };
+    reply({ type: "pickFileResult", id: 1, file });
+    expect((await pending)?.name).toBe("a.pdb");
+    expect(open.mock.calls).toEqual([[file]]);
   });
 
   it("resolves null when the user cancels", async () => {
-    const source = createMessageFileSource(vi.fn(), window, "Pick");
+    const source = createMessageFileSource(vi.fn(), open, window, "Pick");
     expect(source.label).toBe("Pick");
     const pending = source.pick({ kind: "trajectory", extensions: [] });
     reply({ type: "pickFileResult", id: 1 });
@@ -44,7 +43,7 @@ describe("createMessageFileSource", () => {
 
   it("rejects with the host's error", async () => {
     const post = vi.fn();
-    const source = createMessageFileSource(post);
+    const source = createMessageFileSource(post, open);
     const first = source.pick({ kind: "structure", extensions: [] });
     reply({ type: "pickFileResult", id: 1 });
     await first;

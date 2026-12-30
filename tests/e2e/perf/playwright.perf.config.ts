@@ -1,7 +1,8 @@
 /**
- * Playwright config for the host open-latency profiler (host-open.perf.ts).
- * Kept apart from playwright.config.ts so the profiler never runs as part of
- * the E2E suite; see the spec's header for usage.
+ * Playwright config for the profilers of this folder (`*.perf.ts`: opening
+ * files in the hosts, playback in the Jupyter widget and from `megane serve`).
+ * Kept apart from playwright.config.ts so that they never run as part of the
+ * E2E suite; see each spec's header for usage.
  */
 import { defineConfig } from "playwright/test";
 

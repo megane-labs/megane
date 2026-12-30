@@ -7,6 +7,12 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import type {
+  DecodeFrameResult,
+  PackedStructure,
+  TrajectoryFrame0Result,
+} from "@/parsers/parseMessages";
+import { bondSearch, type BondSearch } from "@/pipeline/distanceBonds";
 
 const { wasmMock } = vi.hoisted(() => {
   function mockStructResult(nAtoms: number, nFrames = 0) {
@@ -86,6 +92,12 @@ const { wasmMock } = vi.hoisted(() => {
     parse_netcdf_file: () => mockXtcResult(4, 2),
     parse_lammpstrj_file: () => mockXtcResult(4, 2),
     infer_bonds_distance: () => new Uint32Array(),
+    // One bond, to the next repeat along a when there is a cell.
+    infer_bond_topology: (_p: Float32Array, _e: Uint8Array, _n: number, box?: Float32Array) => ({
+      pairs: () => new Uint32Array([0, 1]),
+      shifts: () => box && new Int32Array([1, 0, 0]),
+      free: () => {},
+    }),
     parse_top_bonds: () => new Uint32Array(),
     parse_top_bonds_with_includes: () => new Uint32Array(),
     parse_psf_bonds: () => new Uint32Array(),
@@ -121,6 +133,8 @@ const { wasmMock } = vi.hoisted(() => {
       timestep_ps = 2;
       has_box = true;
       vector_channel_names = "velocity";
+      varying_types = false;
+      warnings = "";
       constructor(public kind: string) {}
       scan(window: Uint8Array) {
         this.next_offset += window.length;
@@ -150,6 +164,7 @@ const { wasmMock } = vi.hoisted(() => {
       timestep_ps = NaN;
       has_cell = true;
       vector_channel_names = "velocity";
+      warnings = "";
       frame_len = 8;
       frame_start(i: number) {
         return 16 + i * 8;
@@ -217,6 +232,7 @@ const { wasmMock } = vi.hoisted(() => {
     // Windowed indexer over 8-byte "frames" (n_atoms 4).
     XtcIndexer: class {
       next_offset = 0;
+      window_len = 4096;
       n_atoms = 4;
       n_frames = 0;
       timestep_ps = 1;
@@ -319,23 +335,6 @@ describe("parse.worker onmessage", () => {
     for (const post of posts) expect(post.wasmBytes).toBe(0);
   });
 
-  it("parses a .traj's frame 0 from head and tail chunks", async () => {
-    const { handler, posts } = await loadWorker();
-    await handler({
-      data: {
-        id: 8,
-        op: "trajFrame0",
-        wasm: undefined,
-        head: new ArrayBuffer(4),
-        tail: new ArrayBuffer(2),
-        totalSize: 100,
-      },
-    });
-    expect(posts[0]).toMatchObject({ id: 8, ok: true, op: "trajFrame0" });
-    const result = posts[0].result as { snapshot: { nAtoms: number } };
-    expect(result.snapshot.nAtoms).toBe(4);
-  });
-
   it("parses a structure request and posts an ok response", async () => {
     const { handler, posts } = await loadWorker();
     await handler({
@@ -349,12 +348,15 @@ describe("parse.worker onmessage", () => {
 
   it("reads a structure File itself and parses its bytes", async () => {
     const { handler, posts } = await loadWorker();
-    const spy = vi.spyOn(wasmMock, "parse_structure_bytes");
     // jsdom's Blob has no arrayBuffer(); the worker only needs that method.
-    const file = { arrayBuffer: async () => new Uint8Array([65, 84, 79, 77, 10]).buffer };
+    const { buffer } = new Uint8Array([65, 84, 79, 77, 10]);
+    const file = { arrayBuffer: async () => buffer };
+    const spy = vi.spyOn(wasmMock, "parse_structure_bytes");
     await handler({ data: { id: 4, op: "structure", wasm: undefined, ext: ".gro", file } });
-    expect(spy).toHaveBeenCalledWith(".gro", new Uint8Array([65, 84, 79, 77, 10]));
+    expect(spy).toHaveBeenCalledExactlyOnceWith(".gro", expect.any(Uint8Array));
     expect((posts[0].result as { snapshot: { nAtoms: number } }).snapshot.nAtoms).toBe(5);
+    // Parsed, they are of no more use.
+    expect(buffer.byteLength).toBe(0);
     spy.mockRestore();
   });
 
@@ -379,6 +381,30 @@ describe("parse.worker onmessage", () => {
     expect(result.labels).toBeNull();
     expect(result.labelsText).toBe("HOH1\nHOH1\nHOH1");
     spy.mockRestore();
+  });
+
+  it("posts a structure with the bonds it is drawn with, unless its file lists some", async () => {
+    const { handler, posts } = await loadWorker();
+    const empty = { ...wasmMock.parse_pdb(), box_origin: () => new Float32Array(0) };
+    const parse = vi.spyOn(wasmMock, "parse_pdb");
+    for (const counts of [
+      { n_bonds: 1, has_box: true },
+      { n_bonds: 1 },
+      { n_bonds: 1, n_file_bonds: 1 },
+      { n_bonds: 0 },
+    ]) {
+      parse.mockReturnValueOnce({ ...empty, ...counts });
+      const request = { id: 1, op: "structure", ext: ".pdb", text: "ATOM" };
+      await handler({ data: { ...request, wasm: undefined } });
+    }
+    parse.mockRestore();
+    const pairs = new Uint32Array([0, 1]);
+    expect(posts.map((post) => (post.result as PackedStructure).bonds)).toEqual([
+      { pairs, shifts: new Int8Array([1, 0, 0]) },
+      { pairs, shifts: null },
+      undefined,
+      undefined,
+    ]);
   });
 
   it("parses a trajectory request and posts an ok response", async () => {
@@ -617,20 +643,46 @@ describe("parse.worker onmessage", () => {
     expect(posts[2].ok).toBe(true);
   });
 
-  it("refuses to index an ASE .traj without its File", async () => {
+  it.each(["traj", "lammpstrj"])("refuses to index a .%s without its File", async (kind) => {
     const { handler, posts } = await loadWorker();
     await handler({
       data: {
         id: 48,
         op: "indexStructure",
         wasm: undefined,
-        kind: "traj",
+        kind,
         trajectoryId: 480,
         bytes: new ArrayBuffer(130),
       },
     });
     expect(posts[0].ok).toBe(false);
     expect(posts[0].error).toMatch(/from its File/);
+  });
+
+  it("indexes a LAMMPS dump opened as a structure: frame 0, and the frames after it", async () => {
+    const { handler, posts } = await loadWorker();
+    const { file, reads } = recordingFile(30);
+    await handler({
+      data: {
+        id: 48,
+        op: "indexStructure",
+        wasm: undefined,
+        kind: "lammpstrj",
+        trajectoryId: 480,
+        file,
+      },
+    });
+    expect(posts[0].error).toBeUndefined();
+    const { index, frame0 } = posts[0].result as {
+      index: object;
+      frame0: { snapshot: { nAtoms: number } };
+    };
+    expect(index).toEqual({ nAtoms: 3, nFrames: 1, heterogeneous: false });
+    expect(frame0.snapshot.nAtoms).toBe(3);
+
+    await handler({ data: { id: 49, op: "decodeFrame", trajectoryId: 480, frame: 0 } });
+    expect((posts[1].result as { positions: Float32Array }).positions).toHaveLength(9);
+    expect(reads[reads.length - 1]).toEqual([20, 30]);
   });
 
   it("indexes a LAMMPS dump from its File, with its vector channels", async () => {
@@ -702,6 +754,61 @@ describe("parse.worker onmessage", () => {
     expect(frame.vectorChannelCount).toBe(1);
   });
 
+  describe("bonds of a frame", () => {
+    // Two carbons 1.5 Å apart across the faces of a cell of edge 11.
+    const across = new Float32Array([0.5, 1, 1, 10, 1, 1, 5, 5, 5]);
+    const cube = (edge: number) => new Float32Array([edge, 0, 0, 0, edge, 0, 0, 0, edge]);
+    const searchIn = (box: Float32Array | null) =>
+      bondSearch({ elements: new Uint8Array([6, 6, 6]), nAtoms: 3, box });
+    const bond = { pairs: new Uint32Array([0, 1]), shifts: new Int8Array([-1, 0, 0]) };
+
+    it("are found on request, in the frame's own cell if it carries one", async () => {
+      const { handler, posts } = await loadWorker();
+      let cell = cube(11);
+      vi.spyOn(wasmMock.BinaryFrameLayout.prototype, "decode").mockImplementation(() => ({
+        positions: () => across.slice(),
+        cell: () => cell,
+        time: 0,
+        vectors: () => new Float32Array(0),
+        free: () => {},
+      }));
+      const { file } = recordingFile(32);
+      const open = { op: "indexTrajectoryFile", kind: "netcdf", trajectoryId: 610, file };
+      await handler({ data: { id: 61, ...open, wasm: undefined, expectedNAtoms: 3 } });
+      const bondsOf = async (search?: BondSearch | "same") => {
+        const request = { op: "decodeFrame", trajectoryId: 610, frame: 1, bondSearch: search };
+        await handler({ data: { id: 62, ...request } });
+        return (posts[posts.length - 1].result as DecodeFrameResult).bonds;
+      };
+      expect(await bondsOf(searchIn(cube(20)))).toEqual(bond);
+      expect(await bondsOf(searchIn(null))).toEqual(bond);
+      expect(await bondsOf()).toBeUndefined();
+      cell = new Float32Array(0);
+      expect(await bondsOf(searchIn(cube(11)))).toEqual(bond);
+      expect(await bondsOf()).toBeUndefined();
+      expect(await bondsOf("same")).toEqual(bond);
+      expect((await bondsOf(searchIn(cube(20))))!.pairs).toHaveLength(0);
+      expect((await bondsOf("same"))!.pairs).toHaveLength(0);
+      vi.restoreAllMocks();
+    });
+
+    it("come with the frame 0 of a trajectory's first bytes", async () => {
+      const { handler, posts } = await loadWorker();
+      vi.spyOn(wasmMock, "decode_trajectory_frame0").mockImplementation(() => across.slice());
+      for (const search of [searchIn(cube(11)), undefined]) {
+        const bytes = new ArrayBuffer(4);
+        const request = { op: "trajectoryFrame0", kind: "xtc", bytes, expectedNAtoms: 3 };
+        await handler({ data: { id: 63, ...request, wasm: undefined, bondSearch: search } });
+        expect(bytes.byteLength).toBe(0);
+      }
+      vi.restoreAllMocks();
+      expect(posts.map((post) => (post.result as TrajectoryFrame0Result).bonds)).toEqual([
+        bond,
+        undefined,
+      ]);
+    });
+  });
+
   it("fails an XTC index scan that stops making progress", async () => {
     const { handler, posts } = await loadWorker();
     const file = {
@@ -769,22 +876,39 @@ describe("parse.worker onmessage", () => {
     expect(posts[0].error).toMatch(/atom count/);
   });
 
-  it("parses frame 0 from a structure prefix", async () => {
+  it("parses frame 0 from a structure file's first and last bytes", async () => {
     const { handler, posts } = await loadWorker();
-    await handler({
-      data: {
-        id: 45,
-        op: "structurePrefix",
-        wasm: undefined,
-        kind: "xyz",
-        text: "3\n\nO 0 0 0\nH 1 0 0\nH 0 1 0\n",
-        isWholeFile: false,
-      },
+    // The bytes are freed after the call: keep what they were.
+    const calls: unknown[][] = [];
+    const noted = (args: unknown[]) =>
+      calls.push(args.map((arg) => (arg instanceof Uint8Array ? Array.from(arg) : arg)));
+    const text = vi.spyOn(wasmMock, "parse_structure_prefix").mockImplementation((...args) => {
+      noted(args);
+      return { ...wasmMock.parse_xyz() };
     });
-    expect(posts[0].ok).toBe(true);
-    expect(posts[0].op).toBe("structurePrefix");
-    const result = posts[0].result as { snapshot: { nAtoms: number } };
-    expect(result.snapshot.nAtoms).toBe(3);
+    const traj = vi.spyOn(wasmMock, "parse_traj_frame0").mockImplementation((...args) => {
+      noted(args);
+      return { ...wasmMock.parse_xyz(), n_atoms: 4 };
+    });
+    const ask = async (kind: string, totalSize: number) => {
+      const bytes = new Uint8Array([1, 2, 3, 9]).buffer;
+      const request = { op: "frame0", wasm: undefined, kind, bytes, headLength: 3, totalSize };
+      await handler({ data: { id: 45, ...request } });
+      expect(bytes.byteLength).toBe(0);
+      const { result, ...answer } = posts.at(-1)!;
+      expect(answer).toMatchObject({ id: 45, ok: true, op: "frame0" });
+      return (result as PackedStructure).snapshot.nAtoms;
+    };
+    expect(await ask("pdb", 100)).toBe(3);
+    expect(await ask("xyz", 4)).toBe(3);
+    expect(await ask("traj", 100)).toBe(4);
+    expect(calls).toEqual([
+      [[1, 2, 3, 9], 3, "pdb", false],
+      [[1, 2, 3, 9], 3, "xyz", true],
+      [[1, 2, 3], [9], 100],
+    ]);
+    text.mockRestore();
+    traj.mockRestore();
   });
 
   it("decodes only frame 0 of a trajectory from a bounded prefix", async () => {

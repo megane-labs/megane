@@ -22,11 +22,17 @@ vi.mock("three/examples/jsm/exporters/OBJExporter.js", () => ({
 // Mock gif.js dynamic import used by captureGif
 vi.mock("gif.js", () => ({ default: class {} }));
 
-// Real implementations except captureSnapshot / downloadBlob, so a test can
-// hold an export open (`exporting === true`) and assert what Escape does then.
+// Real implementations except downloadBlob; a test can replace the captures, to
+// hold an export open (`exporting === true`) and assert what Escape does then,
+// or to seek as an animation export does.
 vi.mock("@/renderer/RenderCapture", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/renderer/RenderCapture")>();
-  return { ...actual, captureSnapshot: vi.fn(actual.captureSnapshot), downloadBlob: vi.fn() };
+  return {
+    ...actual,
+    captureSnapshot: vi.fn(actual.captureSnapshot),
+    captureGif: vi.fn(actual.captureGif),
+    downloadBlob: vi.fn(),
+  };
 });
 
 import {
@@ -35,9 +41,12 @@ import {
   STUDIO_SAMPLE_OPTIONS,
   defaultResolutionFor,
 } from "@/components/RenderModal";
-import { captureSnapshot, DEFAULT_STUDIO_SAMPLES } from "@/renderer/RenderCapture";
+import { captureGif, captureSnapshot, DEFAULT_STUDIO_SAMPLES } from "@/renderer/RenderCapture";
 import { STUDIO_STYLES } from "@/renderer/studio/presets";
 import type { MoleculeRenderer } from "@/renderer/MoleculeRenderer";
+import { usePlaybackStore } from "@/stores/usePlaybackStore";
+import type { FrameProvider } from "@/pipeline/types";
+import type { Frame } from "@/types";
 
 function makeCanvas(w = 800, h = 600): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
@@ -431,6 +440,84 @@ describe("RenderModal: animation export testids", () => {
     for (const fmt of ["png", "eps", "svg", "gltf", "obj"]) {
       expect(screen.getByTestId(`render-modal-format-${fmt}`)).toBeTruthy();
     }
+  });
+});
+
+describe("RenderModal: after an animation export", () => {
+  /** Export a GIF from frame 3 of 5 and return the frames the modal seeked to. */
+  async function seeksOfExport(currentFrame?: number) {
+    vi.mocked(captureGif).mockImplementationOnce(async (_renderer, { seekFrame }) => {
+      seekFrame(0);
+      seekFrame(1);
+      return new Blob();
+    });
+    usePlaybackStore.setState({ currentFrame: 3 });
+    const seeks: number[] = [];
+    render(
+      <RenderModal
+        open
+        onClose={() => {}}
+        rendererRef={makeRendererRef()}
+        totalFrames={5}
+        currentFrame={currentFrame}
+        onSeek={(frame) => {
+          seeks.push(frame);
+          usePlaybackStore.setState({ currentFrame: frame });
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("render-modal-tab-animation"));
+    const button = screen.getByTestId("render-modal-export") as HTMLButtonElement;
+    fireEvent.click(button);
+    await waitFor(() => expect(button.disabled).toBe(false));
+    return seeks;
+  }
+
+  it("goes back to the frame that was shown before it", async () => {
+    expect(await seeksOfExport()).toEqual([0, 1, 3]);
+  });
+
+  it("goes back to the frame its host gives", async () => {
+    expect(await seeksOfExport(2)).toEqual([0, 1, 2]);
+  });
+});
+
+describe("RenderModal: an animation export of frames that take time to come", () => {
+  it("waits for the ones on their way, and not for the ones that will not come", async () => {
+    const held = new Map<number, Frame>();
+    const pending = new Set([1]);
+    const provider = {
+      kind: "stream",
+      meta: { nFrames: 4, timestepPs: 0, nAtoms: 1 },
+      getFrame: (index: number) => held.get(index) ?? null,
+      pending: (index: number) => pending.has(index),
+    } satisfies FrameProvider;
+    held.set(0, { frameId: 0, nAtoms: 1, positions: new Float32Array(3) });
+    const answers: boolean[] = [];
+    vi.mocked(captureGif).mockImplementationOnce(async (_renderer, { framePending }) => {
+      const ask = (index: number) => answers.push(framePending!(index));
+      [0, 1, 2].forEach(ask);
+      held.set(1, { frameId: 1, nAtoms: 1, positions: new Float32Array(3) });
+      ask(1);
+      usePlaybackStore.setState({ provider: null });
+      ask(1);
+      return new Blob();
+    });
+    usePlaybackStore.setState({ provider });
+    render(
+      <RenderModal
+        open
+        onClose={() => {}}
+        rendererRef={makeRendererRef()}
+        totalFrames={4}
+        onSeek={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("render-modal-tab-animation"));
+    const button = screen.getByTestId("render-modal-export") as HTMLButtonElement;
+    fireEvent.click(button);
+    await waitFor(() => expect(button.disabled).toBe(false));
+    expect(answers).toEqual([false, true, false, false, false]);
   });
 });
 

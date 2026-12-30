@@ -1,6 +1,13 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import { bondSearch } from "@/pipeline/distanceBonds";
 import { executeWrap } from "@/pipeline/executors/wrap";
-import type { WrapParams, ParticleData, PipelineData, TrajectoryData } from "@/pipeline/types";
+import type {
+  FrameProvider,
+  WrapParams,
+  ParticleData,
+  PipelineData,
+  TrajectoryData,
+} from "@/pipeline/types";
 import { MemoryFrameProvider, defaultParams } from "@/pipeline/types";
 import type { Snapshot, Frame, TrajectoryMeta } from "@/types";
 
@@ -213,6 +220,45 @@ describe("executeWrap", () => {
     };
     const out = executeWrap(params("wrap"), inputs(particle, traj));
     expect((out.get("trajectory") as TrajectoryData).provider.heldBytes?.()).toBe(0);
+  });
+
+  it("passes on the late frames of the provider it wraps, and what the player tells it", () => {
+    const particle = makeParticle(makeSnapshot(CUBIC()));
+    const meta: TrajectoryMeta = { nFrames: 1, timestepPs: 1, nAtoms: 2 };
+    const unsubscribe = vi.fn();
+    const onFrameReady = vi.fn(() => unsubscribe);
+    const wrapped = (provider: FrameProvider) => {
+      const traj: TrajectoryData = { type: "trajectory", provider, meta, source: "file" };
+      const out = executeWrap(params("wrap"), inputs(particle, traj));
+      return (out.get("trajectory") as TrajectoryData).provider;
+    };
+    const listener = vi.fn();
+    const setLoopRange = vi.fn();
+    const setBondSearch = vi.fn();
+    const stream = wrapped({
+      kind: "stream",
+      meta,
+      getFrame: () => null,
+      onFrameReady,
+      pending: (index) => index === 1,
+      setLoopRange,
+      setBondSearch,
+    });
+    stream.onFrameReady?.(listener)();
+    expect(onFrameReady).toHaveBeenCalledWith(listener);
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect([stream.pending?.(0), stream.pending?.(1)]).toEqual([false, true]);
+    stream.setLoopRange?.(2, 5);
+    expect(setLoopRange).toHaveBeenCalledExactlyOnceWith(2, 5);
+    // The source has the atoms where they were before the wrap.
+    stream.setBondSearch?.(bondSearch(particle.source));
+    expect(setBondSearch).toHaveBeenCalledExactlyOnceWith(null);
+    // A provider that always answers at once has no late frames to pass on.
+    const memory = wrapped({ kind: "memory", meta, getFrame: () => null });
+    expect(() => memory.onFrameReady?.(listener)()).not.toThrow();
+    expect(memory.pending?.(0)).toBe(false);
+    expect(() => memory.setLoopRange?.(0, 0)).not.toThrow();
+    expect(() => memory.setBondSearch?.(null)).not.toThrow();
   });
 
   it("wrap prefers a frame's own cell over the snapshot cell", () => {

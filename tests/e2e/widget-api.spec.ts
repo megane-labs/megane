@@ -5,6 +5,8 @@
  *   - viewer.frame_index = N        — should advance the renderer epoch
  *   - viewer.selected_atoms = [...] — should populate the MeasurementPanel
  *   - viewer.set_pipeline(pipe)     — should swap in a new pipeline graph
+ *   - playback of a kernel-side trajectory — should draw every frame, and end on
+ *     the one the timeline names
  *   - set_pipeline(pipe, embed_trajectory=True) — playback keeps working after
  *     the kernel is shut down, and in a saved notebook reopened without running
  *     it (and does not without embedding)
@@ -277,6 +279,54 @@ test("Wrap node folds the structure and every frame into the cell", async ({ pag
   );
   await expect.poll(() => framesApplied(page), { timeout: 30_000 }).toBeGreaterThan(before);
   expect(await thirdAtomAlongReference(page)).toBeCloseTo(0.5, 2);
+});
+
+// ─── Playback from the kernel ────────────────────────────────────────────
+
+const MOVING_ATOM_FRAMES = 400;
+
+/**
+ * Three argon atoms: in frame `i` the third one is `i / MOVING_ATOM_FRAMES` of
+ * the way from the first to the second, so its place on screen tells the frame.
+ */
+const movingAtomPipelineLines = [
+  "import os, tempfile\n",
+  "from megane import Pipeline, LoadStructure, LoadTrajectory, Viewport\n",
+  "_xyz = os.path.join(tempfile.mkdtemp(), 'ar.xyz')\n",
+  "_nl = chr(10)\n",
+  "with open(_xyz, 'w') as f:\n",
+  `    for i in range(${MOVING_ATOM_FRAMES}):\n`,
+  `        xs = [0.0, 20.0, 20.0 * i / ${MOVING_ATOM_FRAMES}]\n`,
+  "        f.write(_nl.join(['3', 'frame'] + ['Ar %.3f 0.0 0.0' % x for x in xs]) + _nl)\n",
+  "pipe = Pipeline()\n",
+  "s = pipe.add_node(LoadStructure(_xyz))\n",
+  "t = pipe.add_node(LoadTrajectory(xyz=_xyz))\n",
+  "v = pipe.add_node(Viewport())\n",
+  "pipe.add_edge(s.out.particle, t.inp.particle)\n",
+  "pipe.add_edge(s.out.particle, v.inp.particle)\n",
+  "pipe.add_edge(t.out.traj, v.inp.traj)\n",
+  "viewer.set_pipeline(pipe)\n",
+];
+
+test("playback draws every frame, and ends on the one the timeline names", async ({ page }) => {
+  await reopenWithCells(page, [movingAtomPipelineLines]);
+  const viewer = page.locator('[data-testid="megane-viewer"]').first();
+  await expect(viewer).toHaveAttribute("data-total-frames", String(MOVING_ATOM_FRAMES), {
+    timeout: 60_000,
+  });
+  const playhead = async () => Number(await viewer.getAttribute("data-current-frame"));
+  const before = await framesApplied(page);
+  const toggle = page.locator('[data-testid="playback-toggle"]').first();
+  await toggle.click();
+  await expect.poll(playhead, { timeout: 30_000 }).toBeGreaterThan(40);
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("data-playing", "false");
+  const end = await playhead();
+  await expect
+    .poll(() => thirdAtomAlongReference(page), { timeout: 30_000 })
+    .toBeCloseTo(end / MOVING_ATOM_FRAMES, 3);
+  // Two ticks may share a paint on a busy machine.
+  expect((await framesApplied(page)) - before).toBeGreaterThan(0.9 * end);
 });
 
 /** Shut down every kernel of the test server. */

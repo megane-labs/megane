@@ -4,7 +4,11 @@
 
 export class ReactWidget {
   addClass(_className: string): void {}
-  // Lumino visibility hooks; the views override them to swap tab state.
+  // Lumino visibility and lifetime hooks; the views override them.
+  isDisposed = false;
+  dispose(): void {
+    this.isDisposed = true;
+  }
   protected onAfterShow(_msg: unknown): void {}
   protected onBeforeHide(_msg: unknown): void {}
   protected render(): null {

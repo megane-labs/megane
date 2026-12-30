@@ -41,7 +41,6 @@ vi.mock("@/parsers/xtc", () => ({
 import { useMeganeLocal } from "@/hooks/useMeganeLocal";
 import { usePipelineStore } from "@/pipeline/store";
 import { decodeTrajectoryFrame } from "@/parsers/xtc";
-import { VECTOR_OFFER_DELAY_MS } from "@/stream/vectorChannelStream";
 
 function makeStructure(nAtoms = 3): StructureParseResult {
   return {
@@ -166,9 +165,7 @@ describe("useMeganeLocal — two-phase lazy trajectory", () => {
     await act(async () => {
       await result.current.loadXtc(new File(["dummy"], "run.nc"));
     });
-    await act(async () => {
-      await new Promise((done) => setTimeout(done, VECTOR_OFFER_DELAY_MS + 50));
-    });
+    await flushBackground(); // the frames ahead of the playhead
 
     const channels = usePipelineStore.getState().embeddedVectorChannels;
     expect(channels?.map((c) => c.name)).toEqual(["velocity", "force"]);

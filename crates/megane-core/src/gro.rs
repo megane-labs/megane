@@ -28,6 +28,7 @@ use std::collections::HashSet;
 
 use crate::atomic::element_from_atom_name_in_residue;
 use crate::bonds;
+use crate::reader::number;
 use crate::structure::{FrameChange, HeteroFramesBuilder};
 use crate::trajectory::{VectorChannel, VectorFrame};
 
@@ -60,11 +61,12 @@ fn detect_field_width(line: &str) -> Result<usize, String> {
     Ok(width)
 }
 
-/// The `k`-th fixed-width field after the atom prefix, trimmed. `None` when
-/// the line ends before the field or the slice would split a UTF-8 character.
-fn field(line: &str, width: usize, k: usize) -> Option<&str> {
+/// The number in the `k`-th fixed-width field after the atom prefix. `None`
+/// when there is none: the line ends before the field, the slice would split a
+/// UTF-8 character, or the field holds something else.
+fn field(line: &str, width: usize, k: usize) -> Option<f32> {
     let begin = COORD_START + k * width;
-    line.get(begin..begin + width).map(str::trim)
+    number(line.get(begin..begin + width)?)
 }
 
 /// One parsed frame block. Topology fields (`elements`, `labels`) are filled
@@ -143,7 +145,7 @@ fn parse_frame_block(
             // left blank rather than sliced mid-character.
             let res_num = line.get(0..5).map_or("", str::trim);
             let res_name = line.get(5..10).map_or("", str::trim);
-            labels.push(format!("{}{}", res_name, res_num));
+            labels.push([res_name, res_num].concat());
 
             // Atom name: columns 11-15 (0-indexed: 10..15). GRO carries no
             // element column, so the element comes from the name read in the
@@ -156,7 +158,6 @@ fn parse_frame_block(
         // Positions in nm → Angstrom (×10)
         let coord = |k: usize, axis: &str| -> Result<f32, String> {
             field(line, width, k)
-                .and_then(|s| s.parse::<f32>().ok())
                 .ok_or_else(|| ctx(format!("bad {} coord at atom {}", axis, i + 1)))
         };
         let x = coord(0, "x")?;
@@ -173,9 +174,7 @@ fn parse_frame_block(
         // shares the positions' unit system.
         if has_velocities {
             let parsed = if line.len() >= vel_end {
-                let vx: Option<f32> = field(line, width, 3).and_then(|s| s.parse().ok());
-                let vy: Option<f32> = field(line, width, 4).and_then(|s| s.parse().ok());
-                let vz: Option<f32> = field(line, width, 5).and_then(|s| s.parse().ok());
+                let [vx, vy, vz] = [3, 4, 5].map(|k| field(line, width, k));
                 vx.zip(vy).zip(vz).map(|((x, y), z)| (x, y, z))
             } else {
                 None
@@ -640,8 +639,8 @@ protein + ions
     #[test]
     fn test_field_slices_after_prefix() {
         let line = "    1SOL     OW    1   0.100   0.200   0.300";
-        assert_eq!(field(line, 8, 0), Some("0.100"));
-        assert_eq!(field(line, 8, 2), Some("0.300"));
+        assert_eq!(field(line, 8, 0), Some(0.1));
+        assert_eq!(field(line, 8, 2), Some(0.3));
         // Past the end of the line.
         assert_eq!(field(line, 8, 3), None);
         // A slice that would split a multi-byte character is not a field.

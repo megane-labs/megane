@@ -27,11 +27,8 @@ import { OVERLAY_INSET, PERF_HUD_LEFT_DEFAULT, MEASUREMENT_BOTTOM_DEFAULT } from
 import { MoleculeRenderer, isMeganeTestMode } from "../renderer/MoleculeRenderer";
 import { latticeVectors, type ViewAxis } from "../renderer/cameraOrientation";
 import { parserHeapBytes, type StructureParseResult } from "../parsers/structure";
-import {
-  useFrameDistanceBonds,
-  hasDistanceBondNode,
-  distanceBondParams,
-} from "../hooks/useFrameDistanceBonds";
+import { useFrameDistanceBonds } from "../hooks/useFrameDistanceBonds";
+import { distanceBondParams } from "../pipeline/distanceBonds";
 import {
   useMeganeStores,
   useScopedPipelineStore,
@@ -43,6 +40,7 @@ import {
   useViewStateStoreApi,
 } from "../stores/MeganeProvider";
 import { getElementSymbol } from "../constants";
+import { isKeyTarget } from "../logic/keyTarget";
 import { parseResname, computeMoleculeIds } from "../pipeline/selection";
 import { applyVectorsForFrame } from "../pipeline/apply";
 import { useAtomSelection } from "../hooks/useAtomSelection";
@@ -378,9 +376,11 @@ export function MeganeViewer({
     setBondCount(snapshot?.nBonds ?? 0);
   }, [snapshot]);
   const setPlaybackProvider = useScopedPlaybackStore((s) => s.setProvider);
+  const playbackApi = usePlaybackStoreApi();
   const { attachRenderer } = useViewportStateSync(rendererRef, pipelineApi, {
     snapshot,
     getPrimaryNodeId: () => primaryNodeIdRef.current,
+    getCurrentFrame: () => playbackApi.getState().currentFrame,
     // Hosts supply initialCameraState for their own storage; otherwise fall
     // back to the localStorage-backed view-state store.
     getInitialCameraState: () =>
@@ -431,26 +431,28 @@ export function MeganeViewer({
   const effectiveOnFpsChange = onFpsChange ?? storeSetFps;
 
   // Per-frame bond recalculation for distance mode
-  const hasDistanceBond = useScopedPipelineStore((s) => hasDistanceBondNode(s.nodes));
   const distanceBond = useScopedPipelineStore((s) => distanceBondParams(s.nodes));
+  const frameProvider = useScopedPlaybackStore((s) => s.provider);
   useFrameDistanceBonds({
     rendererRef,
     snapshot,
     frame,
-    enabled: hasDistanceBond,
     bondParams: distanceBond,
+    provider: frameProvider,
     onBondCount: setBondCount,
   });
 
-  // Per-frame vector update
+  // Per-frame vector update. While a frame is being decoded, the last one stays
+  // on screen, arrows included.
   useEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer) return;
+    if (!frame && playbackApi.getState().provider) return;
     const vs = pipelineApi.getState().viewportState;
     if (vs.vectors.length > 0) {
       applyVectorsForFrame(renderer, vs.vectors, currentFrame);
     }
-  }, [currentFrame, pipelineApi]);
+  }, [frame, currentFrame, pipelineApi, playbackApi]);
 
   // The UI chrome paints with --megane-* tokens. Host entry points inject them
   // via installThemeSync(); an npm-library embedder may not, so make sure they
@@ -502,13 +504,8 @@ export function MeganeViewer({
       const target = e.target as HTMLElement | null;
       if (target?.isContentEditable) return;
       if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
-      // Something outside this viewer holds keyboard focus — a host dialog, a
-      // dropdown, or a sibling viewer. That Escape was aimed at it, not at us.
-      // `body` means nothing is focused, which we still answer to so a
-      // programmatic selection remains clearable.
-      const active = document.activeElement;
       const root = viewerRootRef.current;
-      if (active && active !== document.body && root && !root.contains(active)) return;
+      if (root && !isKeyTarget(root)) return;
       handleClearSelection();
     };
     window.addEventListener("keydown", onKeyDown);
@@ -597,7 +594,6 @@ export function MeganeViewer({
   // same corner inset every other overlay uses.
   const measurementBottom = timelineVisible ? MEASUREMENT_BOTTOM_DEFAULT : OVERLAY_INSET;
 
-  const playbackApi = usePlaybackStoreApi();
   const getRenderStats = useCallback((): PerfHudStats | null => {
     const stats = rendererRef.current?.getStats();
     if (!stats) return null;
@@ -747,7 +743,6 @@ export function MeganeViewer({
             bottom={PANEL_BOTTOM}
             rendererRef={rendererRef}
             totalFrames={totalFrames}
-            currentFrame={currentFrame}
             onSeek={effectiveOnSeek}
           />
         )}

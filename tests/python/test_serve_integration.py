@@ -162,3 +162,20 @@ def test_serve_refuses_other_sites(serve, tmp_path):
     assert exc.value.response.status_code == 403
     with connect(f"ws://127.0.0.1:{port}/ws", origin=base, open_timeout=5) as ws:
         assert ws.recv(timeout=5)[:4] == b"MEGN"
+
+
+def test_serve_sends_messages_uncompressed(serve):
+    """A client that offers permessage-deflate is not taken up on it: deflating slows playback."""
+    from websockets.sync.client import connect
+
+    _, port = serve(
+        str(FIXTURES / "caffeine_water.pdb"),
+        "--xtc", str(FIXTURES / "caffeine_water_vibration.xtc"),
+    )
+    with connect(f"ws://127.0.0.1:{port}/ws", compression="deflate", open_timeout=5) as ws:
+        assert "permessage-deflate" in ws.request.headers["Sec-WebSocket-Extensions"]
+        assert "Sec-WebSocket-Extensions" not in ws.response.headers
+        ws.recv(timeout=5)  # snapshot
+        ws.recv(timeout=5)  # metadata
+        ws.send('{"type": "request_frame", "frame": 1}')
+        assert ws.recv(timeout=5)[:4] == b"MEGN"

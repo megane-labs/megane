@@ -118,6 +118,19 @@ def test_structure_exposes_vector_channels():
     assert all(f.shape == (s.n_atoms, 3) and f.dtype == np.float32 for f in frames)
 
 
+def test_structure_exposes_all_frames_as_one_array():
+    s = megane_parser.parse_xyz(_read("water_multiframe.xyz"))
+    assert s.n_frames == 2
+    assert s.frames.dtype == np.float32 and s.frames.shape == (3, s.n_atoms, 3)
+    np.testing.assert_array_equal(s.frames[0], s.positions)
+    np.testing.assert_array_equal(s.frame_positions, s.frames[1:].reshape(2, -1))
+    assert np.shares_memory(s.frame_positions, s.frames)
+    # Frames of different atoms are in the flat arrays.
+    s = megane_parser.parse_xyz(_read("hetero_atoms.xyz"))
+    np.testing.assert_array_equal(s.frames, s.positions[None])
+    assert s.frame_positions.shape == (0, s.n_atoms * 3)
+
+
 def test_structure_reports_which_frame_channels_vary():
     s = megane_parser.parse_xyz(_read("hetero_atoms.xyz"))
     assert s.heterogeneous

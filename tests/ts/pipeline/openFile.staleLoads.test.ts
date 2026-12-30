@@ -10,12 +10,14 @@ vi.mock("@/parsers/structure", () => ({
   parseStructureFile: vi.fn(),
   parseTopBonds: vi.fn(),
   parsePsfBonds: vi.fn(),
+  shouldUseLazyStructure: () => false,
 }));
 vi.mock("@/parsers/xtc", () => ({
   parseXTCFile: vi.fn(),
   parseLammpstrjFile: vi.fn(),
   parseDCDFile: vi.fn(),
   parseNetCDFFile: vi.fn(),
+  shouldUseLazyTrajectory: () => false,
 }));
 
 import { parseStructureFile } from "@/parsers/structure";
@@ -94,6 +96,10 @@ beforeEach(async () => {
   await store.getState().openFile(new File(["x"], "start.pdb"), { mode: "replace" });
 });
 
+/** Wait until `n` structure parses have started, the one of `beforeEach` included. */
+const parsing = (n: number) =>
+  vi.waitFor(() => expect(mockParseStructureFile).toHaveBeenCalledTimes(n));
+
 describe("structure loads finishing out of order", () => {
   it("keeps the later file when an earlier, slower parse finishes last", async () => {
     const big = deferred<StructureParseResult>();
@@ -101,6 +107,7 @@ describe("structure loads finishing out of order", () => {
     mockParseStructureFile.mockReturnValueOnce(big.promise).mockReturnValueOnce(small.promise);
 
     const openBig = store.getState().openFile(new File(["x"], "big.pdb"));
+    await parsing(2);
     const openSmall = store.getState().openFile(new File(["x"], "small.xyz"));
     small.resolve(structure(5));
     await openSmall;
@@ -117,18 +124,44 @@ describe("structure loads finishing out of order", () => {
     mockParseStructureFile.mockReturnValueOnce(big.promise).mockResolvedValueOnce(structure(5));
 
     const openBig = store.getState().openFile(new File(["x"], "big.pdb"));
+    await parsing(2);
     await store.getState().openFile(new File(["x"], "small.xyz"));
     big.reject(new Error("malformed big.pdb"));
 
     await expect(openBig).resolves.toBeUndefined();
     expect(fileNameOf(store, loaderIds(store)[0])).toBe("small.xyz");
+    expect(store.getState().nodeParseErrors).toEqual({});
   });
 
-  it("still reports the failure of the latest load", async () => {
+  it("still reports the failure of the latest load, on its node too", async () => {
     mockParseStructureFile.mockRejectedValueOnce(new Error("malformed"));
     await expect(store.getState().openFile(new File(["x"], "bad.pdb"))).rejects.toThrow(
       "malformed",
     );
+    const [loader] = loaderIds(store);
+    expect(store.getState().nodeErrors[loader]).toEqual([
+      { message: "Failed to parse file: malformed", severity: "error" },
+    ]);
+
+    mockParseStructureFile.mockResolvedValueOnce(structure(5));
+    await store.getState().openFile(new File(["x"], "good.pdb"));
+    expect(store.getState().nodeErrors[loader]).toBeUndefined();
+  });
+
+  it("reports a failure on the node that was to hold the file, if it is still there", async () => {
+    const second = store.getState().addNode("load_structure");
+    const open = () =>
+      store.getState().openFile(new File(["x"], "bad.pdb"), { targetNodeId: second });
+    mockParseStructureFile.mockRejectedValue("malformed");
+    await expect(open()).rejects.toBe("malformed");
+    expect(store.getState().nodeParseErrors).toEqual({
+      [second]: "Failed to parse file: malformed",
+    });
+
+    const opening = open();
+    store.getState().removeNode(second);
+    await expect(opening).rejects.toBe("malformed");
+    expect(store.getState().nodeParseErrors).toEqual({});
   });
 
   it("lets loads into different loader nodes both land", async () => {
@@ -192,5 +225,6 @@ describe("trajectory loads finishing out of order", () => {
 
     await expect(openSlow).resolves.toBeUndefined();
     expect(trajectoryFileName(store)).toBe("short.xtc");
+    expect(store.getState().nodeParseErrors).toEqual({});
   });
 });

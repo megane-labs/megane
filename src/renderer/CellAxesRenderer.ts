@@ -15,6 +15,10 @@ export class CellAxesRenderer {
   private axesScene: THREE.Scene;
   private axesCamera: THREE.PerspectiveCamera;
   private arrowGroup: THREE.Group;
+  /** The three axes and their names, in the order of the cell vectors. */
+  private axes: { arrow: THREE.ArrowHelper; label: THREE.Sprite }[] = [];
+  /** What `axes` are named. */
+  private names = "";
   private visible = true;
 
   /** Inset position in CSS pixels (bottom-left corner of the inset). */
@@ -41,7 +45,9 @@ export class CellAxesRenderer {
   }
 
   /**
-   * Update from the 3x3 cell matrix (row-major Float32Array of length 9).
+   * Update from the 3x3 cell matrix (row-major Float32Array of length 9). Comes
+   * with every frame of a trajectory that has a cell per frame, so the arrows
+   * are turned, not made again.
    */
   loadBox(box: Float32Array): void {
     const va = new THREE.Vector3(box[0], box[1], box[2]);
@@ -57,37 +63,27 @@ export class CellAxesRenderer {
       Math.abs(va.dot(vc)) < ORTHO_EPS * lenA * lenC &&
       Math.abs(vb.dot(vc)) < ORTHO_EPS * lenB * lenC;
 
-    const labels = isOrthogonal ? ["x", "y", "z"] : ["a", "b", "c"];
-    const directions = [va.normalize(), vb.normalize(), vc.normalize()];
-
-    this.buildArrows(directions, labels);
+    const names = isOrthogonal ? "xyz" : "abc";
+    if (names !== this.names) this.buildAxes(names);
+    for (const [i, direction] of [va, vb, vc].entries()) {
+      const { arrow, label } = this.axes[i];
+      arrow.setDirection(direction.normalize());
+      label.position.copy(direction).multiplyScalar(1.25);
+    }
   }
 
-  private buildArrows(directions: THREE.Vector3[], labels: string[]): void {
-    // Clear existing arrows
-    while (this.arrowGroup.children.length > 0) {
-      const child = this.arrowGroup.children[0];
-      this.arrowGroup.remove(child);
-      this.disposeObject(child);
-    }
-
-    for (let i = 0; i < 3; i++) {
-      const arrow = new THREE.ArrowHelper(
-        directions[i],
-        new THREE.Vector3(0, 0, 0),
-        1.0,
-        AXIS_COLORS[i],
-        0.25,
-        0.1,
-      );
-      this.arrowGroup.add(arrow);
-
-      // Label sprite
-      const sprite = this.makeTextSprite(labels[i], AXIS_COLORS[i]);
-      sprite.position.copy(directions[i]).multiplyScalar(1.25);
-      sprite.scale.set(0.3, 0.3, 1);
-      this.arrowGroup.add(sprite);
-    }
+  private buildAxes(names: string): void {
+    this.clearAxes();
+    const origin = new THREE.Vector3(0, 0, 0);
+    const up = new THREE.Vector3(0, 1, 0);
+    this.axes = AXIS_COLORS.map((color, i) => {
+      const arrow = new THREE.ArrowHelper(up, origin, 1.0, color, 0.25, 0.1);
+      const label = this.makeTextSprite(names[i], color);
+      label.scale.set(0.3, 0.3, 1);
+      this.arrowGroup.add(arrow, label);
+      return { arrow, label };
+    });
+    this.names = names;
   }
 
   private makeTextSprite(text: string, color: number): THREE.Sprite {
@@ -213,17 +209,27 @@ export class CellAxesRenderer {
         }
       }
       if (child instanceof THREE.Sprite) {
+        // three.js has one geometry for all sprites, and it keeps every
+        // WebGLRenderer that drew one alive until the geometry is disposed. A
+        // viewer that still shows it uploads its four corners again.
+        child.geometry.dispose();
         child.material.map?.dispose();
         child.material.dispose();
       }
     });
   }
 
-  dispose(): void {
+  private clearAxes(): void {
     while (this.arrowGroup.children.length > 0) {
       const child = this.arrowGroup.children[0];
       this.arrowGroup.remove(child);
       this.disposeObject(child);
     }
+    this.axes = [];
+    this.names = "";
+  }
+
+  dispose(): void {
+    this.clearAxes();
   }
 }

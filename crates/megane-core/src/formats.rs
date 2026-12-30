@@ -28,7 +28,9 @@
 //!   `parse_psf_bonds` (bond pairs only).
 
 use crate::parser::ParsedStructure;
+use crate::reader::{decode_text, into_text, TextSource};
 use crate::trajectory::TrajectoryData;
+use std::borrow::Cow;
 
 /// Every structure format, as `Variant => binding_fn(arg: type);`.
 ///
@@ -167,19 +169,18 @@ impl InputEncoding for &[u8] {
     const ENCODING: Encoding = Encoding::Binary;
 }
 
-/// The file contents handed to a format's parser.
+/// The file handed to a format's parser.
 ///
 /// Either form is accepted for any format: a binary format reads text input as
-/// its UTF-8 bytes, and a text format rejects bytes that are not valid UTF-8.
-#[derive(Debug, Clone, Copy)]
+/// its UTF-8 bytes, and a text format decodes bytes ([`decode_text`]).
 pub enum FormatInput<'a> {
-    Text(&'a str),
+    Text(TextSource<'a>),
     Bytes(&'a [u8]),
 }
 
 impl<'a> From<&'a str> for FormatInput<'a> {
     fn from(text: &'a str) -> Self {
-        FormatInput::Text(text)
+        FormatInput::Text(TextSource::Whole(text.into()))
     }
 }
 
@@ -190,19 +191,24 @@ impl<'a> From<&'a [u8]> for FormatInput<'a> {
 }
 
 impl<'a> FormatInput<'a> {
-    fn text(self) -> Result<&'a str, String> {
+    fn source(self) -> TextSource<'a> {
         match self {
-            FormatInput::Text(text) => Ok(text),
-            FormatInput::Bytes(data) => {
-                std::str::from_utf8(data).map_err(|e| format!("file is not valid UTF-8: {e}"))
-            }
+            FormatInput::Text(text) => text,
+            FormatInput::Bytes(data) => TextSource::Whole(decode_text(data)),
         }
     }
 
-    fn bytes(self) -> &'a [u8] {
+    fn text(self) -> Result<Cow<'a, str>, String> {
+        self.source().into_text()
+    }
+
+    fn bytes(self) -> Result<Cow<'a, [u8]>, String> {
         match self {
-            FormatInput::Text(text) => text.as_bytes(),
-            FormatInput::Bytes(data) => data,
+            FormatInput::Text(text) => Ok(match text.into_text()? {
+                Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
+                Cow::Owned(text) => Cow::Owned(text.into_bytes()),
+            }),
+            FormatInput::Bytes(data) => Ok(Cow::Borrowed(data)),
         }
     }
 }
@@ -396,26 +402,28 @@ impl StructureFormat {
     pub fn parse(self, input: FormatInput<'_>) -> Result<ParsedStructure, String> {
         use crate::*;
         match self {
-            StructureFormat::Pdb => parser::parse(input.text()?),
-            StructureFormat::Gro => gro::parse(input.text()?),
-            StructureFormat::Xyz => xyz::parse(input.text()?),
-            StructureFormat::Xsf => xsf::parse(input.text()?),
-            StructureFormat::Cml => cml::parse(input.text()?),
-            StructureFormat::Vasp => vasp::parse(input.text()?),
-            StructureFormat::Molden => molden::parse(input.text()?),
-            StructureFormat::C3xml => c3xml::parse(input.text()?),
-            StructureFormat::Odydata => odydata::parse(input.text()?),
-            StructureFormat::Magres => magres::parse(input.text()?),
-            StructureFormat::Gamess => gamess::parse(input.text()?),
-            StructureFormat::Phonon => phonon::parse(input.text()?),
-            StructureFormat::Mol => mol::parse(input.text()?),
-            StructureFormat::Mol2 => mol2::parse(input.text()?),
-            StructureFormat::Cif => parse_cif_auto(input.text()?),
-            StructureFormat::Mmcif => mmcif::parse(input.text()?),
-            StructureFormat::LammpsData => lammps_data::parse(input.text()?),
-            StructureFormat::Prmtop => amber::parse_prmtop(input.text()?),
-            StructureFormat::LammpsDump => lammpstrj::parse_lammpstrj_structure(input.text()?),
-            StructureFormat::AseTraj => traj::parse_traj(input.bytes()),
+            StructureFormat::Pdb => pdb::parse_source(input.source()),
+            StructureFormat::Gro => gro::parse(&input.text()?),
+            StructureFormat::Xyz => xyz::parse_source(input.source()),
+            StructureFormat::Xsf => xsf::parse(&input.text()?),
+            StructureFormat::Cml => cml::parse(&input.text()?),
+            StructureFormat::Vasp => vasp::parse(&input.text()?),
+            StructureFormat::Molden => molden::parse(&input.text()?),
+            StructureFormat::C3xml => c3xml::parse(&input.text()?),
+            StructureFormat::Odydata => odydata::parse(&input.text()?),
+            StructureFormat::Magres => magres::parse(&input.text()?),
+            StructureFormat::Gamess => gamess::parse(&input.text()?),
+            StructureFormat::Phonon => phonon::parse(&input.text()?),
+            StructureFormat::Mol => mol::parse(&input.text()?),
+            StructureFormat::Mol2 => mol2::parse(&input.text()?),
+            StructureFormat::Cif => parse_cif_auto(&input.text()?),
+            StructureFormat::Mmcif => mmcif::parse(&input.text()?),
+            StructureFormat::LammpsData => lammps_data::parse(&input.text()?),
+            StructureFormat::Prmtop => amber::parse_prmtop(&input.text()?),
+            StructureFormat::LammpsDump => {
+                lammpstrj::parse_lammpstrj_structure_source(input.source())
+            }
+            StructureFormat::AseTraj => traj::parse_traj(&input.bytes()?),
         }
     }
 }
@@ -427,6 +435,37 @@ pub fn parse_structure<'a>(
     input: impl Into<FormatInput<'a>>,
 ) -> Result<ParsedStructure, String> {
     format.parse(input.into())
+}
+
+/// Parse the first frame of a multi-frame text file (`"xyz"`, `"pdb"` or
+/// `"lammpstrj"`) before the rest of it is there. `data` holds the first
+/// `head_len` bytes of the file and, behind them, the last ones of a PDB, which
+/// has the CONECT records of its models there. Fails if the frame may not be all
+/// in the first ones.
+pub fn parse_frame0_prefix(
+    kind: &str,
+    mut data: Vec<u8>,
+    head_len: usize,
+    is_whole_file: bool,
+) -> Result<ParsedStructure, String> {
+    if !is_whole_file {
+        // Bytes are missing in between: leave out the two lines they cut.
+        let (head, tail) = data.split_at(head_len.min(data.len()));
+        let is_break = |byte: &u8| *byte == b'\n';
+        let from = head.iter().rposition(is_break).map_or(0, |at| at + 1);
+        let to = tail
+            .iter()
+            .position(is_break)
+            .map_or(data.len(), |at| head.len() + at + 1);
+        data.drain(from..to);
+    }
+    let text = into_text(data);
+    match kind {
+        "xyz" => crate::xyz::parse_frame0(&text),
+        "pdb" => crate::pdb::parse_frame0_prefix(&text, is_whole_file),
+        "lammpstrj" => crate::lammpstrj::parse_frame0_prefix(&text, is_whole_file),
+        _ => Err(format!("no first frame to parse in a {kind} file")),
+    }
 }
 
 impl TrajectoryFormat {
@@ -455,10 +494,12 @@ impl TrajectoryFormat {
     /// Parse `input` as this format.
     pub fn parse(self, input: FormatInput<'_>) -> Result<TrajectoryData, String> {
         match self {
-            TrajectoryFormat::Xtc => crate::xtc::parse_xtc(input.bytes()),
-            TrajectoryFormat::Dcd => crate::dcd::parse_dcd(input.bytes()),
-            TrajectoryFormat::NetCdf => crate::netcdf::parse_netcdf(input.bytes()),
-            TrajectoryFormat::LammpsDump => crate::lammpstrj::parse_lammpstrj(input.text()?),
+            TrajectoryFormat::Xtc => crate::xtc::parse_xtc(&input.bytes()?),
+            TrajectoryFormat::Dcd => crate::dcd::parse_dcd(&input.bytes()?),
+            TrajectoryFormat::NetCdf => crate::netcdf::parse_netcdf(&input.bytes()?),
+            TrajectoryFormat::LammpsDump => {
+                crate::lammpstrj::parse_lammpstrj_source(input.source())
+            }
         }
     }
 }
@@ -522,6 +563,7 @@ pub fn registry_json() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader::assert_same_in_parts;
     use std::collections::HashSet;
 
     macro_rules! fixture {
@@ -533,6 +575,58 @@ mod tests {
         ($name:literal) => {
             include_bytes!(concat!("../../../tests/fixtures/", $name))
         };
+    }
+
+    #[test]
+    fn frame0_is_parsed_from_the_ends_of_a_file() {
+        let atom = |serial: usize, x: f32| {
+            format!("ATOM  {serial:>5}  C   LIG A   1    {x:>8.3}   0.000   0.000  1.00  0.00           C\n")
+        };
+        let model = |n| format!("MODEL {n}\n{}{}ENDMDL\n", atom(1, 0.0), atom(2, 9.0));
+        let pdb = format!(
+            "{}{}{}CONECT    1    2\nEND\n",
+            model(1),
+            model(2),
+            model(3)
+        );
+        let parse = |kind: &str, head: &str, tail: &str, is_whole_file| {
+            let data = [head, tail].concat().into_bytes();
+            parse_frame0_prefix(kind, data, head.len(), is_whole_file)
+        };
+
+        // Cut inside an atom of model 2 and one of model 3.
+        let cut = pdb.len() - 90;
+        let head_len = model(1).len() + 40;
+        let got = parse("pdb", &pdb[..head_len], &pdb[cut..], false).unwrap();
+        let whole = crate::pdb::parse_frame0(&pdb).unwrap();
+        assert_eq!(got.positions, whole.positions);
+        assert_eq!((&got.bonds, got.n_file_bonds), (&whole.bonds, 1));
+        assert!(got.warnings.is_empty());
+        // Without the end the bond is not known, and without its end model 1 is not.
+        let got = parse("pdb", &pdb[..head_len], "", false).unwrap();
+        assert_eq!(got.n_file_bonds, 0);
+        assert!(parse("pdb", &pdb[..60], "", false).is_err());
+
+        // A frame that ends at the last line break before the cut, or after it.
+        let xyz = "2\n\nC 0 0 0\nC 1 0 0\n2\n\nC 0 0 0\nC 2 0 0\n";
+        assert_eq!(parse("xyz", &xyz[..22], "", false).unwrap().n_atoms, 2);
+        assert!(parse("xyz", &xyz[..18], "", false).is_err());
+        // The last line of a whole file needs no line break.
+        assert_eq!(parse("xyz", &xyz[..19], "", true).unwrap().n_atoms, 2);
+
+        let frame = |x: f32| {
+            format!("ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n1\nITEM: BOX BOUNDS pp pp pp\n0 9\n0 9\n0 9\nITEM: ATOMS id type x y z\n1 1 {x} 0 0\n")
+        };
+        let dump = [frame(1.0), frame(2.0)].concat();
+        let one = frame(1.0).len();
+        for (end, is_whole_file) in [(one + 15, false), (one, true), (dump.len(), true)] {
+            let got = parse("lammpstrj", &dump[..end], "", is_whole_file).unwrap();
+            assert_eq!(got.positions, [1.0, 0.0, 0.0]);
+            assert!(got.frame_positions_flat.is_empty());
+        }
+        assert!(parse("lammpstrj", &dump[..one], "", false).is_err());
+
+        assert!(parse("gro", "", "", true).is_err());
     }
 
     #[test]
@@ -735,6 +829,7 @@ mod tests {
             );
         }
         for (format, text, direct) in cases {
+            assert_same_in_parts(text, |source| format.parse(FormatInput::Text(source)));
             let via_registry = parse_structure(format, text);
             match (via_registry, direct) {
                 (Ok(a), Ok(b)) => {
@@ -768,20 +863,15 @@ mod tests {
     }
 
     #[test]
-    fn text_formats_accept_utf8_bytes_and_reject_invalid_utf8() {
-        let text = fixture!("water.gro");
-        let from_bytes = parse_structure(StructureFormat::Gro, text.as_bytes()).unwrap();
-        assert_eq!(from_bytes.n_atoms, crate::gro::parse(text).unwrap().n_atoms);
+    fn text_formats_decode_bytes_like_a_browser() {
+        let gro = fixture!("water.gro");
+        let from_bytes = parse_structure(StructureFormat::Gro, gro.as_bytes()).unwrap();
+        assert_eq!(from_bytes.n_atoms, crate::gro::parse(gro).unwrap().n_atoms);
 
-        let invalid: &[u8] = &[0xff, 0xfe, 0x00];
-        let err = parse_structure(StructureFormat::Gro, invalid)
-            .err()
-            .unwrap();
-        assert!(err.contains("not valid UTF-8"), "{err}");
-        let err = parse_trajectory(TrajectoryFormat::LammpsDump, invalid)
-            .err()
-            .unwrap();
-        assert!(err.contains("not valid UTF-8"), "{err}");
+        // A byte-order mark, and a comment with an `Å` in Latin-1.
+        let xyz = b"\xEF\xBB\xBF2\ncell 10 \xC5\nC 0 0 0\nO 0 0 1.2\n";
+        let parsed = parse_structure(StructureFormat::Xyz, &xyz[..]).unwrap();
+        assert_eq!(parsed.positions, [0.0, 0.0, 0.0, 0.0, 0.0, 1.2]);
     }
 
     #[test]

@@ -103,6 +103,26 @@ def test_keeps_only_a_bounded_number_of_frames() -> None:
         traj.n_atoms_at(-1)
 
 
+def test_another_thread_may_push_a_frame_out_of_the_cache_while_it_is_read() -> None:
+    """In JupyterLab the widget reads frames in another thread than the cells."""
+    traj = FileTrajectory(megane_parser.TrajectoryFile(str(FIXTURES / "1crn_vibration.xtc"), "xtc"), cache_bytes=1)
+    looked_up = []
+
+    class Index(int):
+        """Reads two other frames, as another thread may, after the first look into the cache."""
+
+        def __hash__(self) -> int:
+            looked_up.append(self)
+            if len(looked_up) > 1:
+                traj.get_frame(1)
+                traj.get_frame(2)
+            return int.__hash__(self)
+
+    first = traj.get_frame(0)
+    assert traj.get_frame(Index(0)) is first
+    assert len(looked_up) > 1
+
+
 def _netcdf_with_far_time(path: Path, time_begin: int) -> None:
     """A one-frame, three-atom CDF-2 AMBER file whose ``time`` record variable
     claims to start at ``time_begin``, far past the end of the file."""
@@ -133,6 +153,27 @@ def test_a_record_span_past_the_file_reserves_only_the_file(tmp_path: Path) -> N
     traj = open_file_trajectory(str(path), "netcdf")
     assert (traj.n_frames, traj.n_atoms) == (1, 3)
     np.testing.assert_array_equal(traj.get_frame(0), np.arange(9, dtype=np.float32).reshape(3, 3))
+
+
+def test_a_file_that_was_cut_off_keeps_its_whole_frames(tmp_path: Path) -> None:
+    # The header of an interrupted copy still counts the frames that never came.
+    data = (FIXTURES / "water.nc").read_bytes()
+    cut = data[:-40]  # the last frame loses its cell and some of its coordinates
+    whole = _eager(FIXTURES / "water.nc", "netcdf")
+    path = tmp_path / "cut.nc"
+    path.write_bytes(cut)
+
+    traj = open_file_trajectory(str(path), "netcdf")
+    assert traj.n_frames == whole.n_frames - 1
+    for i in range(traj.n_frames):
+        np.testing.assert_array_equal(traj.get_frame(i), whole.get_frame(i))
+    with pytest.raises(ValueError):
+        traj.get_frame(traj.n_frames)
+
+    result = megane_parser.parse_netcdf(cut)
+    assert result.n_frames == traj.n_frames
+    assert len(result.warnings) == 1 and "the file ends inside frame" in result.warnings[0]
+    assert megane_parser.parse_netcdf(data).warnings == []
 
 
 def test_reader_errors() -> None:

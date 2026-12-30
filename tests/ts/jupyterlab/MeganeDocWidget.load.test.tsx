@@ -21,29 +21,35 @@ vi.mock("@megane/hosts/progressiveFile", async (importOriginal) => {
   };
 });
 
-vi.mock("@megane/components/MeganeViewer", () => ({ MeganeViewer: vi.fn(() => null) }));
+const { MeganeViewer } = vi.hoisted(() => ({
+  MeganeViewer: vi.fn(
+    (_props: { onUploadStructure: (f: File, preParsed?: unknown) => void }) => null,
+  ),
+}));
+vi.mock("@megane/components/MeganeViewer", () => ({ MeganeViewer }));
 vi.mock("@megane/hooks/useMeganeLocal", () => ({ useMeganeLocal: () => local }));
 const { useTemplateData } = vi.hoisted(() => ({ useTemplateData: vi.fn() }));
 vi.mock("@megane/hooks/useTemplateData", () => ({ useTemplateData }));
-vi.mock("@megane/pipeline/store", () => ({
-  usePipelineStore: { getState: vi.fn(() => ({ reset: vi.fn() })), setState: vi.fn() },
-}));
-vi.mock("@megane/pipeline/storeSnapshot", () => ({ capturePipelineStore: vi.fn(() => ({})) }));
 vi.mock("@megane/tour/useTour", () => ({ useTour: vi.fn() }));
 vi.mock("@megane/components/ThemeSync", () => ({ ThemeSync: vi.fn(() => null) }));
 vi.mock("@megane/styles/megane.css", () => ({}));
-vi.mock("@megane/stores/usePlaybackStore", () => ({
-  usePlaybackStore: { getState: () => ({ seekFrame: vi.fn() }) },
-}));
 vi.mock("../../../jupyterlab-megane/src/wasmLoader", () => ({ ensureWasmUrl: vi.fn() }));
 vi.mock("../../../jupyterlab-megane/src/filetypes", () => ({
   STRUCTURE_FILETYPES_BINARY: [],
 }));
 
 import { MeganeReactView } from "../../../jupyterlab-megane/src/MeganeDocWidget";
-import { readBlobText } from "@megane/parsers/fileBytes";
 
 type ViewArgs = ConstructorParameters<typeof MeganeReactView>;
+
+/** The text of `file` (jsdom's File has no text()). */
+function textOf(file: File): Promise<string> {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.readAsText(file);
+  });
+}
 
 function mount(
   path: string,
@@ -77,13 +83,15 @@ function mount(
     const last = Math.min(lastReq, data.length - 1);
     const whole = first === 0 && last === data.length - 1;
     const body = data.slice(first, last + 1);
+    const arrayBuffer = async () => body.buffer;
     return {
       ok: true,
       status: whole ? 200 : 206,
       headers: new Headers(
         whole ? {} : { "Content-Range": `bytes ${first}-${last}/${data.length}` },
       ),
-      arrayBuffer: async () => body.buffer,
+      arrayBuffer,
+      blob: async () => Object.assign(new Blob([body]), { arrayBuffer }), // jsdom's has none
     };
   }) as unknown as ViewArgs[2];
   const view = new MeganeReactView(context, contents, request, onForeignFile) as unknown as {
@@ -160,6 +168,17 @@ describe("MeganeDocWidget standalone load path", () => {
     expect(useTemplateData).toHaveBeenCalledWith(local);
   });
 
+  it("loads a file opened in the editor unless its node has parsed it", async () => {
+    mount("data/1crn.pdb");
+    await settledState();
+    const { onUploadStructure } = MeganeViewer.mock.lastCall![0];
+    const file = new File(["x"], "opened.xyz");
+    onUploadStructure(file, { snapshot: {} });
+    expect(loadFile).toHaveBeenCalledTimes(1); // the document's own
+    onUploadStructure(file);
+    expect(loadFile).toHaveBeenLastCalledWith(file);
+  });
+
   it("loads a trajectory-only file through loadXtc", async () => {
     mount("run.xtc");
     const root = await settledState();
@@ -225,7 +244,7 @@ describe("MeganeDocWidget standalone load path", () => {
     expect(request.mock.calls[0][0]).toBe("/files/sims/1crn.pdb");
     const [file] = loadFile.mock.calls[0];
     expect(file.name).toBe("1crn.pdb");
-    expect(await readBlobText(file)).toBe("payload");
+    expect(await textOf(file)).toBe("payload");
   });
 
   it("does not probe for a .top next to non-.gro structures", async () => {
@@ -252,7 +271,7 @@ describe("MeganeDocWidget standalone load path", () => {
     expect(pf.size).toBe(big.length);
     expect(new TextDecoder().decode(pf.head)).toBe("A".repeat(64));
     expect(new TextDecoder().decode(pf.tail)).toBe("C".repeat(32));
-    expect(await readBlobText(await pf.file)).toBe(big);
+    expect(await textOf(await pf.file)).toBe(big);
   });
 
   it("waits for the whole of a large trajectory-only file before loadXtc", async () => {
@@ -261,7 +280,7 @@ describe("MeganeDocWidget standalone load path", () => {
     const root = await settledState();
     expect(root.getAttribute("data-state")).toBe("ready");
     expect(loadFileProgressive).not.toHaveBeenCalled();
-    expect(await readBlobText(loadXtc.mock.calls[0][0])).toBe(big);
+    expect(await textOf(loadXtc.mock.calls[0][0])).toBe(big);
   });
 
   it("checks a large file's head for a foreign LAMMPS-prefixed name", async () => {

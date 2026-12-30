@@ -1,66 +1,55 @@
 /**
  * Per-atom vector channels (velocities, forces, momenta) of a file whose
- * frames stream lazily: they arrive with each decoded frame, so they are
- * collected here and offered to the load_vector node UI as they come in —
- * every channel the file carries, as an eager parse offers them at once.
+ * frames are decoded on demand. Each decoded frame carries its own
+ * (`Frame.vectors`), so the page holds vectors for exactly the frames the
+ * provider's cache holds, and a frame decoded again brings them back.
  */
 
-import type { VectorChannel } from "../types";
-import type { LazyFrameProvider } from "./LazyFrameProvider";
+import type { VectorChannel, VectorFrame } from "../types";
+import type { FrameProvider } from "../pipeline/types";
 
-/** How long decoded frames are batched before the channels are offered again, ms. */
-export const VECTOR_OFFER_DELAY_MS = 200;
+const NOT_DECODED = new Float32Array(0);
+
+/** Channel number `channel` of one frame, read from the provider's frame when asked for. */
+class StreamedVectorFrame implements VectorFrame {
+  constructor(
+    readonly frame: number,
+    private readonly provider: FrameProvider,
+    private readonly channel: number,
+  ) {}
+
+  /**
+   * Asking for a frame that is not decoded has the provider decode it, as for
+   * its positions; it is announced through `onFrameReady` when it is there.
+   */
+  get vectors(): Float32Array {
+    const stride = this.provider.meta.nAtoms * 3;
+    const all = this.provider.getFrame(this.frame)?.vectors;
+    return all?.subarray(this.channel * stride, (this.channel + 1) * stride) ?? NOT_DECODED;
+  }
+}
 
 /**
- * Collect `names` (the channels each decoded frame of `provider` carries,
- * concatenated in this order, `nAtoms * 3` values each) and hand them to
- * `offer`, frames in order, batched every `delayMs` so the pipeline does not
- * re-run per frame. `seed` holds frames already known (a structure's frame
- * 0), offered right away; a seeded channel the frames do not carry stays as
- * seeded (an extXYZ property only frame 0 declares, as the eager parse keeps
- * it).
+ * The channels to offer to the load_vector node for the file `provider`
+ * streams: `names`, which every decoded frame carries in this order, one entry
+ * per trajectory frame as an eager parse gives them. `seed` holds the channels
+ * of a structure's frame 0, which is not decoded through the provider; one the
+ * other frames do not carry stays as it is (an extXYZ property only frame 0
+ * declares).
  */
-export function streamVectorChannels(
-  provider: Pick<LazyFrameProvider, "setOnVectors">,
+export function streamedVectorChannels(
+  provider: FrameProvider,
   names: readonly string[],
-  nAtoms: number,
-  offer: (channels: VectorChannel[]) => void,
   seed: readonly VectorChannel[] = [],
-  delayMs = VECTOR_OFFER_DELAY_MS,
-): void {
-  const all = [...names, ...seed.map((c) => c.name).filter((n) => !names.includes(n))];
-  if (all.length === 0) return;
-  const stride = nAtoms * 3;
-  const collected = all.map(
-    (name) =>
-      new Map<number, Float32Array>(
-        (seed.find((c) => c.name === name)?.frames ?? []).map((f) => [f.frame, f.vectors]),
-      ),
-  );
-  let scheduled = false;
-  const flush = () => {
-    scheduled = false;
-    offer(
-      all.map((name, c) => ({
-        name,
-        frames: [...collected[c].entries()]
-          .sort((a, b) => a[0] - b[0])
-          .map(([frame, vectors]) => ({ frame, vectors })),
-      })),
+): VectorChannel[] {
+  const streamed = names.map((name, channel) => {
+    const frames: VectorFrame[] = Array.from(
+      { length: provider.meta.nFrames },
+      (_, frame) => new StreamedVectorFrame(frame, provider, channel),
     );
-  };
-  if (names.length > 0) {
-    provider.setOnVectors((frameId, vectors) => {
-      names.forEach((_, c) => {
-        if (vectors.length >= (c + 1) * stride) {
-          collected[c].set(frameId, vectors.slice(c * stride, (c + 1) * stride));
-        }
-      });
-      if (!scheduled) {
-        scheduled = true;
-        setTimeout(flush, delayMs);
-      }
-    });
-  }
-  if (collected.some((frames) => frames.size > 0)) flush();
+    const frame0 = seed.find((c) => c.name === name)?.frames[0];
+    if (frame0) frames[0] = frame0;
+    return { name, frames };
+  });
+  return [...streamed, ...seed.filter((c) => !names.includes(c.name))];
 }

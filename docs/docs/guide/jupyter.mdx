@@ -49,11 +49,11 @@ passed on its own: `megane.view_traj("trajectory.traj")`.
 
 ### Share a notebook with a playable trajectory
 
-By default the trajectory stays in the Python kernel and the widget asks for
-each frame as it is shown. That keeps the notebook small, but a notebook
-opened without a running kernel (for example one you send to someone else)
-shows a single frame and cannot play. Pass `embed_trajectory` to send every
-frame to the widget up front instead:
+By default the trajectory stays in the Python kernel, and the widget asks for
+the frames that playback comes to, a few ahead of the one on screen. That keeps
+the notebook small, but a notebook opened without a running kernel (for example
+one you send to someone else) shows a single frame and cannot play. Pass
+`embed_trajectory` to send every frame to the widget up front instead:
 
 ```python
 viewer = megane.view_traj("protein.pdb", xtc="trajectory.xtc", embed_trajectory=True)
@@ -352,7 +352,7 @@ The `measurement` dict contains: `type` (`"distance"`, `"angle"`, or `"dihedral"
 
 - **Re-running cells** — calling `viewer.set_pipeline(pipe)` again updates the displayed pipeline in-place without re-creating the widget.
 - **JupyterLab vs. classic Notebook** — Megane is tested on JupyterLab 4+. In classic Notebook, enable the `anywidget` extension if the viewer appears blank.
-- **Large trajectories** — the kernel loads the full trajectory into Python memory, and by default sends the widget one frame at a time. Keep large trajectories out of `embed_trajectory=True` (every frame would be written into the notebook), or use `"auto"`, which leaves anything over 20 MB in the kernel. For a trajectory too large for the kernel, open it in the standalone web app, which parses in a Web Worker and streams XTC and LAMMPS dump trajectories of 8 MB or more from the file on demand. See [Platform Support — UI features](../platform-support#ui-features).
+- **Large trajectories** — the kernel reads the frames of an XTC, DCD or NetCDF file from it as they are needed and loads any other trajectory into memory; the widget is sent only the frames it is about to show. Keep large trajectories out of `embed_trajectory=True` (every frame would be written into the notebook), or use `"auto"`, which leaves anything over 20 MB in the kernel. Open a trajectory that is too large for the kernel in the standalone web app, or from JupyterLab's file browser: both read the frames of a file of 8 MB or more from it when they are shown. See [Platform Support — UI features](../platform-support#ui-features).
 - **Sharing notebooks** — to hand over a notebook whose trajectory still plays, embed it (see [Share a notebook with a playable trajectory](#share-a-notebook-with-a-playable-trajectory)). Exported HTML (`File → Export → HTML`) contains the viewer only if the widget state was saved with the notebook; Megane does not add a static image of the view.
 
 ## Troubleshooting

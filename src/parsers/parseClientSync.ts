@@ -145,7 +145,7 @@ export async function parseStructureHead(
   _head: Uint8Array,
   _tail: Uint8Array,
   _totalSize: number,
-  _kind: import("./parseCore").LazyStructureKind | "traj",
+  _kind: import("./parseCore").FileStructureKind,
 ): Promise<StructureParseResult | null> {
   return null;
 }

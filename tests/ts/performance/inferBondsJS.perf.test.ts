@@ -30,6 +30,27 @@ function benchmark(fn: () => void, iterations: number = 5): number {
 }
 
 /**
+ * The fastest runs of `a` and `b` in ms. Other work on the machine only ever
+ * adds time, and on a busy CI runner more of it to one than to the other. They
+ * therefore take turns, 30 times and then on, for up to 3 s, until `b` takes
+ * less than `limit` times as long as `a`: enough turns give both a fast run.
+ */
+function fastest(a: () => void, b: () => void, limit: number): [number, number] {
+  let bestA = Infinity;
+  let bestB = Infinity;
+  const end = performance.now() + 3000;
+  for (let turn = 0; turn < 30 || (bestB >= bestA * limit && performance.now() < end); turn++) {
+    const start = performance.now();
+    a();
+    const between = performance.now();
+    b();
+    bestA = Math.min(bestA, between - start);
+    bestB = Math.min(bestB, performance.now() - between);
+  }
+  return [bestA, bestB];
+}
+
+/**
  * The 30fps frame budget the per-frame bond recalc has to fit in.
  *
  * GitHub-hosted runners are shared and noisy: the same 3k-atom PBC benchmark
@@ -61,26 +82,26 @@ describe("performance: inferBondsDistanceJS", () => {
 
   it("PBC inner loop is not dominated by per-pair minimum-image math", () => {
     // Regression guard: a previous version applied the full minimum-image
-    // transform (9 mults + 3 Math.round + 9 mults) to *every* candidate pair
-    // in the PBC inner loop, which made the PBC path 5–6× slower than the
-    // non-PBC path even for medium-sized systems where the cell list should
-    // dominate. The shift-based variant precomputes one shift vector per
-    // visited neighbor cell, so PBC vs non-PBC should run at comparable
-    // speed for the same atom count + density.
-    const { positions, elements } = generateAtoms(10_000, 50);
-    const box = new Float32Array([50, 0, 0, 0, 50, 0, 0, 0, 50]);
+    // transform (9 mults + 3 Math.round + 9 mults) to *every* candidate pair,
+    // which made the PBC path 5–6× slower than the non-PBC path. The repeats of
+    // a periodic cell are now laid out as extra atoms around the grid, and the
+    // scan has no periodic arithmetic in it.
+    const { positions, elements } = generateAtoms(10_000, 30);
+    const box = new Float32Array([30, 0, 0, 0, 30, 0, 0, 0, 30]);
 
-    const tNoPbc = benchmark(() => inferBondsDistanceJS(positions, elements, 10_000));
-    const tPbc = benchmark(() => inferBondsDistanceJS(positions, elements, 10_000, undefined, box));
+    // The extra atoms make it about 1.3×; the transform on every pair, 3.2×.
+    const limit = 2.2;
+    const [tNoPbc, tPbc] = fastest(
+      () => inferBondsDistanceJS(positions, elements, 10_000),
+      () => inferBondsDistanceJS(positions, elements, 10_000, undefined, box),
+      limit,
+    );
+    const ratio = tPbc / tNoPbc;
     console.log(
-      `  inferBondsDistanceJS 10k atoms: noPbc=${tNoPbc.toFixed(1)}ms, pbc=${tPbc.toFixed(1)}ms, ratio=${(tPbc / Math.max(tNoPbc, 0.5)).toFixed(2)}x`,
+      `  inferBondsDistanceJS 10k atoms: noPbc=${tNoPbc.toFixed(1)}ms, pbc=${tPbc.toFixed(1)}ms, ratio=${ratio.toFixed(2)}x`,
     );
 
-    // Allow up to 4× overhead for PBC vs non-PBC (cushion for noise + the
-    // unavoidable cost of the per-cell shift computation). A regression
-    // re-introducing per-pair min-image math would balloon this to ~5–7×.
-    const ratio = tPbc / Math.max(tNoPbc, 0.5);
-    expect(ratio).toBeLessThan(4);
+    expect(ratio).toBeLessThan(limit);
   });
 
   it("10,000 atoms completes under 2000ms", () => {

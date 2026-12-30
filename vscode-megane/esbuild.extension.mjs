@@ -19,6 +19,8 @@ const shared = {
   // `import("./sdkClient")` becomes `require("./sdkClient")`, resolved beside
   // extension.js; a native import() from CommonJS would need the extension.
   supported: { "dynamic-import": false },
+  // The WASM glue's default location for its .wasm; hostFiles.ts passes the bytes.
+  logOverride: { "empty-import-meta": "silent" },
   sourcemap: true,
   logLevel: "info",
 };

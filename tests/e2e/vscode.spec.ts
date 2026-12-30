@@ -18,7 +18,7 @@
 import { copyFileSync, existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "fs";
 import { join } from "path";
 import { fileURLToPath } from "url";
-import { test, expect } from "playwright/test";
+import { test, expect, type Frame } from "playwright/test";
 import {
   assertDomContract,
   defaultViewerContract,
@@ -110,19 +110,50 @@ const BINARY_PIPELINE_JSON = {
 };
 
 /**
- * A multi-frame XYZ larger than the extension's 8 MB head + 4 MB tail, so the
- * host posts it in pieces (src/hosts/progressiveFile.ts): frame 0 is drawn
- * from the head, and every frame must still be there once the rest arrives.
+ * A `.megane.json` with its structure and its trajectory in a file each. The
+ * webview gets the structure's bytes and asks for the trajectory's.
  */
-const PROGRESSIVE_XYZ = "progressive_1000x420.xyz";
-const PROGRESSIVE_ATOMS = 1000;
-const PROGRESSIVE_FRAMES = 420;
+const TRAJECTORY_PIPELINE = "ar4.megane.json";
+const TRAJECTORY_FRAMES = 40;
+const TRAJECTORY_PIPELINE_FILES: Record<string, string> = {
+  [TRAJECTORY_PIPELINE]: JSON.stringify({
+    version: 3,
+    nodes: [
+      { id: "s", type: "load_structure", fileName: "ar4.xyz", position: { x: 0, y: 0 } },
+      { id: "t", type: "load_trajectory", fileName: "ar4.lammpstrj", position: { x: 0, y: 200 } },
+      { id: "v", type: "viewport", position: { x: 400, y: 0 } },
+    ],
+    edges: [
+      { source: "s", sourceHandle: "particle", target: "t", targetHandle: "particle" },
+      { source: "s", sourceHandle: "particle", target: "v", targetHandle: "particle" },
+      { source: "t", sourceHandle: "trajectory", target: "v", targetHandle: "trajectory" },
+    ],
+  }),
+  "ar4.xyz": "4\n\n" + [0, 4, 8, 12].map((x) => `Ar ${x} 1 1\n`).join(""),
+  "ar4.lammpstrj": Array.from(
+    { length: TRAJECTORY_FRAMES },
+    (_, f) =>
+      `ITEM: TIMESTEP\n${f}\nITEM: NUMBER OF ATOMS\n4\n` +
+      "ITEM: BOX BOUNDS pp pp pp\n0 20\n0 20\n0 20\nITEM: ATOMS id type x y z\n" +
+      [0, 4, 8, 12].map((x, i) => `${i + 1} 1 ${x + f / 8} 1 1\n`).join(""),
+  ).join(""),
+};
 
-function progressiveXyz(): string {
+/**
+ * A multi-frame XYZ of more than 8 MiB, which the extension host only
+ * announces (`INLINE_BYTES` in vscode-megane/src/hostFiles.ts): the webview
+ * draws frame 0 from the first MiB and asks for the other frames as it shows
+ * them.
+ */
+const LARGE_XYZ = "large_1000x420.xyz";
+const LARGE_ATOMS = 1000;
+const LARGE_FRAMES = 420;
+
+function largeXyz(): string {
   const parts: string[] = [];
-  for (let f = 0; f < PROGRESSIVE_FRAMES; f++) {
-    parts.push(`${PROGRESSIVE_ATOMS}\nframe ${f}\n`);
-    for (let i = 0; i < PROGRESSIVE_ATOMS; i++) {
+  for (let f = 0; f < LARGE_FRAMES; f++) {
+    parts.push(`${LARGE_ATOMS}\nframe ${f}\n`);
+    for (let i = 0; i < LARGE_ATOMS; i++) {
       const x = (i % 10) * 3 + 0.1 * Math.sin(f + i);
       const y = (Math.floor(i / 10) % 10) * 3;
       const z = Math.floor(i / 100) * 3;
@@ -151,7 +182,10 @@ test.beforeAll(async () => {
     copyFileSync(join(REPO, "tests", "fixtures", f.file), join(WORKSPACE, f.file));
   }
   writeFileSync(join(WORKSPACE, BINARY_PIPELINE), JSON.stringify(BINARY_PIPELINE_JSON, null, 2));
-  writeFileSync(join(WORKSPACE, PROGRESSIVE_XYZ), progressiveXyz());
+  for (const [name, content] of Object.entries(TRAJECTORY_PIPELINE_FILES)) {
+    writeFileSync(join(WORKSPACE, name), content);
+  }
+  writeFileSync(join(WORKSPACE, LARGE_XYZ), largeXyz());
   for (const f of LAMMPS_PREFIX_FILES) {
     copyFileSync(join(REPO, "tests", "fixtures", f), join(WORKSPACE, f));
   }
@@ -162,20 +196,52 @@ test.beforeAll(async () => {
 test.afterAll(() => {
   stopCodeServer(cs);
   cs = null;
+  // The widget specs click their notebooks in the file list of this folder, and
+  // the list only has the rows that fit on the screen.
+  for (const f of [...Object.keys(TRAJECTORY_PIPELINE_FILES), LARGE_XYZ]) {
+    rmSync(join(WORKSPACE, f), { force: true });
+  }
 });
 
-test("a file larger than head + tail arrives in pieces and keeps every frame", async ({ page }) => {
-  expect(statSync(join(WORKSPACE, PROGRESSIVE_XYZ)).size).toBeGreaterThan(12 * 1024 * 1024);
-  const wv = await openVscodeFile(page, {
-    port: PORT,
-    file: PROGRESSIVE_XYZ,
-    waitTimeoutMs: 120_000,
-  });
+/** Go to a frame of the timeline and expect its first atom at `x`. */
+async function expectFirstAtomAt(wv: Frame, frame: number, x: number): Promise<void> {
+  const firstX = () =>
+    wv.evaluate((target) => {
+      const store = (
+        window as unknown as {
+          __megane_test_playback_store: {
+            getState: () => {
+              currentFrame: number;
+              currentFrameData: { positions: Float32Array } | null;
+              seekFrame: (frame: number) => void;
+            };
+          };
+        }
+      ).__megane_test_playback_store.getState();
+      if (store.currentFrame === target) return store.currentFrameData?.positions[0];
+      store.seekFrame(target);
+      return undefined;
+    }, frame);
+  await expect.poll(firstX, { message: `x of frame ${frame}` }).toBeCloseTo(x, 4);
+}
+
+test("a large file is read in parts, each frame from its own bytes", async ({ page }) => {
+  expect(statSync(join(WORKSPACE, LARGE_XYZ)).size).toBeGreaterThan(8 * 1024 * 1024);
+  const wv = await openVscodeFile(page, { port: PORT, file: LARGE_XYZ, waitTimeoutMs: 120_000 });
   const viewer = wv.locator('[data-testid="megane-viewer"]');
-  await expect(viewer).toHaveAttribute("data-atom-count", String(PROGRESSIVE_ATOMS));
-  await expect
-    .poll(async () => Number(await viewer.getAttribute("data-total-frames")), { timeout: 120_000 })
-    .toBe(PROGRESSIVE_FRAMES);
+  await expect(viewer).toHaveAttribute("data-atom-count", String(LARGE_ATOMS));
+  await expect(viewer).toHaveAttribute("data-total-frames", String(LARGE_FRAMES), {
+    timeout: 120_000,
+  });
+  for (const f of [LARGE_FRAMES - 1, 200, 7]) await expectFirstAtomAt(wv, f, 0.1 * Math.sin(f));
+});
+
+test("pipeline editor plays a .megane.json's separate trajectory file", async ({ page }) => {
+  const wv = await openVscodeFile(page, { port: PORT, file: TRAJECTORY_PIPELINE });
+  await assertDomContract(wv, [...defaultViewerContract({ expectedAtoms: 4, context: "vscode" })]);
+  const viewer = wv.locator('[data-testid="megane-viewer"]');
+  await expect(viewer).toHaveAttribute("data-total-frames", String(TRAJECTORY_FRAMES));
+  for (const f of [TRAJECTORY_FRAMES - 1, 9]) await expectFirstAtomAt(wv, f, f / 8);
 });
 
 for (const f of FORMATS) {

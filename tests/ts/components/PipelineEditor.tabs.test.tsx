@@ -30,7 +30,7 @@ vi.mock("@/components/PipelineChatBox", () => ({
   PipelineChatBox: () => <div data-testid="chat-stub">chat</div>,
 }));
 vi.mock("@/components/RenderModal", () => ({
-  RenderModal: () => null,
+  RenderModal: vi.fn(() => null),
 }));
 vi.mock("@/tour/MeganeTour", () => ({
   startTour: vi.fn(),
@@ -41,6 +41,7 @@ vi.mock("@/renderer/RenderCapture", () => ({
 }));
 
 import { PipelineEditor } from "@/components/PipelineEditor";
+import { RenderModal } from "@/components/RenderModal";
 import { usePipelineUIStore } from "@/stores/usePipelineUIStore";
 import { usePipelineStore } from "@/pipeline/store";
 
@@ -49,6 +50,22 @@ afterEach(() => {
   usePipelineUIStore.setState({ mode: "editor" });
   localStorage.clear();
   sessionStorage.clear();
+});
+
+describe("PipelineEditor — rendering", () => {
+  it("renders again only when its props change: the viewer renders on every frame", () => {
+    const props = {
+      collapsed: false,
+      onToggleCollapse: () => {},
+      rendererRef: { current: null },
+    };
+    const { rerender } = render(<PipelineEditor {...props} />);
+    vi.mocked(RenderModal).mockClear();
+    rerender(<PipelineEditor {...props} />);
+    expect(RenderModal).not.toHaveBeenCalled();
+    rerender(<PipelineEditor {...props} totalFrames={5} />);
+    expect(RenderModal).toHaveBeenCalled();
+  });
 });
 
 describe("PipelineEditor — tab switching", () => {

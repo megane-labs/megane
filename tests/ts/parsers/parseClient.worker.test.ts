@@ -9,6 +9,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import type { Frame0Request } from "@/parsers/parseMessages";
 
 const { state, FakeWorker } = vi.hoisted(() => {
   const state = {
@@ -108,7 +109,7 @@ describe("parseClient worker path", () => {
 
   it("splits the labels a structure result carries as text", async () => {
     const client = await freshClient();
-    state.result = { labels: null, labelsText: "HOH1\nHOH1\nNA2" };
+    state.result = { snapshot: {}, labels: null, labelsText: "HOH1\nHOH1\nNA2" };
     const out = (await client.parseStructureFile(fakeFile("x.pdb"))) as unknown as {
       labels: string[];
       labelsText?: string;
@@ -119,11 +120,85 @@ describe("parseClient worker path", () => {
 
   it("splits the labels of an indexed structure's frame 0", async () => {
     const client = await freshClient();
-    state.result = { index: { nFrames: 1 }, frame0: { labels: null, labelsText: "A\nB" } };
+    state.result = {
+      index: { nFrames: 1 },
+      frame0: { snapshot: {}, labels: null, labelsText: "A\nB" },
+    };
     const out = (await client.parseStructureText("ATOM", "x.pdb")) as unknown as {
       frame0: { labels: string[] };
     };
     expect(out.frame0.labels).toEqual(["A", "B"]);
+  });
+
+  describe("bonds the worker found", () => {
+    const pairs = new Uint32Array([0, 1]);
+    const box = new Float32Array([9, 0, 0, 0, 9, 0, 0, 0, 9]);
+    const elements = new Uint8Array([8, 1]);
+
+    /** The client, and the bond module it keeps them in. */
+    async function withBonds() {
+      const client = await freshClient();
+      return { client, ...(await import("@/pipeline/distanceBonds")) };
+    }
+
+    it("keeps those of a structure with its positions", async () => {
+      const { client, bondSearch, findBonds } = await withBonds();
+      const bonds = { pairs, shifts: null };
+      const snapshot = { nAtoms: 2, elements, positions: new Float32Array(6), box };
+      state.result = { snapshot, labels: null, bonds };
+      const out = await client.parseStructureFile(fakeFile("x.gro"));
+      expect("bonds" in out).toBe(false);
+      expect(findBonds(snapshot.positions, bondSearch(snapshot))).toBe(bonds);
+
+      const frame0 = { ...snapshot, positions: new Float32Array(6) };
+      state.result = { index: { nFrames: 1 }, frame0: { snapshot: frame0, labels: null, bonds } };
+      await client.indexStructureLazy(fakeFile("m.xyz"), "xyz");
+      expect(findBonds(frame0.positions, bondSearch(frame0))).toBe(bonds);
+    });
+
+    it("asks for those of a decoded frame, and keeps them for the cell they were found in", async () => {
+      const { client, bondSearch, findBonds } = await withBonds();
+      const search = bondSearch({ elements, nAtoms: 2, box });
+      const bonds = { pairs, shifts: new Int8Array(3) };
+      const decode = async (own?: Float32Array, wanted = search) => {
+        const positions = new Float32Array(6);
+        state.result = { positions, vectors: new Float32Array(0), box: own, bonds };
+        await client.decodeTrajectoryFrame(3, 5, wanted);
+        return positions;
+      };
+      expect(findBonds(await decode(), search)).toBe(bonds);
+      expect(state.lastReq).toMatchObject({ op: "decodeFrame", frame: 5, bondSearch: search });
+
+      const own = box.slice();
+      const positions = await decode(own);
+      expect(findBonds(positions, { ...search, box: own })).toBe(bonds);
+      expect(findBonds(positions, search)).not.toBe(bonds);
+
+      // The worker keeps the search, so only another one is sent again.
+      expect(state.lastReq).toMatchObject({ bondSearch: "same" });
+      const other = { ...search, scale: 1.1 };
+      expect(findBonds(await decode(undefined, other), other)).toBe(bonds);
+      expect(state.lastReq).toMatchObject({ bondSearch: other });
+    });
+
+    it("asks for those of a trajectory's frame 0", async () => {
+      const { client, bondSearch, findBonds } = await withBonds();
+      const search = bondSearch({ elements, nAtoms: 2, box });
+      const bonds = { pairs, shifts: null };
+      state.result = { positions: new Float32Array(6), bonds };
+      const positions = await client.decodeTrajectoryFrame0(fakeFile("t.xtc"), "xtc", 2, search);
+      expect(state.lastReq).toMatchObject({ op: "trajectoryFrame0", bondSearch: search });
+      expect(findBonds(positions!, search)).toBe(bonds);
+    });
+
+    it("asks for none without a search", async () => {
+      const client = await freshClient();
+      state.result = { positions: new Float32Array(6), vectors: new Float32Array(0) };
+      await client.decodeTrajectoryFrame(3, 5);
+      expect(state.lastReq).not.toHaveProperty("bondSearch");
+      await client.decodeTrajectoryFrame0(fakeFile("t.xtc"), "xtc", 2);
+      expect(state.lastReq).not.toHaveProperty("bondSearch");
+    });
   });
 
   it("resolves a structure parse via the worker", async () => {
@@ -279,16 +354,47 @@ describe("parseClient worker path", () => {
     expect(res?.kind).toBe("lammpstrj");
   });
 
-  it("returns null (full-read fallback) when trajectory indexing errors", async () => {
+  it("passes on what the worker says of a trajectory it cannot index", async () => {
     const client = await freshClient();
     state.mode = "err";
+    await expect(client.indexTrajectoryLazy(fakeFile("t.xtc"), "xtc", 4)).rejects.toThrow("boom");
+  });
+
+  it("returns null (eager fallback) when the worker crashes while it indexes", async () => {
+    state.mode = "crash";
+    const client = await freshClient();
     expect(await client.indexTrajectoryLazy(fakeFile("t.xtc"), "xtc", 4)).toBeNull();
+    const other = await freshClient();
+    expect(await other.indexStructureLazy(fakeFile("m.xyz"), "xyz")).toBeNull();
   });
 
   it("decodes frame 0 from a bounded prefix via the worker", async () => {
     const client = await freshClient();
     await client.decodeTrajectoryFrame0(fakeFile("t.xtc"), "xtc", 4);
     expect(state.lastReq?.op).toBe("trajectoryFrame0");
+  });
+
+  it("reads no more of an XTC for frame 0 than a frame of its atoms can take", async () => {
+    const client = await freshClient();
+    const MiB = 1024 * 1024;
+    const slice = vi.fn((_start: number, _end: number) => ({
+      arrayBuffer: async () => new ArrayBuffer(8),
+    }));
+    const read = () => slice.mock.calls.splice(0).map(([, end]) => end);
+    const file = { name: "t.xtc", size: 64 * MiB, slice } as unknown as File;
+    await client.decodeTrajectoryFrame0(file, "xtc", 1000);
+    expect(read()).toEqual([17024]);
+    await client.decodeTrajectoryFrame0(file, "lammpstrj", 1000);
+    expect(read()).toEqual([8 * MiB]);
+
+    // What such a prefix does not hold is not there, so there is nothing to grow it for.
+    state.mode = "err";
+    expect(await client.decodeTrajectoryFrame0(file, "xtc", 1000)).toBeNull();
+    expect(read()).toEqual([17024]);
+    expect(await client.decodeTrajectoryFrame0(file, "xtc", 1_000_000)).toBeNull();
+    expect(read()).toEqual([8 * MiB, 16_001_024]);
+    expect(await client.decodeTrajectoryFrame0(file, "lammpstrj", 1000)).toBeNull();
+    expect(read()).toEqual([8 * MiB, 16 * MiB, 32 * MiB, 64 * MiB]);
   });
 
   it("returns null when the frame-0 prefix decode errors and can't grow", async () => {
@@ -309,17 +415,19 @@ describe("parseClient worker path", () => {
     expect(typeof res?.handle.trajectoryId).toBe("number");
   });
 
-  it("returns null (eager fallback) when structure indexing errors", async () => {
+  it("passes on what the worker says of a structure file it cannot index", async () => {
     const client = await freshClient();
     state.mode = "err";
-    expect(await client.indexStructureLazy(fakeFile("m.xyz"), "xyz")).toBeNull();
+    await expect(client.indexStructureLazy(fakeFile("m.xyz"), "xyz")).rejects.toThrow("boom");
   });
 
   it("parses frame 0 from a prefix via the worker", async () => {
     const client = await freshClient();
-    const out = await client.parseStructurePrefix(fakeFile("m.xyz", 100), "xyz");
+    const out = await client.parseStructurePrefix(fakeFile("m.xyz", 3), "xyz");
     expect(out).toEqual({ tag: "worker" });
-    expect(state.lastReq?.op).toBe("structurePrefix");
+    const bytes = new Uint8Array([1, 2, 3]).buffer;
+    const request = { op: "frame0", kind: "xyz", bytes, headLength: 3, totalSize: 3 };
+    expect(state.lastReq).toMatchObject(request);
   });
 
   it("returns null when the prefix parse errors and the prefix can't grow", async () => {
@@ -329,56 +437,56 @@ describe("parseClient worker path", () => {
     expect(await client.parseStructurePrefix(fakeFile("m.xyz", 3), "xyz")).toBeNull();
   });
 
-  it("reads a tail chunk for a large PDB (to capture CONECT) but not for XYZ", async () => {
-    const client = await freshClient();
-    const bigFile = (name: string) => {
-      const slice = vi.fn(() => ({ text: async () => "L1\nL2\n" }));
-      const file = {
-        name,
-        size: 32 * 1024 * 1024, // larger than the 8MB prefix → head + tail
-        text: async () => "L1\nL2\n",
-        arrayBuffer: async () => new ArrayBuffer(0),
-        slice,
-      } as unknown as File;
-      return { file, slice };
-    };
-
-    const pdb = bigFile("big.pdb");
-    await client.parseStructurePrefix(pdb.file, "pdb");
-    expect(pdb.slice).toHaveBeenCalledTimes(2); // head + CONECT tail
-
-    const xyz = bigFile("big.xyz");
-    await client.parseStructurePrefix(xyz.file, "xyz");
-    expect(xyz.slice).toHaveBeenCalledTimes(1); // head only
-  });
-
-  it("parseStructureHead reads an ASE .traj's frame 0 from head and tail in the worker", async () => {
-    const client = await freshClient();
-    const head = new Uint8Array([1, 2, 3]);
-    const tail = new Uint8Array([9]);
-    const result = await client.parseStructureHead(head, tail, 100, "traj");
-    expect(result).toEqual({ tag: "worker" });
-    expect(state.lastReq).toMatchObject({ op: "trajFrame0", totalSize: 100 });
-    const req = state.lastReq as unknown as { head: ArrayBuffer; tail: ArrayBuffer };
-    expect(new Uint8Array(req.head)).toEqual(head);
-    expect(new Uint8Array(req.tail)).toEqual(tail);
-    // The caller's own chunks are copied, never transferred away.
-    expect(head.byteLength).toBe(3);
-  });
-
-  it("parses a .traj's frame 0 from its head and the tail holding the offset table", async () => {
+  it("reads the end of a large file too, for a PDB (CONECT) and a .traj (offset table)", async () => {
     const client = await freshClient();
     const MiB = 1024 * 1024;
-    const slice = vi.fn((start: number) => ({
-      arrayBuffer: async () => new Uint8Array([start === 0 ? 1 : 2]).buffer,
+    const slice = vi.fn((start: number, _end?: number) => ({
+      arrayBuffer: async () => new Uint8Array(start === 0 ? [1, 1] : [2]).buffer,
     }));
-    const file = { name: "big.traj", size: 32 * MiB, slice } as unknown as File;
-    expect(await client.parseStructurePrefix(file, "traj")).toEqual({ tag: "worker" });
-    expect(state.lastReq).toMatchObject({ op: "trajFrame0", totalSize: 32 * MiB });
-    expect(slice.mock.calls.map((c) => c[0])).toEqual([0, 31 * MiB]);
-    const req = state.lastReq as unknown as { head: ArrayBuffer; tail: ArrayBuffer };
-    expect(new Uint8Array(req.head)).toEqual(new Uint8Array([1]));
-    expect(new Uint8Array(req.tail)).toEqual(new Uint8Array([2]));
+    const file = { name: "big", size: 32 * MiB, slice } as unknown as File;
+    const read = async (kind: "pdb" | "traj" | "xyz" | "lammpstrj") => {
+      expect(await client.parseStructurePrefix(file, kind)).toEqual({ tag: "worker" });
+      const { op, kind: sent, bytes, headLength, totalSize } = state.lastReq as Frame0Request;
+      expect({ op, sent, headLength, totalSize }).toEqual({
+        op: "frame0",
+        sent: kind,
+        headLength: 8 * MiB,
+        totalSize: 32 * MiB,
+      });
+      return [slice.mock.calls.splice(0), Array.from(new Uint8Array(bytes))];
+    };
+    const head = [0, 8 * MiB];
+    expect(await read("pdb")).toEqual([
+      [head, [28 * MiB, undefined]],
+      [1, 1, 2],
+    ]);
+    expect(await read("traj")).toEqual([
+      [head, [31 * MiB, undefined]],
+      [1, 1, 2],
+    ]);
+    expect(await read("xyz")).toEqual([[head], [1, 1]]);
+    expect(await read("lammpstrj")).toEqual([[head], [1, 1]]);
+  });
+
+  it("parses frame 0 from the chunks of a host, which keeps them", async () => {
+    const client = await freshClient();
+    const head = new Uint8Array([1, 2, 3]);
+    const tail = new Uint8Array([8, 9]).subarray(1);
+    const parse = async (kind: "pdb" | "traj" | "xyz") => {
+      expect(await client.parseStructureHead(head, tail, 100, kind)).toEqual({ tag: "worker" });
+      const { op, bytes, headLength, totalSize } = state.lastReq as Frame0Request;
+      expect({ op, headLength, totalSize }).toEqual({
+        op: "frame0",
+        headLength: 3,
+        totalSize: 100,
+      });
+      expect(bytes).not.toBe(head.buffer);
+      return Array.from(new Uint8Array(bytes));
+    };
+    expect(await parse("traj")).toEqual([1, 2, 3, 9]);
+    expect(await parse("pdb")).toEqual([1, 2, 3, 9]);
+    expect(await parse("xyz")).toEqual([1, 2, 3]);
+    expect(head).toEqual(new Uint8Array([1, 2, 3]));
   });
 
   it("indexes a .traj in the worker from the File itself", async () => {
@@ -388,35 +496,6 @@ describe("parseClient worker path", () => {
     const res = await client.indexStructureLazy(file, "traj");
     expect(state.lastReq).toMatchObject({ op: "indexStructure", kind: "traj", file });
     expect(res?.handle).toMatchObject({ kind: "traj", index: { nFrames: 4 } });
-  });
-
-  it("parseStructureHead stitches a PDB head to its CONECT tail, trimming cut lines", async () => {
-    const client = await freshClient();
-    const enc = (s: string) => new TextEncoder().encode(s);
-    await client.parseStructureHead(
-      enc("ATOM 1\nATOM 2\nATO"),
-      enc("NDMDL\nCONECT 1 2\n"),
-      999,
-      "pdb",
-    );
-    expect(state.lastReq).toMatchObject({
-      op: "structurePrefix",
-      kind: "pdb",
-      text: "ATOM 1\nATOM 2\nCONECT 1 2\n",
-      isWholeFile: false,
-    });
-  });
-
-  it("parseStructureHead ignores the tail for XYZ and passes a whole-file head as is", async () => {
-    const client = await freshClient();
-    const enc = (s: string) => new TextEncoder().encode(s);
-    await client.parseStructureHead(enc("3\nc\nC 0 0 0"), enc("tail"), 11, "xyz");
-    expect(state.lastReq).toMatchObject({
-      op: "structurePrefix",
-      kind: "xyz",
-      text: "3\nc\nC 0 0 0",
-      isWholeFile: true,
-    });
   });
 
   it("parseStructureHead returns null when the chunks do not hold frame 0", async () => {

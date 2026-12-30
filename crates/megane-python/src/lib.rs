@@ -1,10 +1,13 @@
-use megane_core::formats::{StructureFormat, TrajectoryFormat};
+use megane_core::formats::{FormatInput, StructureFormat, TrajectoryFormat};
 use megane_core::parser::ParsedStructure;
+use megane_core::reader::TextSource;
 use megane_core::trajectory::VectorChannel;
-use numpy::ndarray::{Array1, Array2};
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::ndarray::{Array1, Array2, Array3};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
+use pyo3::types::PySlice;
 
 /// Vector channels as handed to Python: `[(name, [(n, 3) array per frame])]`.
 type PyVectorChannels = Vec<(String, Vec<Py<PyArray2<f32>>>)>;
@@ -30,17 +33,17 @@ struct PyStructure {
     /// coordinates stay absolute; this only positions the rendered cell.
     #[pyo3(get)]
     box_origin: Py<PyArray1<f32>>,
-    /// Extra-frame positions reshaped to `(n_frames, n_atoms*3)`. Populated only
-    /// for *uniform* trajectories; empty when `heterogeneous` (use the flat
-    /// arrays below, which can represent jagged frames).
+    /// Every frame of a *uniform* file as one `(n_frames + 1, n_atoms, 3)`
+    /// array, frame 0 first. Holds frame 0 only when `heterogeneous` (use the
+    /// flat arrays below, which can represent jagged frames).
     #[pyo3(get)]
-    frame_positions: Py<PyArray2<f32>>,
+    frames: Py<PyArray3<f32>>,
     /// Crystallographic symmetry operations as a list of `x,y,z` strings.
     /// Empty for formats that carry no space-group information.
     #[pyo3(get)]
     symmetry_ops: Vec<String>,
     /// True when frames differ in atom count, cell, or elements. When false the
-    /// consumer uses the rectangular `frame_positions` fast path.
+    /// consumer uses the rectangular `frames` fast path.
     #[pyo3(get)]
     heterogeneous: bool,
     /// Maximum atom count across all frames.
@@ -162,14 +165,24 @@ fn vector_channels_to_py(
         .collect()
 }
 
+#[pymethods]
+impl PyStructure {
+    /// The extra frames of `frames`, reshaped to `(n_frames, n_atoms*3)`.
+    #[getter]
+    fn frame_positions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let frames = self.frames.bind(py);
+        let n_frames = frames.len()?;
+        frames
+            .get_item(PySlice::new(py, 1, n_frames as isize, 1))?
+            .call_method1("reshape", (n_frames - 1, self.n_atoms * 3))
+    }
+}
+
 impl PyStructure {
     fn from_parsed(py: Python<'_>, data: ParsedStructure) -> PyResult<Self> {
         let n = data.n_atoms;
         let n_bonds = data.bonds.len();
-
-        let pos_array = Array2::from_shape_vec((n, 3), data.positions).map_err(|e| {
-            PyValueError::new_err(format!("failed to reshape positions into ({n}, 3): {e}"))
-        })?;
+        let n_frames = data.extra_frame_count();
 
         let elem_array = Array1::from_vec(data.elements);
 
@@ -192,11 +205,10 @@ impl PyStructure {
             .unwrap_or_else(|| vec![0.0f32; 3]);
         let box_origin_array = Array1::from_vec(origin_vec);
 
-        // Frame positions for multi-frame formats (e.g. .traj). Core already stores
-        // the extra frames as one contiguous buffer. For *uniform* trajectories it
-        // reshapes directly to (n_frames, n_atoms*3) — the existing fast path. For
-        // *heterogeneous* ones the frames are jagged and cannot be rectangular, so
-        // `frame_positions` is left empty and the flat + offsets arrays are used.
+        // Core stores the extra frames of a multi-frame file as one contiguous
+        // buffer. For *uniform* trajectories, frame 0 is put in front of them and
+        // all frames are one array. For *heterogeneous* ones the frames are jagged
+        // and cannot be rectangular, so the flat + offsets arrays are used.
         let hetero = data.hetero;
         let heterogeneous = hetero.is_some();
         let (varies_atoms, varies_cell, varies_topology) = hetero
@@ -204,26 +216,21 @@ impl PyStructure {
             .map(|h| (h.varies_atoms, h.varies_cell, h.varies_topology))
             .unwrap_or_default();
         let max_atoms = hetero.as_ref().map(|h| h.max_atoms as usize).unwrap_or(n);
-        let stride = n * 3;
-        let frame_flat = data.frame_positions_flat;
-
-        let (n_frames, frame_array, frame_flat_arr) = if let Some(h) = &hetero {
-            let n_frames = h.atom_offsets.len().saturating_sub(1);
-            // Rectangular reshape is impossible; expose the raw flat buffer instead.
-            let empty = Array2::<f32>::from_shape_vec((0, 0), vec![]).map_err(|e| {
-                PyValueError::new_err(format!("failed to create empty frame array: {e}"))
-            })?;
-            (n_frames, empty, Array1::from_vec(frame_flat))
+        let (rows, mut frames, frame_flat) = if heterogeneous {
+            (1, Vec::new(), data.frame_positions_flat)
         } else {
-            let n_frames = frame_flat.len().checked_div(stride).unwrap_or(0);
-            let frame_array =
-                Array2::from_shape_vec((n_frames, stride), frame_flat).map_err(|e| {
-                    PyValueError::new_err(format!(
-                        "failed to reshape frame_positions into ({n_frames}, {stride}): {e}"
-                    ))
-                })?;
-            (n_frames, frame_array, Array1::<f32>::from_vec(vec![]))
+            (n_frames + 1, data.frame_positions_flat, Vec::new())
         };
+        frames.splice(0..0, data.positions.iter().copied());
+        let frames = Array3::from_shape_vec((rows, n, 3), frames).map_err(|e| {
+            PyValueError::new_err(format!(
+                "failed to reshape frames into ({rows}, {n}, 3): {e}"
+            ))
+        })?;
+
+        let pos_array = Array2::from_shape_vec((n, 3), data.positions).map_err(|e| {
+            PyValueError::new_err(format!("failed to reshape positions into ({n}, 3): {e}"))
+        })?;
 
         let (frame_atom_offsets, frame_elements, frame_cells, frame_bond_offsets, frame_bonds) =
             match hetero {
@@ -265,11 +272,11 @@ impl PyStructure {
             bond_orders: bo_array.into_pyarray(py).into(),
             box_matrix: box_array.into_pyarray(py).into(),
             box_origin: box_origin_array.into_pyarray(py).into(),
-            frame_positions: frame_array.into_pyarray(py).into(),
+            frames: frames.into_pyarray(py).into(),
             symmetry_ops: data.symmetry_ops,
             heterogeneous,
             max_atoms,
-            frame_positions_flat: frame_flat_arr.into_pyarray(py).into(),
+            frame_positions_flat: Array1::from_vec(frame_flat).into_pyarray(py).into(),
             frame_atom_offsets: frame_atom_offsets.into_pyarray(py).into(),
             frame_elements: frame_elements.into_pyarray(py).into(),
             frame_cells: frame_cells.into_pyarray(py).into(),
@@ -300,6 +307,43 @@ impl PyStructure {
     }
 }
 
+/// What a parser takes: the contents of a file or, for a text format, the file
+/// itself, opened for reading text. A parser that reads such a file front to
+/// back never holds the whole of it.
+#[derive(FromPyObject)]
+enum FileInput<'py> {
+    Text(PyBackedStr),
+    Bytes(PyBackedBytes),
+    File { read: Bound<'py, PyAny> },
+}
+
+impl FileInput<'_> {
+    /// Call `parse` with the input. Its error becomes a `ValueError`; what the
+    /// file raises while it is read stays as it is.
+    fn parse<T>(self, parse: impl FnOnce(FormatInput) -> Result<T, String>) -> PyResult<T> {
+        let mut raised = None;
+        let parsed = match &self {
+            FileInput::Text(text) => parse((&**text).into()),
+            FileInput::Bytes(data) => parse((&**data).into()),
+            FileInput::File { read } => {
+                let mut read_part = |text: &mut String, len: usize| {
+                    let part: PyResult<PyBackedStr> =
+                        read.call1((len,)).and_then(|part| part.extract());
+                    part.map(|part| text.push_str(&part)).map_err(|e| {
+                        raised = Some(e);
+                        String::new()
+                    })
+                };
+                parse(FormatInput::Text(TextSource::Parts(&mut read_part)))
+            }
+        };
+        match raised {
+            Some(e) => Err(e),
+            None => parsed.map_err(PyValueError::new_err),
+        }
+    }
+}
+
 /// Generates one `#[pyfunction]` structure parser per
 /// `megane_core::for_each_structure_format!` entry (`parse_pdb`, `parse_gro`,
 /// …) plus `add_structure_parsers`, which registers them all on the module.
@@ -310,10 +354,8 @@ macro_rules! py_structure_parsers {
         $(
             $(#[doc = $doc])*
             #[pyfunction]
-            fn $binding(py: Python<'_>, $arg: $ty) -> PyResult<PyStructure> {
-                let data = StructureFormat::$variant
-                    .parse($arg.into())
-                    .map_err(PyValueError::new_err)?;
+            fn $binding(py: Python<'_>, $arg: FileInput<'_>) -> PyResult<PyStructure> {
+                let data = $arg.parse(|input| StructureFormat::$variant.parse(input))?;
                 PyStructure::from_parsed(py, data)
             }
         )*
@@ -335,10 +377,8 @@ macro_rules! py_trajectory_parsers {
         $(
             $(#[doc = $doc])*
             #[pyfunction]
-            fn $py(py: Python<'_>, $arg: $ty) -> PyResult<PyTrajectoryData> {
-                let traj = TrajectoryFormat::$variant
-                    .parse($arg.into())
-                    .map_err(PyValueError::new_err)?;
+            fn $py(py: Python<'_>, $arg: FileInput<'_>) -> PyResult<PyTrajectoryData> {
+                let traj = $arg.parse(|input| TrajectoryFormat::$variant.parse(input))?;
                 py_trajectory_from_data(py, traj)
             }
         )*
@@ -379,8 +419,6 @@ struct TrajectoryFile {
     frame_cells: Option<Vec<[f32; 9]>>,
 }
 
-/// Bytes read at a time while scanning an XTC's frame headers.
-const XTC_SCAN_WINDOW: usize = 4 * 1024 * 1024;
 /// First bytes read for a DCD / NetCDF header (read 4x longer while too short).
 const HEAD_BYTES: usize = 64 * 1024;
 
@@ -492,7 +530,7 @@ impl TrajectoryFile {
                 let mut builder = megane_core::xtc::XtcIndexBuilder::new();
                 while builder.next_offset() < file_len {
                     let start = builder.next_offset();
-                    let end = (start + XTC_SCAN_WINDOW as u64).min(file_len);
+                    let end = (start + builder.window_len() as u64).min(file_len);
                     let window = read_range(&mut file, start, end).map_err(io_err)?;
                     builder.scan(&window, end == file_len).map_err(err)?;
                     if end == file_len {

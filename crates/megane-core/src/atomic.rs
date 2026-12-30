@@ -370,6 +370,19 @@ fn ascii_symbol_to_atomic_num(first: char, second: Option<char>) -> u8 {
     ascii_indexed_symbol(first, second)
 }
 
+/// Atomic number of a whole element column in any case (`"FE"`, `"fe"`):
+/// `symbol_to_atomic_num(&capitalize(symbol))`, allocation-free for ASCII.
+pub(crate) fn any_case_symbol_to_atomic_num(symbol: &str) -> u8 {
+    if !symbol.is_ascii() {
+        return symbol_to_atomic_num(&capitalize(symbol));
+    }
+    let mut letters = symbol.chars();
+    match (letters.next(), letters.next(), letters.next()) {
+        (Some(first), second, None) => ascii_symbol_to_atomic_num(first, second),
+        _ => 0,
+    }
+}
+
 /// Elements an atom **name** may resolve to.
 ///
 /// An explicit element field can name any element, but an atom name is only
@@ -736,6 +749,22 @@ mod tests {
         assert_eq!(capitalize("h2o"), "H2o");
         // Non-ASCII input takes the Unicode fallback path.
         assert_eq!(capitalize("ça"), "Ça");
+    }
+
+    #[test]
+    fn any_case_symbols_resolve_like_capitalized_ones() {
+        let ascii = || (0..=0x7fu8).map(char::from);
+        let pairs = ascii().flat_map(|a| ascii().map(move |b| format!("{a}{b}")));
+        let others = ["", "Fe2", "fe ", "é", "éa", "Aé", "ﬁ", "\u{212a}"].map(String::from);
+        for symbol in ascii().map(String::from).chain(pairs).chain(others) {
+            assert_eq!(
+                any_case_symbol_to_atomic_num(&symbol),
+                symbol_to_atomic_num(&capitalize(&symbol)),
+                "{symbol:?}"
+            );
+        }
+        assert_eq!(any_case_symbol_to_atomic_num("FE"), 26);
+        assert_eq!(any_case_symbol_to_atomic_num("d"), 1);
     }
 
     #[test]

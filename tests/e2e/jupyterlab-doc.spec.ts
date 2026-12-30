@@ -353,17 +353,8 @@ test("hover tooltip renders beside the cursor", async ({ page }) => {
   await expectTooltipNearCursor(page);
 });
 
-/**
- * Regression: opening a second structure file after a first one used to
- * leave the singleton pipeline store in an inconsistent state because every
- * DocBody mutates it on mount and the previously-opened tab continued to
- * subscribe. The current tab's `MeganeReactView.onAfterShow` now re-runs
- * the load when activated, so switching tabs deterministically restores
- * the active document's data.
- */
-test("DocWidget recovers when switching between two open files", async ({ page }) => {
-  await openLabFile(page, { port: PORT, token: TOKEN, file: "1crn.pdb" });
-
+/** Open `file` in a tab of its own, or bring the tab it is open in to the front. */
+async function showLabTab(page: Page, file: string) {
   // JupyterLab does not expose its app instance globally; the megane
   // labextension publishes it on `window.jupyterapp` only when the page
   // sets `__MEGANE_TEST__=true` (set by `openLabFile`).
@@ -377,8 +368,18 @@ test("DocWidget recovers when switching between two open files", async ({ page }
       factory: "Megane Molecular Viewer",
     });
     return true;
-  }, "water.gro");
+  }, file);
   expect(opened, "labextension must expose window.jupyterapp under __MEGANE_TEST__").toBe(true);
+}
+
+/**
+ * Regression: opening a second structure file after a first one used to
+ * leave the pipeline store both tabs shared in an inconsistent state. Each tab
+ * has stores of its own (`jupyterlab-megane/src/tabStores.ts`).
+ */
+test("DocWidget recovers when switching between two open files", async ({ page }) => {
+  await openLabFile(page, { port: PORT, token: TOKEN, file: "1crn.pdb" });
+  await showLabTab(page, "water.gro");
 
   // Wait for a second viewer instance to mount and report a non-zero atom count.
   await page.waitForFunction(
@@ -406,6 +407,77 @@ test("DocWidget recovers when switching between two open files", async ({ page }
   });
   expect(visibleAtoms, "second-opened file should drive the visible viewer").toBeGreaterThan(0);
   expect(visibleAtoms).not.toBe(327);
+});
+
+/**
+ * A large file's frames are read from the file while they play. Another tab
+ * opened over it must not end that.
+ */
+test("a streamed trajectory still plays after another tab was in front", async ({ page }) => {
+  await page.addInitScript(() => {
+    // Stream this 3-frame file, which is far below the size it takes.
+    (globalThis as { __MEGANE_LAZY_XTC__?: boolean }).__MEGANE_LAZY_XTC__ = true;
+  });
+  await openLabFile(page, { port: PORT, token: TOKEN, file: "water_multiframe.xyz" });
+  const viewer = page.locator('[data-testid="megane-viewer"]:visible');
+  await expect(viewer).toHaveAttribute("data-total-frames", "3");
+
+  await showLabTab(page, "water.gro");
+  await expect(viewer).toHaveAttribute("data-total-frames", "0");
+  await showLabTab(page, "water_multiframe.xyz");
+  await expect(viewer).toHaveAttribute("data-total-frames", "3");
+
+  await page.locator('[data-testid="playback-seekbar"]:visible').focus();
+  await page.keyboard.press("End");
+  await expect(viewer).toHaveAttribute("data-current-frame", "2");
+  // The decoded frame, not only the timeline's position: the first tab's
+  // stores are the ones the test hook points at.
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const { __megane_test_playback_store: playback } = window as unknown as {
+          __megane_test_playback_store: {
+            getState(): { currentFrameData: { frameId: number; positions: Float32Array } | null };
+          };
+        };
+        const frame = playback.getState().currentFrameData;
+        return frame && [frame.frameId, Math.round(frame.positions[0] * 100)];
+      }),
+    )
+    .toEqual([2, 2]);
+});
+
+/**
+ * The tabs behind the one in front stay on the page, and so do their key
+ * handlers. React Flow, for one, takes the delete keys of the whole page.
+ */
+test("keys act on the tab in front, not on those behind it", async ({ page }) => {
+  const viewer = page.locator('[data-testid="megane-viewer"]:visible');
+  const bonds = viewer.locator('[data-testid="pipeline-node-add_bond"]');
+  /** Select the Add Bonds node of the tab in front, once its trajectory is there. */
+  const selectBonds = async (frames: string) => {
+    await expect(viewer).toHaveAttribute("data-total-frames", frames);
+    if ((await viewer.getByTestId("panel-pipeline").getAttribute("data-collapsed")) === "true") {
+      await viewer.getByTestId("panel-pipeline-toggle").click();
+    }
+    await viewer.getByTestId("pipeline-editor-tab-editor").click();
+    await bonds.click();
+    await expect(viewer.locator(".react-flow__node.selected")).toHaveCount(1);
+  };
+  await openLabFile(page, { port: PORT, token: TOKEN, file: "water_multiframe.xyz" });
+  await selectBonds("3");
+  await showLabTab(page, "water.traj");
+  await selectBonds("5");
+
+  await page.keyboard.press("Delete");
+  await expect(bonds).toHaveCount(0);
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await page.keyboard.press("ArrowRight");
+  await expect(viewer).toHaveAttribute("data-current-frame", "1");
+
+  await showLabTab(page, "water_multiframe.xyz");
+  await expect(bonds).toHaveCount(1);
+  await expect(viewer).toHaveAttribute("data-current-frame", "0");
 });
 
 /**

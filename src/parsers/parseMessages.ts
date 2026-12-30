@@ -9,10 +9,22 @@ import type {
   TrajectoryKind,
   TrajectoryIndexResult,
   LazyTrajectoryKind,
-  LazyStructureKind,
   FileStructureKind,
   StructureIndexResult,
 } from "./parseCore";
+import type { FrameIndex } from "./frameIndex";
+import type { DistanceBonds } from "./inferBondsJS";
+import type { PackedLabels } from "./labels";
+import type { BondSearch } from "../pipeline/distanceBonds";
+
+/**
+ * A parsed structure as the worker posts it: the labels as one text, and the
+ * bonds it is drawn with if its file lists none (`defaultBondsCore`), so that
+ * the page need not search for them.
+ */
+export interface PackedStructure extends StructureParseResult, PackedLabels {
+  bonds?: DistanceBonds;
+}
 
 /**
  * The WASM module a request initialises the worker with: the `.wasm` URL, the
@@ -20,6 +32,34 @@ import type {
  * `parseClient.ts`), or undefined for the worker's default.
  */
 export type WasmSource = string | WebAssembly.Module | undefined;
+
+/**
+ * What the worker gets of a file whose holder is not the browser (a
+ * `rangedFile`, which cannot be posted): it reads the bytes through the page,
+ * with {@link ReadRangeRequest}.
+ */
+export interface RangedFileRef {
+  size: number;
+  /** The file's frame index, when its holder built one. */
+  frames: FrameIndex | null;
+}
+
+/** Worker → page: read `[start, end)` of the ranged file `trajectoryId` decodes from. */
+export interface ReadRangeRequest {
+  op: "readRange";
+  readId: number;
+  trajectoryId: number;
+  start: number;
+  end: number;
+}
+
+/** Page → worker: the answer to a {@link ReadRangeRequest}: the bytes, or why there are none. */
+export interface ReadRangeReply {
+  op: "rangeBytes";
+  readId: number;
+  bytes?: ArrayBuffer;
+  error?: string;
+}
 
 /** Request: parse a structure file's already-read contents. */
 export interface StructureParseRequest {
@@ -68,15 +108,15 @@ export interface IndexTrajectoryFileRequest {
   /** XTC unless given. */
   kind?: LazyTrajectoryKind;
   trajectoryId: number;
-  file: Blob;
+  file: Blob | RangedFileRef;
   expectedNAtoms: number;
 }
 
 /**
  * Request: build a lazy structure-frame decoder (scans extra frames) AND parse
  * frame 0 in the same round-trip. Given the File, the worker reads it in
- * windows and per frame (`indexStructureFileCore`, `indexTrajFileCore`); given
- * bytes, it holds them (XYZ / PDB only: an ASE .traj needs its File).
+ * windows and per frame (`indexStructureFileCore`, `indexDumpStructureCore`,
+ * `indexTrajFileCore`); given bytes, it holds them (XYZ / PDB only).
  */
 export interface IndexStructureRequest {
   id: number;
@@ -88,39 +128,32 @@ export interface IndexStructureRequest {
   /** The file's bytes, held in the worker for its decoder's lifetime… */
   bytes?: ArrayBuffer;
   /** …or the file itself, indexed from windows and read per frame. */
-  file?: Blob;
+  file?: Blob | RangedFileRef;
 }
 
 /** Response for `indexStructure`: the extra-frame index plus frame 0's snapshot. */
 export interface IndexStructureResult {
   index: StructureIndexResult;
-  frame0: StructureParseResult;
+  frame0: PackedStructure;
 }
 
 /**
- * Request: parse ONLY frame 0 from a bounded prefix of a large multi-frame
- * structure file (for instant first paint). Fails if frame 0 is not fully
+ * Request: parse ONLY frame 0 of a large multi-frame structure file from its
+ * first and last bytes, for instant first paint. Fails if frame 0 is not fully
  * contained (the caller grows the prefix / falls back).
  */
-export interface StructurePrefixRequest {
+export interface Frame0Request {
   id: number;
-  op: "structurePrefix";
+  op: "frame0";
   wasm: WasmSource;
-  kind: LazyStructureKind;
-  text: string;
-  isWholeFile: boolean;
-}
-
-/**
- * Request: parse ONLY frame 0 of an ASE `.traj` from the file's head and tail
- * bytes (`totalSize` long in all), before the rest of the file has arrived.
- */
-export interface TrajFrame0Request {
-  id: number;
-  op: "trajFrame0";
-  wasm: WasmSource;
-  head: ArrayBuffer;
-  tail: ArrayBuffer;
+  kind: FileStructureKind;
+  /**
+   * The file's first `headLength` bytes. Behind them, its last ones if they are
+   * needed: a PDB's CONECT records or the offset table of an ASE `.traj`.
+   */
+  bytes: ArrayBuffer;
+  headLength: number;
+  /** How long the whole file is. */
   totalSize: number;
 }
 
@@ -132,11 +165,14 @@ export interface TrajectoryFrame0Request {
   kind: LazyTrajectoryKind;
   bytes: ArrayBuffer;
   expectedNAtoms: number;
+  /** Find the frame's bonds as well. */
+  bondSearch?: BondSearch;
 }
 
-/** Response for `trajectoryFrame0`: frame 0's positions. */
+/** Response for `trajectoryFrame0`: frame 0's positions, and its bonds if asked for. */
 export interface TrajectoryFrame0Result {
   positions: Float32Array;
+  bonds?: DistanceBonds;
 }
 
 /** Request: decode a single frame from a previously-indexed trajectory. */
@@ -145,6 +181,11 @@ export interface DecodeFrameRequest {
   op: "decodeFrame";
   trajectoryId: number;
   frame: number;
+  /**
+   * Find the frame's bonds as well, in its own cell if it carries one. `"same"`
+   * is the search of the request before that had one.
+   */
+  bondSearch?: BondSearch | "same";
 }
 
 /**
@@ -168,15 +209,14 @@ export interface DisposeTrajectoryRequest {
 export type ParseRequest =
   | StructureParseRequest
   | TrajectoryParseRequest
-  | StructurePrefixRequest
+  | Frame0Request
   | TrajectoryFrame0Request
   | IndexStructureRequest
   | IndexTrajectoryRequest
   | IndexTrajectoryFileRequest
   | DecodeFrameRequest
   | DisposeTrajectoryRequest
-  | InitRequest
-  | TrajFrame0Request;
+  | InitRequest;
 
 /** Response payload for a `decodeFrame` request: one frame's positions (+ vectors). */
 export interface DecodeFrameResult {
@@ -188,6 +228,8 @@ export interface DecodeFrameResult {
   vectorChannelCount: number;
   /** This frame's cell, when the trajectory carries one per frame. */
   box?: Float32Array;
+  /** The frame's bonds, if asked for. */
+  bonds?: DistanceBonds;
 }
 
 export interface ParseResponse {
@@ -196,17 +238,16 @@ export interface ParseResponse {
   op:
     | "structure"
     | "trajectory"
-    | "structurePrefix"
+    | "frame0"
     | "trajectoryFrame0"
     | "indexStructure"
     | "indexTrajectory"
     | "indexTrajectoryFile"
     | "decodeFrame"
     | "disposeTrajectory"
-    | "init"
-    | "trajFrame0";
+    | "init";
   result?:
-    | StructureParseResult
+    | PackedStructure
     | XTCParseResult
     | TrajectoryIndexResult
     | IndexStructureResult

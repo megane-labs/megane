@@ -10,7 +10,13 @@
 import path from "path";
 import { fileURLToPath } from "url";
 import wasm from "vite-plugin-wasm";
-import type { Alias, Plugin, PluginOption, UserConfig } from "vite";
+import {
+  transformWithEsbuild,
+  type Alias,
+  type Plugin,
+  type PluginOption,
+  type UserConfig,
+} from "vite";
 
 /** Absolute path of the repository root (the directory holding this file). */
 export const repoRoot = path.dirname(fileURLToPath(import.meta.url));
@@ -31,6 +37,29 @@ export function syncParseAlias(): Alias {
   return {
     find: /\.\/parseClient$/,
     replacement: path.resolve(repoRoot, "src/parsers/parseClientSync.ts"),
+  };
+}
+
+/**
+ * `resolve.alias` entry for the viewer's Jupyter widget: leave the WASM parsers
+ * out (see src/parsers/wasmUnavailable.ts).
+ */
+export function noWasmAlias(): Alias {
+  return {
+    find: /^\.\.\/\.\.\/crates\/megane-wasm\/pkg$/,
+    replacement: path.resolve(repoRoot, "src/parsers/wasmUnavailable.ts"),
+  };
+}
+
+/**
+ * `resolve.alias` entry for the viewer's Jupyter widget, which does not mount
+ * the graph editor: leave its library out, of which the pipeline store calls a
+ * few functions (see src/pipeline/graphEditorUnavailable.ts).
+ */
+export function noGraphEditorAlias(): Alias {
+  return {
+    find: /^@xyflow\/react$/,
+    replacement: path.resolve(repoRoot, "src/pipeline/graphEditorUnavailable.ts"),
   };
 }
 
@@ -109,6 +138,25 @@ export function forbidWorkerFiles(): Plugin {
           );
         }
       }
+    },
+  };
+}
+
+/**
+ * Plugin for the Jupyter widgets, whose bundle goes to the browser as it is,
+ * with every viewer in a notebook: finish the minification. Vite leaves the
+ * whitespace in an ES library, for the sake of the bundler that is to come. The
+ * output is ASCII, since one character outside Latin-1 has the browser keep the
+ * whole source in two bytes per character.
+ */
+export function minifyWhitespace(): Plugin {
+  return {
+    name: "megane-minify-whitespace",
+    apply: "build",
+    renderChunk: {
+      order: "post",
+      handler: (code, chunk) =>
+        transformWithEsbuild(code, chunk.fileName, { minifyWhitespace: true, charset: "ascii" }),
     },
   };
 }
