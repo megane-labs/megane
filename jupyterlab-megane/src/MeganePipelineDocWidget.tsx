@@ -6,16 +6,15 @@ import { MeganeViewer } from "@megane/components/MeganeViewer";
 import { ErrorBoundary } from "@megane/components/ErrorBoundary";
 import { useMeganeLocal } from "@megane/hooks/useMeganeLocal";
 import { useTemplateData } from "@megane/hooks/useTemplateData";
-import { usePipelineStore } from "@megane/pipeline/store";
 import { useTour } from "@megane/tour/useTour";
 import "@megane/styles/megane.css";
 import { prewarmParseWorker } from "@megane/parsers/structure";
-import { usePlaybackStore } from "@megane/stores/usePlaybackStore";
+import { MeganeProvider, usePipelineStoreApi } from "@megane/stores/MeganeProvider";
 import type { SelectionState, Measurement } from "@megane/types";
 import { ensureWasmUrl } from "./wasmLoader";
 import type { ServerRequest } from "./serverFileBytes";
 import { createSubscription, createFrameSubscription } from "./frameSubscription";
-import { TabStoreCache } from "./tabStoreCache";
+import { TabStores } from "./tabStores";
 import {
   basename,
   dirname,
@@ -27,8 +26,6 @@ interface DocBodyProps {
   context: DocumentRegistry.Context;
   contents: Contents.IManager;
   request: ServerRequest;
-  /** This tab's copy of the shared pipeline store (see MeganeDocWidget). */
-  storeCache: TabStoreCache;
   onFrameChange?: (frame: number) => void;
   onSelectionChange?: (selection: SelectionState) => void;
   onMeasurementChange?: (measurement: Measurement | null) => void;
@@ -40,11 +37,11 @@ function DocBody({
   context,
   contents,
   request,
-  storeCache,
   onFrameChange,
   onSelectionChange,
   onMeasurementChange,
 }: DocBodyProps): JSX.Element {
+  const pipelineApi = usePipelineStoreApi();
   const [state, setState] = useState<LoadState>("loading");
   useTour({ host: "jupyterlab" });
   // The pipeline itself opens through `openFile`; the local loader is only
@@ -61,48 +58,35 @@ function DocBody({
         await context.ready;
         if (token.cancelled) return;
 
-        // Same reasoning as MeganeDocWidget: the pipeline store is a
-        // singleton shared across documents, so we start every open
-        // from a clean default before deserialize installs the new
-        // graph. If JSON.parse below throws, we still want subsequent
-        // documents to land in a sane state.
-        storeCache.claim();
-        usePipelineStore.getState().reset();
-
         const pipelineText = context.model.toString();
         const pipeline = JSON.parse(pipelineText) as MinimalSerializedPipeline;
         const dir = dirname(context.path);
 
         // Resolve every file-bearing node's referenced file (structure,
         // trajectory, topology, grid, spectrum, vectors) under the pipeline
-        // file's directory and pull them through the Jupyter Contents service
-        // in parallel. We delegate the rest (deserialize, parse,
-        // setNodeSnapshot) to the shared `usePipelineStore.openFile` entry
-        // point.
-        const companions = await fetchPipelineCompanions(contents, request, pipeline, dir);
-        if (token.cancelled) return;
-
+        // file's directory and pull them through the Jupyter Contents service.
+        // We delegate the rest (deserialize, parse, setNodeSnapshot) to the
+        // shared `openFile` entry point, which draws the structures and then
+        // attaches each other file as it arrives.
         const meganeFile = new File([pipelineText], basename(context.path), {
           type: "application/json",
         });
-        await usePipelineStore.getState().openFile(meganeFile, { companions });
-
-        if (token.cancelled) return;
-        storeCache.capture();
-        setState("ready");
+        const showViewer = () => {
+          if (!token.cancelled) setState("ready");
+        };
+        await pipelineApi.getState().openFile(meganeFile, {
+          companions: fetchPipelineCompanions(contents, request, pipeline, dir),
+          onStructuresShown: showViewer,
+        });
+        showViewer(); // a pipeline without a structure
       } catch (err) {
-        // Reset the store again so a half-deserialized pipeline (e.g.
-        // deserialize ran but a companion parse threw) doesn't leak
-        // into the next document the user opens. Claim the store first so
-        // the tab that held it keeps its state when the failure struck early.
-        storeCache.claim();
-        usePipelineStore.getState().reset();
-        if (!token.cancelled) {
-          setState({ error: err instanceof Error ? err.message : String(err) });
-        }
+        if (token.cancelled) return;
+        // The error takes the viewer's place: free what was loaded before it.
+        pipelineApi.getState().reset();
+        setState({ error: err instanceof Error ? err.message : String(err) });
       }
     },
-    [context, contents, request, storeCache],
+    [context, contents, request, pipelineApi],
   );
 
   useEffect(() => {
@@ -110,13 +94,16 @@ function DocBody({
     void parseAndLoad(activeToken);
     return () => {
       activeToken.cancelled = true;
-      storeCache.release();
     };
-  }, [parseAndLoad, storeCache]);
+  }, [parseAndLoad]);
 
-  const handleUploadStructure = useCallback((file: File) => {
-    void usePipelineStore.getState().openFile(file, { mode: "merge" });
-  }, []);
+  const handleUploadStructure = useCallback(
+    (file: File, preParsed?: unknown) => {
+      // A file the Load Structure node has parsed itself is on screen already.
+      if (!preParsed) void pipelineApi.getState().openFile(file, { mode: "merge" });
+    },
+    [pipelineApi],
+  );
 
   if (typeof state === "object") {
     return (
@@ -161,7 +148,7 @@ function DocBody({
 }
 
 export class MeganePipelineReactView extends ReactWidget {
-  private readonly storeCache = new TabStoreCache();
+  private readonly tab = new TabStores();
   private readonly _frameSub = createFrameSubscription();
   private readonly _selectionSub = createSubscription<SelectionState>();
   private readonly _measurementSub = createSubscription<Measurement | null>();
@@ -177,7 +164,7 @@ export class MeganePipelineReactView extends ReactWidget {
 
   /** Programmatically seek the viewer to a specific trajectory frame. */
   seekFrame(index: number): void {
-    usePlaybackStore.getState().seekFrame(index);
+    this.tab.stores.playback.getState().seekFrame(index);
   }
 
   private readonly _handleFrameChange = (frame: number): void => {
@@ -201,30 +188,35 @@ export class MeganePipelineReactView extends ReactWidget {
     this.addClass("megane-jupyter-doc");
   }
 
-  /** The tab became visible: put its state back into the shared store. */
   protected onAfterShow(msg: import("@lumino/messaging").Message): void {
     super.onAfterShow(msg);
-    this.storeCache.restore();
+    this.tab.show();
   }
 
-  /** The tab is being hidden: keep the edits made in it for its next show. */
   protected onBeforeHide(msg: import("@lumino/messaging").Message): void {
-    this.storeCache.save();
+    this.tab.hide();
     super.onBeforeHide(msg);
+  }
+
+  dispose(): void {
+    if (this.isDisposed) return;
+    super.dispose();
+    this.tab.close();
   }
 
   protected render(): JSX.Element {
     return (
       <ErrorBoundary context="jupyterlab-pipeline">
-        <DocBody
-          context={this.context}
-          contents={this.contents}
-          request={this.request}
-          storeCache={this.storeCache}
-          onFrameChange={this._handleFrameChange}
-          onSelectionChange={this._handleSelectionChange}
-          onMeasurementChange={this._handleMeasurementChange}
-        />
+        <MeganeProvider stores={this.tab.stores}>
+          <DocBody
+            context={this.context}
+            contents={this.contents}
+            request={this.request}
+            onFrameChange={this._handleFrameChange}
+            onSelectionChange={this._handleSelectionChange}
+            onMeasurementChange={this._handleMeasurementChange}
+          />
+        </MeganeProvider>
       </ErrorBoundary>
     );
   }

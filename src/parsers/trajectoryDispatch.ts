@@ -1,11 +1,10 @@
 /**
- * One trajectory open path for every host.
+ * Parse a whole trajectory file, whatever its format.
  *
- * The webapp's `useMeganeLocal.loadXtc`, `openFile`'s trajectory branch and the
- * `.megane.json` companion loader all need the same two steps: pick the parser
- * from the file name, and — for a variable-atom LAMMPS dump — map the raw
- * per-frame type ids to elements via the loaded structure. Keeping both here
- * means a dump opened through any of them renders identically.
+ * What `loadTrajectoryFile` (`src/pipeline/streamingLoad.ts`), which reads the
+ * trajectories opened on every host, does with a file it does not stream: pick
+ * the parser from the file name, and — for a variable-atom LAMMPS dump — map
+ * the raw per-frame type ids to elements via the loaded structure.
  */
 
 import { parseXTCFile, parseDCDFile, parseLammpstrjFile, parseNetCDFFile } from "./xtc";

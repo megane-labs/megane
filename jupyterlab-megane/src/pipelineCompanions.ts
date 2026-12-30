@@ -9,8 +9,8 @@
 
 import type { Contents } from "@jupyterlab/services";
 import { companionFileName } from "@megane/pipeline/companionFiles";
-import { fileFromBytes } from "@megane/parsers/fileBytes";
-import { readServerFileBytes, type ServerRequest } from "./serverFileBytes";
+import type { PendingFile } from "@megane/pipeline/openFile";
+import { readServerFileBlob, type ServerRequest } from "./serverFileBytes";
 
 export interface MinimalSerializedPipeline {
   version?: number;
@@ -75,20 +75,31 @@ export async function fetchCompanion(
   path: string,
 ): Promise<File | null> {
   try {
-    return fileFromBytes(await readServerFileBytes(contents, request, path), basename(path));
+    return new File([await readServerFileBlob(contents, request, path)], basename(path));
   } catch {
     return null;
   }
 }
 
-/** Fetch every companion of `pipeline` in parallel, dropping unreadable ones. */
-export async function fetchPipelineCompanions(
+/**
+ * Start fetching every companion of `pipeline`: the structures first, since
+ * they are what is drawn first, and the others together once those are in. An
+ * unreadable one resolves to `null`.
+ */
+export function fetchPipelineCompanions(
   contents: Contents.IManager,
   request: ServerRequest,
   pipeline: MinimalSerializedPipeline,
   dir: string,
-): Promise<File[]> {
-  const targets = collectCompanionTargets(pipeline, dir);
-  const fetched = await Promise.all(targets.map((p) => fetchCompanion(contents, request, p)));
-  return fetched.filter((f): f is File => f !== null);
+): PendingFile[] {
+  const structureNodes = pipeline.nodes?.filter((n) => n.type === "load_structure");
+  const structures = collectCompanionTargets({ nodes: structureNodes }, dir);
+  const others = collectCompanionTargets(pipeline, dir).filter((p) => !structures.includes(p));
+  const fetchAll = (paths: string[], after: Promise<unknown>): PendingFile[] =>
+    paths.map((path) => ({
+      name: basename(path),
+      file: after.then(() => fetchCompanion(contents, request, path)),
+    }));
+  const first = fetchAll(structures, Promise.resolve());
+  return [...first, ...fetchAll(others, Promise.all(first.map((companion) => companion.file)))];
 }

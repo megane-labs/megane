@@ -1,30 +1,25 @@
 /**
  * WebSocket-based frame provider for streaming trajectory playback.
- * Fetches frames on-demand via the `request_frame` WebSocket command
- * and caches recently accessed frames in an LRU cache.
+ * Fetches the frames the player asks for, and the ones it reaches next (see
+ * `ReadAheadFrameProvider`), with the `request_frame` WebSocket command.
  *
  * Designed to work with an external WebSocketClient - does not create
  * its own WebSocket connection. The owning hook (useMeganeWebSocket)
- * feeds received frames via `receiveFrame()` and sends requests via
- * the shared client.
+ * feeds received frames via `receiveFrame()` and reports a dropped connection
+ * via `connectionLost()`; requests go out through the shared client.
  */
 
 import type { Frame, TrajectoryMeta } from "../types";
-import { frameBytes, type FrameProvider } from "../pipeline/types";
 import type { WebSocketClient } from "./WebSocketClient";
-import { frameCacheCapacity } from "./frameCacheCapacity";
+import { ReadAheadFrameProvider } from "./ReadAheadFrameProvider";
 
 const DEFAULT_CACHE_SIZE = 128;
 
-export class StreamFrameProvider implements FrameProvider {
-  readonly kind = "stream" as const;
-  meta: TrajectoryMeta;
+/** How long playback waits for a server that sends nothing at all. */
+const ANSWER_TIMEOUT_MS = 10_000;
 
-  private client: WebSocketClient;
-  private cache: Map<number, Frame> = new Map();
-  private cacheOrder: number[] = [];
-  private maxCacheSize: number;
-  private onFrameReady: ((frame: Frame) => void) | null = null;
+export class StreamFrameProvider extends ReadAheadFrameProvider {
+  private readonly client: WebSocketClient;
 
   /**
    * `maxCacheSize` caps the cache in frames; it is capped in bytes too (see
@@ -36,64 +31,32 @@ export class StreamFrameProvider implements FrameProvider {
     maxCacheSize = DEFAULT_CACHE_SIZE,
     maxCacheBytes?: number,
   ) {
+    super(meta, { maxCacheSize, maxCacheBytes, answerTimeoutMs: ANSWER_TIMEOUT_MS });
     this.client = client;
-    this.meta = meta;
-    this.maxCacheSize = frameCacheCapacity(meta.nAtoms, maxCacheSize, maxCacheBytes);
-  }
-
-  /** Register a callback for when an async frame arrives. */
-  setOnFrameReady(callback: (frame: Frame) => void): void {
-    this.onFrameReady = callback;
-  }
-
-  /** Get a frame by index. Returns cached frame or null (async fetch). */
-  getFrame(index: number): Frame | null {
-    const cached = this.cache.get(index);
-    if (cached) return cached;
-
-    // Request frame from server via shared WebSocket client
-    this.client.send({ type: "request_frame", frame: index });
-    return null;
+    this.getFrame(0);
   }
 
   /** Called by the owning hook when a frame is received from WebSocket. */
   receiveFrame(frame: Frame): void {
-    this.cacheFrame(frame);
-    this.onFrameReady?.(frame);
-  }
-
-  /** Bytes of the decoded frames in the cache. */
-  heldBytes(): number {
-    let bytes = 0;
-    for (const f of this.cache.values()) bytes += frameBytes(f);
-    return bytes;
-  }
-
-  /** Clear the frame cache. */
-  clear(): void {
-    this.cache.clear();
-    this.cacheOrder = [];
-  }
-
-  /** Add a frame to the LRU cache. */
-  private cacheFrame(frame: Frame): void {
-    const id = frame.frameId;
-
-    if (this.cache.has(id)) {
-      this.cacheOrder = this.cacheOrder.filter((i) => i !== id);
-      this.cacheOrder.push(id);
-      this.cache.set(id, frame);
-      return;
-    }
-
-    while (this.cacheOrder.length >= this.maxCacheSize) {
-      const evicted = this.cacheOrder.shift();
-      if (evicted !== undefined) {
-        this.cache.delete(evicted);
+    if (this.inflight.has(frame.frameId)) {
+      // The server answers in the order of the requests and leaves out a frame
+      // it cannot read, so one asked for before this frame will not come.
+      for (const index of this.inflight) {
+        if (index === frame.frameId) break;
+        this.fail(index);
       }
     }
+    this.deliver(frame);
+  }
 
-    this.cache.set(id, frame);
-    this.cacheOrder.push(id);
+  /** Called by the owning hook when the connection drops: no request is answered any more. */
+  connectionLost(): void {
+    this.dropRequests();
+  }
+
+  protected fetchFrames(indices: number[]): void {
+    for (const frame of indices) {
+      if (!this.client.send({ type: "request_frame", frame })) this.fail(frame);
+    }
   }
 }

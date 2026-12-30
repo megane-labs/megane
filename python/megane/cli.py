@@ -117,7 +117,9 @@ def main() -> None:
 
         import uvicorn
 
-        uvicorn.run(app, host=host, port=args.port, log_level="info")
+        # Deflating coordinates makes them about 40 % smaller, but takes longer
+        # than sending them as they are, except over a slow link.
+        uvicorn.run(app, host=host, port=args.port, log_level="info", ws_per_message_deflate=False)
 
 
 if __name__ == "__main__":

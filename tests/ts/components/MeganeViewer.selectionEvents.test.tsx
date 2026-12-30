@@ -9,12 +9,8 @@ vi.mock("@/components/Timeline", () => ({ Timeline: vi.fn(() => null) }));
 vi.mock("@/components/PipelineEditor", () => ({ PipelineEditor: vi.fn(() => null) }));
 vi.mock("@/parsers/inferBondsJS", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/parsers/inferBondsJS")>()),
-  inferBondsDistanceJS: vi.fn(() => new Uint32Array(0)),
+  inferDistanceBonds: vi.fn(() => ({ pairs: new Uint32Array(0), shifts: null })),
 }));
-vi.mock("@/pipeline/executors/addBond", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/pipeline/executors/addBond")>();
-  return { ...actual, processPbcBonds: vi.fn() };
-});
 
 import { MeganeViewer } from "@/components/MeganeViewer";
 import { Viewport } from "@/components/Viewport";

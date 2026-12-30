@@ -135,6 +135,9 @@ export function setSpriteText(
 
 /** Dispose a sprite made by {@link makeTextSprite}, and its texture if it owns it. */
 export function disposeTextSprite(sprite: THREE.Sprite): void {
+  // The geometry all sprites share holds the renderers that drew it (see
+  // CellAxesRenderer).
+  sprite.geometry.dispose();
   if (sprite.material.userData.ownsMap) sprite.material.map?.dispose();
   sprite.material.dispose();
   sprite.removeFromParent();

@@ -535,7 +535,14 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             if cmd == "request_frame" and traj is not None:
                 frame_idx = msg.get("frame")
                 if isinstance(frame_idx, int) and 0 <= frame_idx < traj.n_frames:
-                    await websocket.send_bytes(encode_trajectory_frame(traj, frame_idx))
+                    try:
+                        frame = encode_trajectory_frame(traj, frame_idx)
+                    except (OSError, ValueError) as e:
+                        # Viewers ask for frames ahead of time: one that cannot
+                        # be read must not cost them the ones that can.
+                        logger.warning("Skipping frame %d: %s", frame_idx, e)
+                        continue
+                    await websocket.send_bytes(frame)
 
             elif cmd == "stream" and traj is not None:
                 # Cancel any existing stream

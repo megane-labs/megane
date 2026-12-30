@@ -66,7 +66,7 @@ Ten typed channels flow through pipeline edges. Defined in `src/pipeline/types.t
 | `trajectory` | `TrajectoryData` | `provider` (FrameProvider), `meta`, `source` | LoadStructure, LoadTrajectory, Streaming, Symmetry, Wrap, Replicate | Symmetry, Wrap, Replicate, Viewport |
 | `label` | `LabelData` | `labels[]`, `particleRef` | Labels | Viewport |
 | `mesh` | `MeshData` | `positions`, `indices`, `normals`, `colors` (RGBA), `opacity`, `showEdges` | Polyhedra, SurfaceMesh, Isosurface | Viewport |
-| `vector` | `VectorData` | `frames` (VectorFrame[]), `nAtoms`, `scale` | LoadVector, VectorOverlay | VectorOverlay, Viewport |
+| `vector` | `VectorData` | `frames` (VectorFrame[]), `scale` | LoadVector, VectorOverlay | VectorOverlay, Viewport |
 | `volumetric` | `VolumetricData` | `nx`, `ny`, `nz`, `origin`, `step`, `data` | LoadVolumetric | Isosurface (`volumetric` and `colorVolumetric` ports) |
 | `spectrum` | `SpectrumData` | `title`, `dataType`, `xUnits`, `yUnits`, `x`, `y` | LoadSpectrum | SpectrumPlot |
 
@@ -84,6 +84,14 @@ Cell visibility is not a field on `CellData`: a cell is drawn whenever one reach
 4. **Disabled node passthrough** — Disabled nodes forward each input port's data to the first output port of the same data type, preserving downstream flow.
 5. **ViewportState assembly** — The `viewport` executor collects the 7 renderable channels (`particle`, `bond`, `cell`, `trajectory`, `label`, `mesh`, `vector`) into a single `ViewportState`, along with the Viewport node's display settings and the representation resolved from upstream Representation nodes.
 6. **Error collection** — `NodeError` objects (warning/error) accumulate per-node and are surfaced in the UI as badges.
+
+### Bonds found by distance
+
+A structure whose file lists no bonds has them searched for by distance, and again for every frame of its trajectory. That is the costly part of showing either, so it is done where the positions are read, off the main thread where there is a worker, and the bonds travel with the positions they are for:
+
+- `src/pipeline/distanceBonds.ts` turns an Add Bond node's params into a `BondSearch` and remembers what was found under the identity of the positions array (`rememberBonds`). The executor asks for the bonds of the positions it is given (`findBonds`), which searches on the spot when nobody has done so, or only with other settings. **Never change a positions array in place**: the bonds remembered for it would be those of the atoms before the change.
+- The parse worker finds a structure's bonds right after parsing it, with the Rust search (`crates/megane-core/src/bonds.rs`, which needs no warming up), and a frame's right after decoding it, with the JavaScript one (`src/parsers/inferBondsJS.ts`, which needs no copy into WASM memory). The frames that a Jupyter kernel sends go through a small worker of their own (`src/stream/frameBonds.ts`) before the widget's player gets them. A provider that changes another's frames (Wrap, Replicate, Symmetry) leaves the search to the executor.
+- The two implementations must find the same bonds in the same order; `tests/ts/parsers/inferBondsParity.test.ts` compares them. Change both in one commit.
 
 ## Rendering Layer
 
@@ -337,9 +345,9 @@ the same PR. The full per-host registration checklist lives in the
 | **Picking / selection** | `src/renderer/Picking.ts` (screen-space helpers), `src/renderer/SelectionController.ts` (picking against the live view, selection overlays) |
 | **Element data** | `src/constants.ts` (colors, vdW radii for display, covalent radii and metals for bond inference) |
 | **Color schemes** | `src/colorSchemes.ts` (by element/residue/chain/B-factor/property, illustrative) |
-| **File parsing (TS side)** | `src/parsers/` (`structure.ts` facade, `parseCore.ts` WASM dispatch, `parse.worker.ts`, `fileNames.ts`) |
+| **File parsing (TS side)** | `src/parsers/` (`structure.ts` facade, `parseCore.ts` WASM dispatch, `parse.worker.ts`, `frameIndex.ts` finding a file's frames, `fileBytes.ts` files whose bytes a host holds, `fileNames.ts`) |
 | **WASM parsers** | `crates/megane-core/`, `crates/megane-wasm/` |
 | **Python bindings** | `crates/megane-python/`, `python/megane/` |
 | **Pipeline store** | `src/pipeline/store.ts` (Zustand) |
 | **Binary protocol** | `src/protocol/protocol.ts` (decoder; mirrors the encoder in `python/megane/protocol.py`), `src/protocol/WorkerPool.ts` + `decode.worker.ts` (off-main-thread decoding) |
-| **Frame providers** | `src/stream/WebSocketClient.ts` (reconnecting client for the `megane serve` backend in `python/megane/server.py`), `src/stream/StreamFrameProvider.ts` (WebSocket `request_frame` + LRU cache), `src/stream/LazyFrameProvider.ts` (parse-worker-backed lazy frame decoding); both caches are capped in frames and in bytes (`src/stream/frameCacheCapacity.ts`, 32 MiB by default); the lazy decoders (XTC, DCD, NetCDF, LAMMPS dump, multi-frame XYZ / PDB, ASE `.traj`) index the `File` from windows of it and read each frame's bytes when it is decoded, instead of holding the file in the worker (`indexXtcFileCore`, `indexBinaryTrajectoryFileCore`, `indexDumpFileCore`, `indexStructureFileCore`, `indexTrajFileCore` in `src/parsers/parseCore.ts`) |
+| **Frame providers** | `src/stream/WebSocketClient.ts` (reconnecting client for the `megane serve` backend in `python/megane/server.py`), `src/stream/StreamFrameProvider.ts` (WebSocket `request_frame`), `src/stream/KernelFrameProvider.ts` (the Jupyter widget's `megane:frames` messages, answered by `MolecularViewer` in `python/megane/widget.py`), `src/stream/LazyFrameProvider.ts` (parse-worker-backed lazy frame decoding); all three extend `src/stream/ReadAheadFrameProvider.ts`, which caches the frames (capped in frames and in bytes, `src/stream/frameCacheCapacity.ts`, 32 MiB by default), asks for the ones playback comes to next, and tells the player (the playback store, or the widget's `useControlledPlayback`) which are on their way (`pending`), so that it waits for them; the lazy decoders (XTC, DCD, NetCDF, LAMMPS dump, multi-frame XYZ / PDB, ASE `.traj`) index the `File` from windows of it and read each frame's bytes when it is decoded, instead of holding the file in the worker (`indexXtcFileCore`, `indexBinaryTrajectoryFileCore`, `indexDumpFileCore`, `indexStructureFileCore`, `indexTrajFileCore` in `src/parsers/parseCore.ts`) |

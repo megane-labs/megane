@@ -1,4 +1,5 @@
 import type { Frame, TrajectoryMeta } from "../types";
+import type { BondSearch } from "../pipeline/distanceBonds";
 import { frameBytes, type FrameProvider } from "../pipeline/types";
 
 /**
@@ -20,10 +21,13 @@ import { frameBytes, type FrameProvider } from "../pipeline/types";
 export class HostFrameProvider implements FrameProvider {
   readonly kind = "stream" as const;
   readonly meta: TrajectoryMeta;
+  /** Where the host gets the frames from, if it can look for their bonds ahead. */
+  readonly source: FrameProvider | null;
   private frame: Frame | null = null;
 
-  constructor(meta: TrajectoryMeta) {
+  constructor(meta: TrajectoryMeta, source: FrameProvider | null = null) {
     this.meta = meta;
+    this.source = source;
   }
 
   /** The frame the host was last given (`null`: none). */
@@ -33,6 +37,10 @@ export class HostFrameProvider implements FrameProvider {
 
   getFrame(index: number): Frame | null {
     return this.frame !== null && this.frame.frameId === index ? this.frame : null;
+  }
+
+  setBondSearch(search: BondSearch | null): void {
+    this.source?.setBondSearch?.(search);
   }
 
   heldBytes(): number {

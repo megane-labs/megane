@@ -41,7 +41,7 @@ declare module "@megane/components/MeganeViewer" {
    * Mirror of `MeganeViewer`'s props, without the deprecated legacy
    * bond/label/vector source callbacks the viewer never calls — so passing
    * one from this host is a type error. `preParsed` is a
-   * `StructureParseResult`, left opaque because this host never reads it.
+   * `StructureParseResult`, left opaque because this host only checks for it.
    */
   export interface MeganeViewerProps {
     playing?: boolean;
@@ -97,18 +97,6 @@ declare module "@megane/hosts/progressiveFile" {
     tail: Uint8Array;
     file: Promise<File>;
   }
-  export function shouldDeliverProgressively(size: number): boolean;
-  export function receiveProgressiveFile(
-    name: string,
-    size: number,
-    head: Uint8Array,
-    tail: Uint8Array,
-    toFile: (bytes: Uint8Array<ArrayBuffer>, name: string) => File,
-  ): {
-    file: ProgressiveFile;
-    deliverMiddle: (middle: Uint8Array) => void;
-    fail: (reason: unknown) => void;
-  };
 }
 
 declare module "@megane/hooks/useTemplateData" {
@@ -120,21 +108,15 @@ declare module "@megane/hooks/useTemplateData" {
   ): void;
 }
 
-declare module "@megane/pipeline/store" {
-  export const usePipelineStore: {
-    getState(): {
-      openFile(
-        file: File,
-        opts?: { mode?: "replace" | "merge"; companions?: File[] },
-      ): Promise<void>;
-      [key: string]: any;
-    };
-    setState(snapshot: any): void;
-  };
-}
-
 declare module "@megane/pipeline/companionFiles" {
   export function companionFileName(node: { type?: unknown }): string | null;
+}
+
+declare module "@megane/pipeline/openFile" {
+  export interface PendingFile {
+    name: string;
+    file: Promise<File | null>;
+  }
 }
 
 declare module "@megane/parsers/fileBytes" {
@@ -153,20 +135,57 @@ declare module "@megane/utils/base64" {
   export function decodeBase64(b64: string): Uint8Array<ArrayBuffer>;
 }
 
-declare module "@megane/pipeline/storeSnapshot" {
-  export type PipelineStoreSnapshot = Record<string, unknown>;
-  export function capturePipelineStore(state: any): PipelineStoreSnapshot;
-}
-
 declare module "@megane/components/ThemeSync" {
   export function ThemeSync(): null;
 }
 
-declare module "@megane/stores/usePlaybackStore" {
-  export const usePlaybackStore: {
-    getState(): { seekFrame(index: number): void; [key: string]: any };
-    [key: string]: any;
-  };
+declare module "@megane/stores/meganeStores" {
+  /** The part of `MeganeStores` (src/stores/meganeStores.ts) this host uses. */
+  export interface MeganeStores {
+    readonly pipeline: {
+      getState(): {
+        openFile(
+          file: File,
+          opts?: {
+            mode?: "replace" | "merge";
+            companions?: import("@megane/pipeline/openFile").PendingFile[];
+            onStructuresShown?: () => void;
+          },
+        ): Promise<void>;
+        reset(): void;
+      };
+    };
+    readonly playback: {
+      getState(): {
+        playing: boolean;
+        play(): void;
+        pause(): void;
+        seekFrame(index: number): void;
+      };
+    };
+    destroy(): void;
+  }
+  export function createMeganeStores(options?: {
+    persist?: { camera?: string | false; pipelineUI?: string | false };
+  }): MeganeStores;
+}
+
+declare module "@megane/stores/MeganeProvider" {
+  import type { ReactNode } from "react";
+  import type { MeganeStores } from "@megane/stores/meganeStores";
+  export function MeganeProvider(props: {
+    stores?: MeganeStores;
+    children: ReactNode;
+  }): JSX.Element;
+  export function usePipelineStoreApi(): MeganeStores["pipeline"];
+}
+
+declare module "@megane/stores/useViewStateStore" {
+  export const VIEW_STATE_STORAGE_KEY: string;
+}
+
+declare module "@megane/stores/usePipelineUIStore" {
+  export const PIPELINE_UI_STORAGE_KEY: string;
 }
 
 declare module "@megane/hosts/classifyStandaloneFile" {

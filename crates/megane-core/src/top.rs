@@ -7,6 +7,9 @@
 /// emitted as regular bonds alongside the explicit ones.
 use std::collections::{HashMap, HashSet};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::reader::into_text;
+
 // ── Virtual filesystem abstraction ────────────────────────────────────────────
 
 /// Abstraction over a filesystem used to resolve `#include` directives.
@@ -32,20 +35,11 @@ pub struct RealTopFileSystem {
 impl TopFileSystem for RealTopFileSystem {
     fn read(&self, path: &str) -> Option<String> {
         let in_base = std::path::Path::new(&self.base_dir).join(path);
-        read_text_lossy(&in_base)
-            .or_else(|_| read_text_lossy(std::path::Path::new(path)))
-            .ok()
+        let bytes = std::fs::read(in_base).or_else(|_| std::fs::read(path));
+        // Bytes that are not UTF-8 are replaced, so a Latin-1 comment neither
+        // fails the topology nor hides an `#include`.
+        bytes.ok().map(into_text)
     }
-}
-
-/// A text file decoded as the browser hosts decode it (`File.text()`): UTF-8
-/// with a leading byte-order mark dropped and invalid bytes replaced, so a
-/// Latin-1 comment neither fails the topology nor hides an `#include`.
-#[cfg(not(target_arch = "wasm32"))]
-fn read_text_lossy(path: &std::path::Path) -> std::io::Result<String> {
-    let bytes = std::fs::read(path)?;
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    Ok(String::from_utf8_lossy(bytes).into_owned())
 }
 
 /// A [`TopFileSystem`] backed by an in-memory map of path → content.
@@ -628,7 +622,8 @@ pub fn parse_top_bonds_from_path(path: &str, n_atoms: usize) -> Result<Vec<(u32,
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| ".".to_string());
 
-    let text = read_text_lossy(top_path).map_err(|e| format!("Cannot read {path}: {e}"))?;
+    let bytes = std::fs::read(top_path).map_err(|e| format!("Cannot read {path}: {e}"))?;
+    let text = into_text(bytes);
 
     let fs = RealTopFileSystem { base_dir };
     parse_top_bonds_with_fs(&text, &fs, n_atoms)
@@ -1325,9 +1320,5 @@ W 2
 
         let bonds = parse_top_bonds_from_path(top_path.to_str().unwrap(), 10).unwrap();
         assert_eq!(bonds, vec![(0, 1), (1, 2)]);
-        assert_eq!(
-            read_text_lossy(&dir.path().join("mol.itp")).unwrap(),
-            "; distances in \u{FFFD}\n[ bonds ]\n1 2 1\n2 3 1\n"
-        );
     }
 }

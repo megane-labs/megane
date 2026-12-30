@@ -4,10 +4,12 @@ import type { StructureParseResult } from "@/parsers/structure";
 
 const parseMock = vi.hoisted(() => vi.fn());
 const shouldLazyMock = vi.hoisted(() => vi.fn(() => false));
+const moreFramesMock = vi.hoisted(() => vi.fn());
 vi.mock("@/parsers/structure", () => ({
   parseStructureFile: parseMock,
   shouldUseLazyStructure: shouldLazyMock,
 }));
+vi.mock("@/parsers/frameSniff", () => ({ mayHaveMoreFrames: moreFramesMock }));
 
 import { useNodeLoadHandlers } from "@/hooks/useNodeLoadHandlers";
 import { usePipelineStore } from "@/pipeline/store";
@@ -41,20 +43,6 @@ function makeResult(overrides: Partial<StructureParseResult> = {}): StructurePar
     ...overrides,
   } as unknown as StructureParseResult;
 }
-
-/**
- * A PDB stand-in whose head is readable (jsdom's Blob has no `.text()`): the
- * handler sniffs a large PDB's head for MODEL records before streaming it.
- */
-function pdbFile(name: string, content: string): File {
-  return {
-    name,
-    size: content.length,
-    slice: (start = 0, end = content.length) => ({ text: async () => content.slice(start, end) }),
-  } as unknown as File;
-}
-
-const ATOM = "ATOM      1  N   MET A   1      27.340  24.430   2.614  1.00  9.67           N";
 
 function seedStore(nodeId = "n1") {
   usePipelineStore.setState({
@@ -129,72 +117,49 @@ describe("useNodeLoadHandlers — double-parse fix", () => {
     expect(onUploadStructure).not.toHaveBeenCalled();
   });
 
-  it("routes a large multi-frame XYZ to the lazy loader without an eager parse", async () => {
+  it.each([
+    ["big.xyz", "xyz"],
+    ["md.traj", "traj"],
+    ["models.pdb", "pdb"],
+    ["md.lammpstrj", "lammpstrj"],
+    ["md.dump", "lammpstrj"],
+    ["md.trj", "lammpstrj"],
+    ["dump.melt.100", "lammpstrj"],
+  ])(
+    "routes a large multi-frame %s to the lazy loader without an eager parse",
+    async (name, kind) => {
+      seedStore("n1");
+      shouldLazyMock.mockReturnValue(true);
+      moreFramesMock.mockResolvedValue(true);
+      const onUploadStructure = vi.fn();
+
+      renderHook(() => useNodeLoadHandlers({ snapshot: null, onUploadStructure }));
+
+      const file = new File(["dummy"], name);
+      await act(async () => {
+        captured.structure?.("n1", file);
+        await Promise.resolve();
+      });
+
+      // No eager full-file parse; the file is handed to the lazy loader (no preParsed).
+      expect(parseMock).not.toHaveBeenCalled();
+      expect(onUploadStructure).toHaveBeenCalledExactlyOnceWith(file);
+      expect(shouldLazyMock).toHaveBeenCalledWith(kind, file.size);
+      expect(moreFramesMock).toHaveBeenCalledWith(file, kind);
+    },
+  );
+
+  it("parses a large file with one frame eagerly instead of streaming it", async () => {
     seedStore("n1");
     shouldLazyMock.mockReturnValue(true);
-    const onUploadStructure = vi.fn();
-
-    renderHook(() => useNodeLoadHandlers({ snapshot: null, onUploadStructure }));
-
-    const file = new File(["dummy"], "big.xyz");
-    await act(async () => {
-      captured.structure?.("n1", file);
-      await Promise.resolve();
-    });
-
-    // No eager full-file parse; the file is handed to the lazy loader (no preParsed).
-    expect(parseMock).not.toHaveBeenCalled();
-    expect(onUploadStructure).toHaveBeenCalledExactlyOnceWith(file);
-    expect(shouldLazyMock).toHaveBeenCalledWith("xyz", file.size);
-  });
-
-  it("routes a large ASE .traj to the lazy loader without an eager parse", async () => {
-    seedStore("n1");
-    shouldLazyMock.mockReturnValue(true);
-    const onUploadStructure = vi.fn();
-
-    renderHook(() => useNodeLoadHandlers({ snapshot: null, onUploadStructure }));
-
-    const file = new File(["dummy"], "md.traj");
-    await act(async () => {
-      captured.structure?.("n1", file);
-      await Promise.resolve();
-    });
-
-    expect(parseMock).not.toHaveBeenCalled();
-    expect(onUploadStructure).toHaveBeenCalledExactlyOnceWith(file);
-    expect(shouldLazyMock).toHaveBeenCalledWith("traj", file.size);
-  });
-
-  it("routes a large multi-MODEL PDB to the lazy loader", async () => {
-    seedStore("n1");
-    shouldLazyMock.mockReturnValue(true);
-    const onUploadStructure = vi.fn();
-
-    renderHook(() => useNodeLoadHandlers({ snapshot: null, onUploadStructure }));
-
-    const file = pdbFile("trajectory.pdb", `MODEL        1\n${ATOM}\nENDMDL\n`);
-    await act(async () => {
-      captured.structure?.("n1", file);
-    });
-    await vi.waitFor(() => expect(onUploadStructure).toHaveBeenCalled());
-
-    expect(parseMock).not.toHaveBeenCalled();
-    expect(onUploadStructure).toHaveBeenCalledExactlyOnceWith(file);
-    expect(shouldLazyMock).toHaveBeenCalledWith("pdb", file.size);
-  });
-
-  it("parses a large single-model PDB eagerly instead of streaming it", async () => {
-    seedStore("n1");
-    shouldLazyMock.mockReturnValue(true);
+    moreFramesMock.mockResolvedValue(false);
     const result = makeResult();
     parseMock.mockResolvedValue(result);
     const onUploadStructure = vi.fn();
 
     renderHook(() => useNodeLoadHandlers({ snapshot: null, onUploadStructure }));
 
-    // No MODEL record before the first ATOM: one frame, nothing to stream.
-    const file = pdbFile("water_100k.pdb", `CRYST1\n${ATOM}\nEND\n`);
+    const file = new File(["dummy"], "water_100k.pdb");
     await act(async () => {
       captured.structure?.("n1", file);
     });
@@ -206,21 +171,17 @@ describe("useNodeLoadHandlers — double-parse fix", () => {
     expect(usePipelineStore.getState().setNodeSnapshot).toHaveBeenCalledTimes(1);
   });
 
-  it("falls back to the eager path when a large PDB's head cannot be read", async () => {
+  it("falls back to the eager path when a large file's head cannot be read", async () => {
     seedStore("n1");
     shouldLazyMock.mockReturnValue(true);
+    moreFramesMock.mockRejectedValue(new Error("unreadable"));
     parseMock.mockRejectedValue(new Error("unreadable"));
     const onUploadStructure = vi.fn();
 
     renderHook(() => useNodeLoadHandlers({ snapshot: null, onUploadStructure }));
 
-    const file = {
-      name: "broken.pdb",
-      size: 1,
-      slice: () => ({ text: () => Promise.reject(new Error("unreadable")) }),
-    } as unknown as File;
     await act(async () => {
-      captured.structure?.("n1", file);
+      captured.structure?.("n1", new File(["dummy"], "broken.pdb"));
     });
 
     // The eager parse surfaces the read error on the node.
@@ -231,6 +192,25 @@ describe("useNodeLoadHandlers — double-parse fix", () => {
       ),
     );
     expect(onUploadStructure).not.toHaveBeenCalled();
+  });
+
+  it("does not stream a file that a newer one replaced while its head was read", async () => {
+    seedStore("n1");
+    shouldLazyMock.mockReturnValueOnce(true).mockReturnValue(false);
+    let answer!: (more: boolean) => void;
+    moreFramesMock.mockReturnValue(new Promise<boolean>((resolve) => (answer = resolve)));
+    parseMock.mockResolvedValue(makeResult());
+    const onUploadStructure = vi.fn();
+
+    renderHook(() => useNodeLoadHandlers({ snapshot: null, onUploadStructure }));
+
+    const newer = new File(["dummy"], "small.xyz");
+    await act(async () => {
+      captured.structure?.("n1", new File(["dummy"], "big.xyz"));
+      captured.structure?.("n1", newer);
+    });
+    await act(async () => answer(true));
+    expect(onUploadStructure).toHaveBeenCalledExactlyOnceWith(newer, expect.anything());
   });
 
   it("keeps the eager path for a small XYZ (lazy declined)", async () => {

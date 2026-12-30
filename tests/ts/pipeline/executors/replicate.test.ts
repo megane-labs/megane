@@ -1,6 +1,8 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import { bondSearch } from "@/pipeline/distanceBonds";
 import { executeReplicate } from "@/pipeline/executors/replicate";
 import type {
+  FrameProvider,
   ReplicateParams,
   ParticleData,
   CellData,
@@ -229,6 +231,47 @@ describe("executeReplicate", () => {
     expect(traj.provider.heldBytes?.()).toBe(2 * 6 * 4);
   });
 
+  it("passes on the late frames of the provider it wraps, and what the player tells it", () => {
+    const base = makeTrajectory();
+    const unsubscribe = vi.fn();
+    const onFrameReady = vi.fn(() => unsubscribe);
+    const replicated = (provider: FrameProvider) => {
+      const out = executeReplicate(
+        params(2, 1, 1),
+        inputs(makeParticle(CUBIC()), makeCell(CUBIC()), { ...base, provider }),
+      );
+      return (out.get("trajectory") as TrajectoryData).provider;
+    };
+    const listener = vi.fn();
+    const { meta } = base;
+    const setLoopRange = vi.fn();
+    const setBondSearch = vi.fn();
+    const stream = replicated({
+      kind: "stream",
+      meta,
+      getFrame: () => null,
+      onFrameReady,
+      pending: (index) => index === 1,
+      setLoopRange,
+      setBondSearch,
+    });
+    stream.onFrameReady?.(listener)();
+    expect(onFrameReady).toHaveBeenCalledWith(listener);
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect([stream.pending?.(0), stream.pending?.(1)]).toEqual([false, true]);
+    stream.setLoopRange?.(2, 5);
+    expect(setLoopRange).toHaveBeenCalledExactlyOnceWith(2, 5);
+    // The source has the atoms of one cell only.
+    stream.setBondSearch?.(bondSearch(makeParticle(CUBIC()).source));
+    expect(setBondSearch).toHaveBeenCalledExactlyOnceWith(null);
+    // A provider that always answers at once has no late frames to pass on.
+    const memory = replicated({ kind: "memory", meta, getFrame: () => null });
+    expect(() => memory.onFrameReady?.(listener)()).not.toThrow();
+    expect(memory.pending?.(0)).toBe(false);
+    expect(() => memory.setLoopRange?.(0, 0)).not.toThrow();
+    expect(() => memory.setBondSearch?.(null)).not.toThrow();
+  });
+
   it("scales trajectory meta nAtoms by the image count, preserving nFrames", () => {
     const particle = makeParticle(CUBIC());
     const out = executeReplicate(
@@ -401,7 +444,7 @@ describe("executeReplicate image-aware bond connectivity", () => {
     // g = (−1,0,0). Image 0 (ix=0): J_x = 0−(−1)=1 → atom 1 in image 1 (index 3):
     //   interior reconnection (atoms 9 and 11 → 2 Å apart, a real bond).
     // Image 1 (ix=1): J_x = 1−(−1)=2 → mod 2 = 0 → atom 1 in image 0 (index 1):
-    //   supercell-boundary wrap (downstream processPbcBonds splits it).
+    //   supercell-boundary wrap (the downstream add_bond node splits it).
     expect(Array.from(s.bonds)).toEqual([0, 3, 2, 1]);
     expect(s.nBonds).toBe(2);
   });

@@ -1,4 +1,4 @@
-use crate::atomic::symbol_to_atomic_num;
+use crate::atomic::any_case_symbol_to_atomic_num;
 
 /// Atomic number from an XYZ element column: a symbol (`O`), or an explicit
 /// atomic number (`8`), which some writers emit and which is the most
@@ -7,10 +7,11 @@ fn element_number(token: &str) -> u8 {
     match token.parse::<i32>() {
         Ok(n) if (1..=118).contains(&n) => n as u8,
         Ok(_) => 0,
-        Err(_) => symbol_to_atomic_num(&crate::atomic::capitalize(token)),
+        Err(_) => any_case_symbol_to_atomic_num(token),
     }
 }
 use crate::bonds;
+use crate::reader::{TextReader, TextSource};
 use crate::structure::{FrameChange, HeteroFramesBuilder};
 use crate::trajectory::{ScalarChannel, ScalarFrame, VectorChannel, VectorFrame};
 /// XYZ text format parser.
@@ -96,7 +97,7 @@ fn canonical_channel_name(name: &str) -> &str {
 /// become scalar channels.
 struct PropPlan {
     name: String,
-    /// First whitespace-split column of the group on each atom line.
+    /// First column of the group, counted from the one after x/y/z.
     start: usize,
     /// Column count: 3 (vector) or 1 (scalar).
     cols: usize,
@@ -130,7 +131,7 @@ fn channel_plan(comment: &str) -> Vec<PropPlan> {
             if !plan.iter().any(|p| p.name == name) {
                 plan.push(PropPlan {
                     name,
-                    start,
+                    start: start - 4,
                     cols: *cols,
                 });
             }
@@ -140,16 +141,46 @@ fn channel_plan(comment: &str) -> Vec<PropPlan> {
     plan
 }
 
-/// Parse one atom line's planned numeric columns into the channel buffers.
-/// Returns false when a declared column is missing or non-numeric (the caller
-/// then abandons extraction for the whole frame).
-fn extract_atom_props(parts: &[&str], plan: &[PropPlan], data: &mut [Vec<f32>]) -> bool {
+/// Read an atom line's element column and coordinates; `reader` is left at the
+/// columns after them.
+#[inline(always)]
+fn read_atom<'a>(reader: &mut TextReader<'a>) -> Option<(&'a str, [f32; 3])> {
+    let element = reader.next_column()?;
+    let position = [
+        reader.next_number()?,
+        reader.next_number()?,
+        reader.next_number()?,
+    ];
+    Some((element, position))
+}
+
+/// Why [`read_atom`] cannot read `line`, the `number`-th of the file if that is
+/// known.
+fn atom_line_error(line: &str, number: Option<usize>) -> String {
+    let columns: Vec<&str> = line.split_whitespace().take(4).collect();
+    let is_bad = |column: &&str| column.parse::<f32>().is_err();
+    let axis = columns
+        .get(1..4)
+        .and_then(|xyz| xyz.iter().position(is_bad));
+    match (axis.map(|k| ["x", "y", "z"][k]), number) {
+        (Some(axis), Some(number)) => format!("bad {axis} coord at line {number}"),
+        (Some(axis), None) => format!("bad {axis} coord"),
+        (None, Some(number)) => format!("XYZ atom line {number} too short"),
+        (None, None) => "XYZ atom line too short".into(),
+    }
+}
+
+/// Parse one atom line's planned numeric columns into the channel buffers;
+/// `extras` are its columns after x/y/z. Returns false when a declared column
+/// is missing or non-numeric (the caller then abandons extraction for the
+/// whole frame).
+fn extract_atom_props(extras: &[&str], plan: &[PropPlan], data: &mut [Vec<f32>]) -> bool {
     for (p, buf) in plan.iter().zip(data.iter_mut()) {
-        if parts.len() < p.start + p.cols {
+        if extras.len() < p.start + p.cols {
             return false;
         }
         for c in 0..p.cols {
-            match parts[p.start + c].parse::<f32>() {
+            match extras[p.start + c].parse::<f32>() {
                 Ok(v) => buf.push(v),
                 Err(_) => return false,
             }
@@ -160,13 +191,94 @@ fn extract_atom_props(parts: &[&str], plan: &[PropPlan], data: &mut [Vec<f32>]) 
 
 /// Label columns left after channel extraction: everything past x/y/z that no
 /// extracted property covers (string properties, undeclared trailing columns).
-fn reduced_label(parts: &[&str], plan: &[PropPlan]) -> String {
+fn reduced_label(extras: &[&str], plan: &[PropPlan]) -> String {
     let covered = |j: usize| plan.iter().any(|p| j >= p.start && j < p.start + p.cols);
-    (4..parts.len())
+    (0..extras.len())
         .filter(|&j| !covered(j))
-        .map(|j| parts[j])
+        .map(|j| extras[j])
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The atom lines of one frame.
+struct FrameAtoms {
+    positions: Vec<f32>,
+    elements: Vec<u8>,
+    /// What the columns after x/y/z say, less what is in `channels`; empty
+    /// unless asked for.
+    labels: Vec<String>,
+    /// The values of each planned channel, unless a line misses one: then all
+    /// columns stay in the labels.
+    channels: Option<Vec<Vec<f32>>>,
+}
+
+/// Room for the atoms of a frame. Their number is only a claim of the file: no
+/// more are allowed for than there can be in the rest of the text, where an
+/// atom takes seven bytes (`O 0 0 0`) at least.
+fn atom_capacity(reader: &TextReader, n_atoms: usize) -> usize {
+    n_atoms.min(reader.rest().len() / 7)
+}
+
+/// Read a frame's `n_atoms` atom lines. `None` when the text ends before them.
+fn read_atoms(
+    reader: &mut TextReader,
+    n_atoms: usize,
+    plan: &[PropPlan],
+    want_labels: bool,
+) -> Result<Option<FrameAtoms>, String> {
+    let first = *reader;
+    let capacity = atom_capacity(reader, n_atoms);
+    let mut positions = Vec::with_capacity(capacity * 3);
+    let mut elements = Vec::with_capacity(capacity);
+    let mut labels = Vec::with_capacity(if want_labels { capacity } else { 0 });
+    // Channel buffers for this frame; extraction is abandoned wholesale
+    // (falling back to the joined-label behavior) on any bad column.
+    let mut channels = (!plan.is_empty()).then(|| {
+        plan.iter()
+            .map(|p| Vec::with_capacity(capacity * p.cols))
+            .collect::<Vec<_>>()
+    });
+    let mut channel_labels: Vec<String> = Vec::new();
+    // Reused across every atom line so each line's split does not allocate a Vec.
+    let mut extras: Vec<&str> = Vec::new();
+
+    for atom in 0..n_atoms {
+        let Some((element, position)) = read_atom(reader) else {
+            if !first.has_lines(n_atoms) {
+                return Ok(None);
+            }
+            let line = first.rest().lines().nth(atom).unwrap_or_default();
+            return Err(atom_line_error(line, Some(first.lines_read + atom + 1)));
+        };
+        elements.push(element_number(element));
+        positions.extend_from_slice(&position);
+
+        if want_labels || channels.is_some() {
+            extras.clear();
+            extras.extend(std::iter::from_fn(|| reader.next_column()));
+        }
+        reader.end_line();
+        if want_labels {
+            labels.push(extras.join(" "));
+        }
+        if let Some(data) = &mut channels {
+            if !extract_atom_props(&extras, plan, data) {
+                channels = None;
+            } else if want_labels {
+                channel_labels.push(reduced_label(&extras, plan));
+            }
+        }
+    }
+    if channels.is_some() {
+        // Extracted columns leave the label; only string/undeclared ones stay.
+        labels = channel_labels;
+    }
+    Ok(Some(FrameAtoms {
+        positions,
+        elements,
+        labels,
+        channels,
+    }))
 }
 
 /// Per-property accumulator over the frames that carried it.
@@ -201,12 +313,11 @@ fn record_channels(
 }
 
 pub fn parse(text: &str) -> Result<crate::structure::ParsedStructure, String> {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() < 2 {
-        return Err("XYZ file too short".into());
-    }
+    parse_source(TextSource::Whole(text.into()))
+}
 
-    let mut offset = 0;
+/// [`parse`] for a file that need not be held whole.
+pub fn parse_source(source: TextSource) -> Result<crate::structure::ParsedStructure, String> {
     let mut first_positions: Option<Vec<f32>> = None;
     let mut first_elements: Option<Vec<u8>> = None;
     let mut first_labels: Option<Vec<String>> = None;
@@ -219,113 +330,53 @@ pub fn parse(text: &str) -> Result<crate::structure::ParsedStructure, String> {
     let mut frames = HeteroFramesBuilder::new(0);
     // Per-atom channels declared by extXYZ Properties, accumulated per frame.
     let mut channel_accums: Vec<ChannelAccum> = Vec::new();
-    // Reused across every atom line so each line's split does not allocate a Vec.
-    let mut parts: Vec<&str> = Vec::new();
 
-    while offset < lines.len() {
+    // An incomplete frame at the end of the file is skipped.
+    source.read(|reader, _| {
+        if reader.lines_read == 0 && !reader.has_lines(2) {
+            return Err("XYZ file too short".into());
+        }
+        let Some(line) = reader.next_line() else {
+            return Ok(false);
+        };
         // Line 1: atom count
-        let count_line = lines[offset].trim();
+        let count_line = line.trim();
         if count_line.is_empty() {
-            offset += 1;
-            continue;
+            return Ok(true);
         }
         let n_atoms: usize = count_line
             .parse()
-            .map_err(|_| format!("cannot parse atom count at line {}", offset + 1))?;
-
-        // Saturating: the count is read from the file and may be near `usize::MAX`.
-        if (offset + 2).saturating_add(n_atoms) > lines.len() {
-            break; // incomplete frame, skip
-        }
+            .map_err(|_| format!("cannot parse atom count at line {}", reader.lines_read))?;
 
         // Line 2: comment — parse this frame's lattice and channel plan.
-        let frame_lattice = parse_lattice(lines[offset + 1]);
-        let plan = channel_plan(lines[offset + 1]);
-        offset += 2;
+        let Some(comment) = reader.next_line() else {
+            return Ok(false);
+        };
+        let frame_lattice = parse_lattice(comment);
+        let plan = channel_plan(comment);
 
         let is_first = first_positions.is_none();
-        let mut positions = Vec::with_capacity(n_atoms * 3);
-        let mut elements = Vec::with_capacity(n_atoms);
-        let mut labels = Vec::with_capacity(n_atoms);
-        // Channel buffers for this frame; extraction is abandoned wholesale
-        // (falling back to the joined-label behavior) on any bad column.
-        let mut ext_ok = !plan.is_empty();
-        let mut ext_data: Vec<Vec<f32>> = plan
-            .iter()
-            .map(|p| Vec::with_capacity(n_atoms * p.cols))
-            .collect();
-        let mut ext_labels: Vec<String> = Vec::new();
+        let Some(atoms) = read_atoms(reader, n_atoms, &plan, is_first)? else {
+            return Ok(false);
+        };
 
-        for i in 0..n_atoms {
-            let line = lines[offset + i];
-            parts.clear();
-            parts.extend(line.split_whitespace());
-            if parts.len() < 4 {
-                return Err(format!("XYZ atom line {} too short", offset + i + 1));
-            }
-
-            // Element symbol (or atomic number)
-            elements.push(element_number(parts[0]));
-
-            // Extra fields after x y z as label
-            let label = if parts.len() > 4 {
-                parts[4..].join(" ")
-            } else {
-                String::new()
-            };
-            labels.push(label);
-
-            if ext_ok {
-                if extract_atom_props(&parts, &plan, &mut ext_data) {
-                    if is_first {
-                        ext_labels.push(reduced_label(&parts, &plan));
-                    }
-                } else {
-                    ext_ok = false;
-                    ext_data.clear();
-                    ext_labels.clear();
-                }
-            }
-
-            // Coordinates (already in Angstrom)
-            let x: f32 = parts[1]
-                .parse()
-                .map_err(|_| format!("bad x coord at line {}", offset + i + 1))?;
-            let y: f32 = parts[2]
-                .parse()
-                .map_err(|_| format!("bad y coord at line {}", offset + i + 1))?;
-            let z: f32 = parts[3]
-                .parse()
-                .map_err(|_| format!("bad z coord at line {}", offset + i + 1))?;
-
-            positions.push(x);
-            positions.push(y);
-            positions.push(z);
-        }
-
-        offset += n_atoms;
-
-        if ext_ok {
-            // Extracted columns leave the label; only string/undeclared ones stay.
-            if is_first {
-                labels = ext_labels;
-            }
+        if let Some(data) = atoms.channels {
             let frame_no = if is_first {
                 0
             } else {
                 frames.extra_frames() + 1
             };
-            record_channels(&mut channel_accums, &plan, frame_no, ext_data);
+            record_channels(&mut channel_accums, &plan, frame_no, data);
         }
 
         if is_first {
             first_n_atoms = n_atoms;
             frames = HeteroFramesBuilder::new(n_atoms);
             box_matrix = frame_lattice;
-            first_positions = Some(positions);
-            first_elements = Some(elements);
-            first_labels = Some(labels);
-            continue;
+            first_positions = Some(atoms.positions);
+            first_elements = Some(atoms.elements);
+            first_labels = Some(atoms.labels);
+            return Ok(true);
         }
 
         // Extra frame: every frame is kept (jagged), unlike the old fixed-stride
@@ -335,16 +386,17 @@ pub fn parse(text: &str) -> Result<crate::structure::ParsedStructure, String> {
         // lattice counts as a change.
         let first_elems = first_elements.as_deref().unwrap_or_default();
         let change = FrameChange {
-            topology: !frames.varies_topology() && elements != first_elems,
+            topology: !frames.varies_topology() && atoms.elements != first_elems,
             cell: !frames.varies_cell() && frame_lattice.is_some_and(|fl| Some(fl) != box_matrix),
         };
         frames.push_frame(
-            &positions,
-            move || elements,
+            &atoms.positions,
+            move || atoms.elements,
             frame_lattice.or(box_matrix),
             change,
         );
-    }
+        Ok(true)
+    })?;
 
     let positions = first_positions.ok_or("XYZ file contains no atoms")?;
     // SAFETY: first_elements is always set when first_positions is set
@@ -433,16 +485,14 @@ pub struct XyzIndex {
     /// Number of extra frames (excludes frame 0).
     pub n_extra_frames: usize,
     /// Byte offset of each extra frame's count line.
-    pub offsets: Vec<usize>,
-    /// True when the file is *heterogeneous* — some frame's atom count or
-    /// per-frame `Lattice=` differs from frame 0, or an extra frame declares
-    /// extractable per-atom `Properties=` channels. The lazy positions-only
-    /// decode path cannot represent such frames, so the host falls back to an
-    /// eager parse (which builds the full `HeteroFrames` side table and the
-    /// frame-synced channels). Detected cheaply from the count and comment
-    /// lines without decoding any atom coordinates.
-    /// (A same-atom-count frame that varies only in element identity is not
-    /// detectable here without parsing atoms and is left to the eager path.)
+    pub offsets: Vec<u64>,
+    /// True when the file is *heterogeneous* — some frame's atom count,
+    /// element symbols or per-frame `Lattice=` differ from frame 0, or an extra
+    /// frame declares extractable per-atom `Properties=` channels. The lazy
+    /// positions-only decode path cannot represent such frames, so the host
+    /// falls back to an eager parse (which builds the full `HeteroFrames` side
+    /// table and the frame-synced channels). Detected cheaply, without decoding
+    /// any atom coordinates.
     pub heterogeneous: bool,
     /// Byte offset just past frame 0's last line: `text[..frame0_end]` holds
     /// all of frame 0, so it can be parsed without the rest of the file.
@@ -453,103 +503,55 @@ pub struct XyzIndex {
 /// elements, bonds, box, frame-0 coordinates), leaving `frame_positions_flat`
 /// empty. Used to build the lazy snapshot without decoding every frame.
 pub fn parse_frame0(text: &str) -> Result<crate::structure::ParsedStructure, String> {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() < 3 {
+    let mut reader = TextReader::new(text);
+    if !reader.has_lines(3) {
         return Err("XYZ file too short".into());
     }
 
-    let mut offset = 0;
     // Skip leading blank count lines (matches the eager parser).
-    while offset < lines.len() && lines[offset].trim().is_empty() {
-        offset += 1;
+    let mut count_line = "";
+    while count_line.is_empty() {
+        let line = reader.next_line().ok_or("XYZ file contains no atoms")?;
+        count_line = line.trim();
     }
-    if offset + 2 > lines.len() {
-        return Err("XYZ file contains no atoms".into());
-    }
-    let n_atoms: usize = lines[offset]
-        .trim()
+    let count_line_no = reader.lines_read;
+    let comment = reader.next_line().ok_or("XYZ file contains no atoms")?;
+    let n_atoms: usize = count_line
         .parse()
-        .map_err(|_| format!("cannot parse atom count at line {}", offset + 1))?;
-    if (offset + 2).saturating_add(n_atoms) > lines.len() {
-        return Err("XYZ first frame incomplete".into());
-    }
+        .map_err(|_| format!("cannot parse atom count at line {count_line_no}"))?;
 
-    let box_matrix = parse_lattice(lines[offset + 1]);
-    let plan = channel_plan(lines[offset + 1]);
-    offset += 2;
+    let box_matrix = parse_lattice(comment);
+    let plan = channel_plan(comment);
 
-    let mut positions = Vec::with_capacity(n_atoms * 3);
-    let mut elements = Vec::with_capacity(n_atoms);
-    let mut labels = Vec::with_capacity(n_atoms);
-    let mut ext_ok = !plan.is_empty();
-    let mut ext_data: Vec<Vec<f32>> = plan
-        .iter()
-        .map(|p| Vec::with_capacity(n_atoms * p.cols))
-        .collect();
-    let mut ext_labels: Vec<String> = Vec::new();
-    let mut parts: Vec<&str> = Vec::new();
-    for i in 0..n_atoms {
-        let line = lines[offset + i];
-        parts.clear();
-        parts.extend(line.split_whitespace());
-        if parts.len() < 4 {
-            return Err(format!("XYZ atom line {} too short", offset + i + 1));
-        }
-        elements.push(element_number(parts[0]));
-        let label = if parts.len() > 4 {
-            parts[4..].join(" ")
-        } else {
-            String::new()
-        };
-        labels.push(label);
-        if ext_ok {
-            if extract_atom_props(&parts, &plan, &mut ext_data) {
-                ext_labels.push(reduced_label(&parts, &plan));
-            } else {
-                ext_ok = false;
-                ext_data.clear();
-                ext_labels.clear();
-            }
-        }
-        let x: f32 = parts[1]
-            .parse()
-            .map_err(|_| format!("bad x coord at line {}", offset + i + 1))?;
-        let y: f32 = parts[2]
-            .parse()
-            .map_err(|_| format!("bad y coord at line {}", offset + i + 1))?;
-        let z: f32 = parts[3]
-            .parse()
-            .map_err(|_| format!("bad z coord at line {}", offset + i + 1))?;
-        positions.push(x);
-        positions.push(y);
-        positions.push(z);
-    }
+    let FrameAtoms {
+        positions,
+        elements,
+        labels,
+        channels,
+    } = read_atoms(&mut reader, n_atoms, &plan, true)?.ok_or("XYZ first frame incomplete")?;
 
     // Frame-0 snapshot: extracted properties become static channels here; any
     // later-frame values are picked up by the eager fallback (`build_index`
     // marks files whose extra frames declare channels as heterogeneous).
     let mut vector_channels: Vec<VectorChannel> = Vec::new();
     let mut scalar_channels: Vec<ScalarChannel> = Vec::new();
-    if ext_ok {
-        labels = ext_labels;
-        for (p, data) in plan.iter().zip(ext_data) {
-            if p.cols == 3 {
-                vector_channels.push(VectorChannel {
-                    name: p.name.clone(),
-                    frames: vec![VectorFrame {
-                        frame: 0,
-                        vectors: data,
-                    }],
-                });
-            } else {
-                scalar_channels.push(ScalarChannel {
-                    name: p.name.clone(),
-                    frames: vec![ScalarFrame {
-                        frame: 0,
-                        values: data,
-                    }],
-                });
-            }
+    for (p, data) in plan.iter().zip(channels.unwrap_or_default()) {
+        if p.cols == 3 {
+            vector_channels.push(VectorChannel {
+                name: p.name.clone(),
+                frames: vec![VectorFrame {
+                    frame: 0,
+                    vectors: data,
+                }],
+            });
+        } else {
+            scalar_channels.push(ScalarChannel {
+                name: p.name.clone(),
+                frames: vec![ScalarFrame {
+                    frame: 0,
+                    values: data,
+                }],
+            });
         }
     }
 
@@ -591,7 +593,7 @@ enum XyzScan {
     Count,
     /// Expecting the comment line of a frame of `n_atoms` atoms.
     Comment { start: u64, n_atoms: usize },
-    /// Skipping `remaining` atom lines of a frame.
+    /// Skipping `remaining` atom lines of a frame, but for their symbols.
     Atoms {
         start: u64,
         n_atoms: usize,
@@ -599,6 +601,20 @@ enum XyzScan {
         lattice: Option<[f32; 9]>,
         has_channels: bool,
     },
+}
+
+/// `symbols`, a number for the element symbols of a frame, with that of the
+/// atom on `line` added.
+fn add_symbol(symbols: u64, line: &str) -> u64 {
+    let mut symbol = 0u64;
+    for &byte in line.as_bytes() {
+        if byte != b' ' && byte != b'\t' {
+            symbol = symbol << 8 | byte as u64;
+        } else if symbol != 0 {
+            break;
+        }
+    }
+    (symbols.rotate_left(5) ^ symbol).wrapping_mul(0x517c_c1b7_2722_0a95)
 }
 
 /// The [`build_index`] scan, fed one line at a time (see `crate::lines`), so a
@@ -612,12 +628,23 @@ pub struct XyzIndexBuilder {
     offsets: Vec<u64>,
     heterogeneous: bool,
     frame0_end: u64,
+    /// See [`add_symbol`]: of the current frame so far, and of frame 0.
+    symbols: u64,
+    first_symbols: u64,
 }
 
 impl XyzIndexBuilder {
     /// Take the next line (without its line break), spanning bytes `start..end`.
     pub fn push_line(&mut self, line: &str, start: u64, end: u64) -> Result<(), String> {
         self.line_no += 1;
+        // Most lines of the file: counted down without moving the scan state.
+        if let XyzScan::Atoms { remaining, .. } = &mut self.scan {
+            self.symbols = add_symbol(self.symbols, line);
+            if *remaining > 1 {
+                *remaining -= 1;
+                return Ok(());
+            }
+        }
         match std::mem::take(&mut self.scan) {
             XyzScan::Count => {
                 let count_line = line.trim();
@@ -631,6 +658,7 @@ impl XyzIndexBuilder {
             }
             XyzScan::Comment { start, n_atoms } => {
                 let lattice = parse_lattice(line);
+                self.symbols = 0;
                 // An extra frame that declares extractable per-atom properties
                 // needs the eager parser (which turns them into channels); the
                 // positions-only lazy decode would silently drop them.
@@ -649,25 +677,14 @@ impl XyzIndexBuilder {
                     };
                 }
             }
+            // The frame's last atom line.
             XyzScan::Atoms {
                 start,
                 n_atoms,
-                remaining,
                 lattice,
                 has_channels,
-            } => {
-                if remaining == 1 {
-                    self.complete(start, n_atoms, lattice, has_channels, end);
-                } else {
-                    self.scan = XyzScan::Atoms {
-                        start,
-                        n_atoms,
-                        remaining: remaining - 1,
-                        lattice,
-                        has_channels,
-                    };
-                }
-            }
+                ..
+            } => self.complete(start, n_atoms, lattice, has_channels, end),
         }
         Ok(())
     }
@@ -687,10 +704,11 @@ impl XyzIndexBuilder {
                 // frame 0 is the eager snapshot — not an extra frame
                 self.first_n_atoms = Some(n_atoms);
                 self.first_lattice = lattice;
+                self.first_symbols = self.symbols;
                 self.frame0_end = end;
             }
             Some(n0) => {
-                if n_atoms != n0 {
+                if n_atoms != n0 || self.symbols != self.first_symbols {
                     self.heterogeneous = true;
                 }
                 // A present-and-different per-frame cell also makes the file
@@ -714,15 +732,10 @@ impl XyzIndexBuilder {
         Ok(XyzIndex {
             n_atoms,
             n_extra_frames: self.offsets.len(),
-            offsets: self.offsets.into_iter().map(|o| o as usize).collect(),
+            offsets: self.offsets,
             heterogeneous: self.heterogeneous,
             frame0_end: self.frame0_end,
         })
-    }
-
-    /// Byte offset of each extra frame's count line, as file offsets.
-    pub fn file_offsets(&self) -> &[u64] {
-        &self.offsets
     }
 }
 
@@ -735,9 +748,8 @@ pub fn decode_frame_at(
     if byte_offset > text.len() {
         return Err("frame offset past end of data".into());
     }
-    let slice = &text[byte_offset..];
-    let mut it = slice.lines();
-    let count_line = it.next().ok_or("empty frame")?.trim();
+    let mut reader = TextReader::new(&text[byte_offset..]);
+    let count_line = reader.next_line().ok_or("empty frame")?.trim();
     let n_atoms: usize = count_line
         .parse()
         .map_err(|_| "frame offset is not at a count-line boundary".to_string())?;
@@ -747,22 +759,16 @@ pub fn decode_frame_at(
             n_atoms, expected_n_atoms
         ));
     }
-    let _comment = it.next().ok_or("missing comment line")?;
-    let mut positions = Vec::with_capacity(n_atoms * 3);
-    let mut parts: Vec<&str> = Vec::new();
+    let _comment = reader.next_line().ok_or("missing comment line")?;
+    let mut positions = Vec::with_capacity(atom_capacity(&reader, n_atoms) * 3);
     for _ in 0..n_atoms {
-        let line = it.next().ok_or("truncated frame")?;
-        parts.clear();
-        parts.extend(line.split_whitespace());
-        if parts.len() < 4 {
-            return Err("XYZ atom line too short".into());
-        }
-        let x: f32 = parts[1].parse().map_err(|_| "bad x coord".to_string())?;
-        let y: f32 = parts[2].parse().map_err(|_| "bad y coord".to_string())?;
-        let z: f32 = parts[3].parse().map_err(|_| "bad z coord".to_string())?;
-        positions.push(x);
-        positions.push(y);
-        positions.push(z);
+        let line = reader;
+        let Some((_, position)) = read_atom(&mut reader) else {
+            let line = line.rest().lines().next().ok_or("truncated frame")?;
+            return Err(atom_line_error(line, None));
+        };
+        positions.extend_from_slice(&position);
+        reader.end_line();
     }
     Ok(positions)
 }
@@ -770,6 +776,20 @@ pub fn decode_frame_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader::{assert_same_in_parts, damaged};
+
+    #[test]
+    fn a_file_is_read_in_parts_like_its_whole_text() {
+        for text in [
+            include_str!("../../../tests/fixtures/water_md.extxyz"),
+            include_str!("../../../tests/fixtures/hetero_atoms.xyz"),
+            "\n1\n\nH 0 0 0 a\u{e9}\n\n0\n",
+        ] {
+            for text in damaged(text) {
+                assert_same_in_parts(&text, parse_source);
+            }
+        }
+    }
 
     /// Some writers put the atomic number in the element column (`8 0 0 0`).
     /// An explicit atomic number is the most authoritative element field, so
@@ -823,7 +843,7 @@ mod tests {
     fn frame0_parses_from_the_text_before_frame0_end() {
         let text = "3\nfirst\nO 0 0 0\nH 0.96 0 0\nH 0 0.96 0\n\n3\nsecond\nO 1 0 0\nH 1.96 0 0\nH 1 0.96 0\n";
         let idx = build_index(text).unwrap();
-        assert_eq!(idx.offsets, vec![text.find("3\nsecond").unwrap()]);
+        assert_eq!(idx.offsets, vec![text.find("3\nsecond").unwrap() as u64]);
         let head = &text[..idx.frame0_end as usize];
         assert!(head.ends_with("H 0 0.96 0\n"));
         let a = parse_frame0(head).unwrap();
@@ -843,6 +863,35 @@ mod tests {
         // A zero-atom frame is complete after its comment line.
         let zero = build_index("0\nempty\n0\nagain\n").unwrap();
         assert_eq!(zero.offsets, vec![8]);
+    }
+
+    #[test]
+    fn the_index_notices_an_element_that_changes_in_any_frame() {
+        let first = "3\na\nO 0 0 0\nH 1 0 0\nH 0 1 0\n";
+        for (other, varies) in [
+            ("3\nb\nO 5 5 5\n  H\t6 5 5\nH 5 6 5 extra\n", false),
+            ("3\nb\nS 0 0 0\nH 1 0 0\nH 0 1 0\n", true),
+            ("3\nb\nO 0 0 0\nH 1 0 0\nHe 0 1 0\n", true),
+            ("3\nb\nH 0 0 0\nO 1 0 0\nH 0 1 0\n", true),
+        ] {
+            for text in [
+                format!("{first}{other}"),
+                format!("{first}{other}{first}"),
+                format!("{first}{first}{other}{first}"),
+            ] {
+                let whole = parse(&text).unwrap().hetero;
+                assert_eq!(whole.is_some_and(|h| h.varies_topology), varies, "{text}");
+                assert_eq!(build_index(&text).unwrap().heterogeneous, varies, "{text}");
+            }
+            // A last frame that is dropped does not count.
+            let cut = format!("{first}{first}{}", &other[..other.len() - 14]);
+            let index = build_index(&cut).unwrap();
+            assert_eq!(
+                (index.n_extra_frames, index.heterogeneous),
+                (1, false),
+                "{cut}"
+            );
+        }
     }
 
     #[test]
@@ -1191,6 +1240,23 @@ H 1.0 0.0 0.0 word
         assert!(s.warnings.is_empty());
     }
 
+    #[test]
+    fn a_bad_atom_line_is_named_with_what_is_wrong() {
+        for (bad, want) in [
+            ("O 1 2", "XYZ atom line 4 too short"),
+            ("O a b 3", "bad x coord at line 4"),
+            ("O 1 b c", "bad y coord at line 4"),
+            ("O 1 2 c", "bad z coord at line 4"),
+        ] {
+            let text = format!("2\nc\nO 0 0 0\n{bad}\n");
+            assert_eq!(parse(&text).err().unwrap(), want, "{bad}");
+            assert_eq!(parse_frame0(&text).err().unwrap(), want, "{bad}");
+            // One frame's text does not tell the line number in the file.
+            let want = want.replace(" at line 4", "").replace(" 4", "");
+            assert_eq!(decode_frame_at(&text, 0, 2).unwrap_err(), want, "{bad}");
+        }
+    }
+
     /// The count line is a claim the frame-length check must survive: adding
     /// it to the line offset overflowed `usize` (4294967295 is enough on
     /// wasm32).
@@ -1254,7 +1320,7 @@ H 2.0 0.0 0.0 1.0 1.1 1.2
 
         // Every extra frame decoded lazily is byte-identical to the eager frame.
         for k in 0..idx.n_extra_frames {
-            let p = decode_frame_at(&text, idx.offsets[k], idx.n_atoms).unwrap();
+            let p = decode_frame_at(&text, idx.offsets[k] as usize, idx.n_atoms).unwrap();
             assert_eq!(p, eager.frame(k).to_vec(), "extra frame {k}");
         }
     }

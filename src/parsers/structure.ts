@@ -8,8 +8,28 @@
  * Signatures are unchanged so callers and `openFile.ts` are untouched.
  */
 
+import type { VectorChannel } from "../types";
+import type { StructureParseResult } from "./parseCore";
+import { parseStructureFile as parseFile } from "./parseClient";
+
+const vectorChannels = new WeakMap<File, VectorChannel[]>();
+
+export async function parseStructureFile(file: File): Promise<StructureParseResult> {
+  const result = await parseFile(file);
+  vectorChannels.set(file, result.vectorChannels);
+  return result;
+}
+
+/**
+ * The per-atom vectors parsing `file` found in it, for a host that has the
+ * file parsed by `openFile`: a pipeline's nodes keep none of them.
+ */
+export function vectorChannelsOf(file: File): VectorChannel[] {
+  return vectorChannels.get(file) ?? [];
+}
+
 export type { StructureParseResult } from "./parseCore";
-export { parseStructureFile, parseStructureText } from "./parseClient";
+export { parseStructureText } from "./parseClient";
 export {
   indexStructureLazy,
   parseStructureHead,

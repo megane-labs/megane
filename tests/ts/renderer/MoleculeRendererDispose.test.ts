@@ -21,6 +21,7 @@ vi.mock("three", async (importOriginal) => {
     getSize = (v: InstanceType<typeof actual.Vector2>) => v.set(100, 100);
     getPixelRatio = () => 1;
     dispose = vi.fn();
+    forceContextLoss = vi.fn();
   }
   return { ...actual, WebGLRenderer: FakeWebGLRenderer };
 });
@@ -61,8 +62,12 @@ function makeContainer(): HTMLDivElement {
 }
 
 /** The fake WebGLRenderer the mounted renderer drew with. */
-function gl(renderer: MoleculeRenderer): { setSize: ReturnType<typeof vi.fn> } {
-  return (renderer as unknown as { renderer: { setSize: ReturnType<typeof vi.fn> } }).renderer;
+function gl(renderer: MoleculeRenderer) {
+  return (
+    renderer as unknown as {
+      renderer: Record<"setSize" | "dispose" | "forceContextLoss", ReturnType<typeof vi.fn>>;
+    }
+  ).renderer;
 }
 
 describe("MoleculeRenderer dispose", () => {
@@ -117,6 +122,15 @@ describe("MoleculeRenderer dispose", () => {
     FakeResizeObserver.instances[1].fire();
     expect(gl(second).setSize).toHaveBeenLastCalledWith(200, 100, false);
     second.dispose();
+  });
+
+  it("gives its WebGL context up at once, after disposing what is in it", () => {
+    const renderer = new MoleculeRenderer();
+    renderer.mount(makeContainer());
+    const { dispose, forceContextLoss } = gl(renderer);
+    renderer.dispose();
+    expect(forceContextLoss).toHaveBeenCalledTimes(1);
+    expect(forceContextLoss).toHaveBeenCalledAfter(dispose);
   });
 
   it("disposes a renderer that never mounted without throwing", () => {

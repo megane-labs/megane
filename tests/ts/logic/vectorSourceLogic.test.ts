@@ -39,6 +39,15 @@ describe("getVectorsForFrame", () => {
     expect(getVectorsForFrame(refs, 2)).toBe(v2);
   });
 
+  it("returns null for a streamed frame that is not decoded yet", () => {
+    const pending = { frame: 1, vectors: new Float32Array(0) };
+    const refs: VectorSourceRefs = {
+      fileVectors: [{ frame: 0, vectors: new Float32Array([1, 0, 0]) }, pending],
+    };
+    expect(getVectorsForFrame(refs, 1)).toBeNull();
+    expect(getVectorsForFrame({ fileVectors: [pending] }, 1)).toBeNull();
+  });
+
   it("returns null for missing frame index", () => {
     const refs: VectorSourceRefs = {
       fileVectors: [

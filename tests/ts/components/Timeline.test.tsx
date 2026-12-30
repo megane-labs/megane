@@ -267,6 +267,15 @@ describe("Timeline", () => {
       expect(a.onStepForward).not.toHaveBeenCalled();
     });
 
+    it("steps only the viewer on screen when nothing is focused", () => {
+      const hidden = renderViewer();
+      hidden.root.checkVisibility = () => false;
+      const shown = renderViewer();
+      fireEvent.keyDown(document.body, { key: "ArrowRight" });
+      expect(shown.onStepForward).toHaveBeenCalledTimes(1);
+      expect(hidden.onStepForward).not.toHaveBeenCalled();
+    });
+
     it.each([
       ["altKey", "Alt+← is the browser's Back"],
       ["ctrlKey", "Ctrl+← moves by word"],

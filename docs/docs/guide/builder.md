@@ -273,7 +273,7 @@ and grows with your own molecules:
   needs no server). Draw the molecule, give it a name (the formula is used
   when you leave it blank), and press **Add to library**. The sketch is read
   back as a molfile and embedded in 3D by [RDKit](https://www.rdkit.org/) —
-  the [`megane-rdkit`](https://github.com/hodakamori/megane-rdkit)
+  the [`rdkit-wasm`](https://github.com/megane-labs/rdkit-wasm)
   WebAssembly build, loaded on first use and run in a Web Worker: ETKDG
   conformer generation, the hydrogens you left implicit added first, then an
   MMFF94s minimisation (UFF when MMFF has no parameters for the molecule).
@@ -412,7 +412,7 @@ with HTTP on your machine, allowing the page you opened Builder from (here
 tool server takes below):
 
 ```bash
-uvx --from git+https://github.com/hodakamori/megane-builder-tools \
+uvx --from git+https://github.com/megane-labs/megane-builder-tools \
     megane-builder-tools --transport http --port 8765 \
     --allow-origin http://localhost:8080
 ```
@@ -442,7 +442,7 @@ Opening Builder with `#tools=<url>&token=<token>` at the end of its address
 connects on load.
 
 To add buttons of your own, write a tool server with the
-[`megane-builder-tools` SDK](https://github.com/hodakamori/megane-builder-tools):
+[`megane-builder-tools` SDK](https://github.com/megane-labs/megane-builder-tools):
 [Writing a Builder Tool Server](../dev/builder-tool-server.md) goes from an
 empty folder to your tools in this menu.
 
@@ -647,7 +647,7 @@ beyond [uv](https://docs.astral.sh/uv/):
 VS Code starts the reference server itself when you connect and stops it when
 the last Builder tab disconnects or closes. If `megane-builder-tools` is on
 your PATH (`uv tool install
-git+https://github.com/hodakamori/megane-builder-tools`), that is what runs;
+git+https://github.com/megane-labs/megane-builder-tools`), that is what runs;
 otherwise `uvx` runs the version Megane was tested with. The first connection
 through `uvx` downloads the server and its dependencies (RDKit, packmol,
 RadonPy; about 600 MB in uv's cache) and takes from a few seconds to a few

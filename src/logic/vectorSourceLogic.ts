@@ -13,7 +13,8 @@ export interface VectorSourceRefs {
 
 /**
  * Get vectors for a given frame index.
- * Returns null if no vector data is available.
+ * Returns null if no vector data is available, which includes a streamed frame
+ * that is still being decoded.
  * If only one frame of vectors exists, it is used for all frames (static vectors).
  */
 export function getVectorsForFrame(
@@ -21,9 +22,12 @@ export function getVectorsForFrame(
   frameIndex: number,
 ): Float32Array | null {
   if (!refs.fileVectors || refs.fileVectors.length === 0) return null;
-  if (refs.fileVectors.length === 1) return refs.fileVectors[0].vectors;
-  const vf = refs.fileVectors.find((v) => v.frame === frameIndex);
-  return vf?.vectors ?? null;
+  const vf =
+    refs.fileVectors.length === 1
+      ? refs.fileVectors[0]
+      : refs.fileVectors.find((v) => v.frame === frameIndex);
+  const vectors = vf?.vectors;
+  return vectors?.length ? vectors : null;
 }
 
 /**

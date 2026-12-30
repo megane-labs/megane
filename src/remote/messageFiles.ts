@@ -6,11 +6,13 @@
  * webview's own `<input type="file">` only sees the user's computer.
  *
  * Protocol: the page posts `{ type: "pickFile", id, kind, extensions }`; the
- * host answers `{ type: "pickFileResult", id, filename, contentBytes }` with
- * the file's bytes as an ArrayBuffer, `{ type: "pickFileResult", id }` when the
- * user cancels, or `{ type: "pickFileResult", id, error }` when reading fails.
+ * host answers `{ type: "pickFileResult", id, file }` with the file as every
+ * other one it posts (`src/hosts/hostFiles.ts`), `{ type: "pickFileResult", id }`
+ * when the user cancels, or `{ type: "pickFileResult", id, error }` when reading
+ * fails.
  */
 
+import type { HostFilePayload } from "../hosts/hostFiles";
 import type { NativeRemoteFileSource, RemoteFileRequest } from "./fileSource";
 
 export interface PickFileMessage {
@@ -23,13 +25,13 @@ export interface PickFileMessage {
 export interface PickFileResultMessage {
   type: "pickFileResult";
   id: number;
-  filename?: string;
-  contentBytes?: ArrayBuffer;
+  file?: HostFilePayload;
   error?: string;
 }
 
 export function createMessageFileSource(
   post: (message: PickFileMessage) => void,
+  open: (payload: HostFilePayload) => File,
   target: Pick<Window, "addEventListener" | "removeEventListener"> = window,
   label = "Open from remote...",
 ): NativeRemoteFileSource {
@@ -45,9 +47,7 @@ export function createMessageFileSource(
           if (!data || data.type !== "pickFileResult" || data.id !== id) return;
           target.removeEventListener("message", onMessage);
           if (data.error) reject(new Error(data.error));
-          else if (data.filename && data.contentBytes)
-            resolve(new File([new Uint8Array(data.contentBytes)], data.filename));
-          else resolve(null);
+          else resolve(data.file ? open(data.file) : null);
         };
         target.addEventListener("message", onMessage);
         post({

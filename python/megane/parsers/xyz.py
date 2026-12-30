@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 
 from megane import megane_parser
-from megane.parsers.common import InMemoryTrajectory, Structure, read_text, structure_and_trajectory_from_result
+from megane.parsers.common import InMemoryTrajectory, Structure, open_text, structure_and_trajectory_from_result
 
 __all__ = ["load_xyz_trajectory", "InMemoryTrajectory"]
 
@@ -27,9 +27,8 @@ def load_xyz_trajectory(path: str) -> tuple[Structure, InMemoryTrajectory]:
     """
     logger.debug("Loading XYZ trajectory: %s", path)
 
-    text = read_text(path)
-
-    result = megane_parser.parse_xyz(text)
+    with open_text(path) as file:
+        result = megane_parser.parse_xyz(file)
 
     structure, trajectory = structure_and_trajectory_from_result(result)
     n_atoms = structure.n_atoms

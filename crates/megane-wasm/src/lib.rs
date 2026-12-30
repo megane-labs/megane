@@ -2,6 +2,7 @@ use js_sys::{Float32Array, Float64Array, Int32Array, Object, Reflect, Uint32Arra
 use wasm_bindgen::prelude::*;
 
 use megane_core::formats::{self, FormatInput, StructureFormat, TrajectoryFormat};
+use megane_core::reader::{decode_text, into_text};
 use megane_core::{
     bonds, dcd, gro, jcampdx, lammps_data, lammpstrj, lines, netcdf, parser, pdb, psf, top, traj,
     writer, xtc, xyz,
@@ -830,9 +831,9 @@ impl XtcDecoder {
 }
 
 /// Builds an XTC frame index from windows of a file the host never loads
-/// whole (see `xtc::XtcIndexBuilder`): call `scan` with the file's bytes from
-/// `next_offset` on until `next_offset` reaches the file's length, then
-/// `finish`. Each frame is then decoded from its own bytes
+/// whole (see `xtc::XtcIndexBuilder`): call `scan` with `window_len` bytes of
+/// the file from `next_offset` on until `next_offset` reaches the file's
+/// length, then `finish`. Each frame is then decoded from its own bytes
 /// (`offsets[i]..offsets[i + 1]`, the last one to the end of the file) with
 /// `decode_trajectory_frame0(bytes, "xtc", n_atoms)`.
 #[wasm_bindgen]
@@ -855,6 +856,12 @@ impl XtcIndexer {
     #[wasm_bindgen(getter)]
     pub fn next_offset(&self) -> f64 {
         self.builder.as_ref().map_or(0, |b| b.next_offset()) as f64
+    }
+
+    /// How many bytes to read for the next window.
+    #[wasm_bindgen(getter)]
+    pub fn window_len(&self) -> u32 {
+        self.builder.as_ref().map_or(0, |b| b.window_len())
     }
 
     /// Index the frames whose headers lie in `window`; `at_eof` says it runs
@@ -975,9 +982,6 @@ enum TextIndex {
 pub struct TextFrameIndexer {
     builder: Option<TextIndexBuilder>,
     index: Option<TextIndex>,
-    /// File offsets of the frames the index decodes (extra frames for a
-    /// structure, every frame for a dump).
-    offsets: Vec<u64>,
     next_offset: u64,
 }
 
@@ -994,7 +998,6 @@ impl TextFrameIndexer {
         Ok(TextFrameIndexer {
             builder: Some(builder),
             index: None,
-            offsets: Vec::new(),
             next_offset: 0,
         })
     }
@@ -1040,18 +1043,9 @@ impl TextFrameIndexer {
             .take()
             .ok_or_else(|| JsError::new("TextFrameIndexer already finished"))?;
         let index = match builder {
-            TextIndexBuilder::Xyz(b) => {
-                self.offsets = b.file_offsets().to_vec();
-                b.finish().map(TextIndex::Xyz)
-            }
-            TextIndexBuilder::Pdb(b) => {
-                self.offsets = b.file_offsets().to_vec();
-                b.finish(file_len as u64).map(TextIndex::Pdb)
-            }
-            TextIndexBuilder::Lammpstrj(b) => {
-                self.offsets = b.file_offsets().to_vec();
-                b.finish().map(TextIndex::Lammpstrj)
-            }
+            TextIndexBuilder::Xyz(b) => b.finish().map(TextIndex::Xyz),
+            TextIndexBuilder::Pdb(b) => b.finish(file_len as u64).map(TextIndex::Pdb),
+            TextIndexBuilder::Lammpstrj(b) => b.finish().map(TextIndex::Lammpstrj),
         }
         .map_err(|e| JsError::new(&e))?;
         self.index = Some(index);
@@ -1077,12 +1071,20 @@ impl TextFrameIndexer {
     /// for a dump).
     #[wasm_bindgen(getter)]
     pub fn n_frames(&self) -> Result<u32, JsError> {
-        self.finished()?;
-        Ok(self.offsets.len() as u32)
+        Ok(self.frame_offsets()?.len() as u32)
     }
 
-    /// True when frames vary in atom count (or, for XYZ, cell / per-frame
-    /// properties): the host reparses such a file eagerly.
+    /// File offsets of the frames in `offsets`.
+    fn frame_offsets(&self) -> Result<&[u64], JsError> {
+        Ok(match self.finished()? {
+            TextIndex::Xyz(i) => &i.offsets,
+            TextIndex::Pdb(i) => &i.offsets,
+            TextIndex::Lammpstrj(i) => &i.offsets,
+        })
+    }
+
+    /// True when frames vary in atom count (or, for XYZ, elements, cell or
+    /// per-frame properties): the host reparses such a file eagerly.
     #[wasm_bindgen(getter)]
     pub fn heterogeneous(&self) -> Result<bool, JsError> {
         Ok(match self.finished()? {
@@ -1094,8 +1096,7 @@ impl TextFrameIndexer {
 
     /// Byte offset of each indexed frame in the file.
     pub fn offsets(&self) -> Result<Float64Array, JsError> {
-        self.finished()?;
-        let offsets: Vec<f64> = self.offsets.iter().map(|&o| o as f64).collect();
+        let offsets: Vec<f64> = self.frame_offsets()?.iter().map(|&o| o as f64).collect();
         Ok(Float64Array::from(&offsets[..]))
     }
 
@@ -1201,6 +1202,21 @@ impl TextFrameIndexer {
             _ => String::new(),
         })
     }
+
+    /// Dump only: true when the type of an atom changes between frames.
+    #[wasm_bindgen(getter)]
+    pub fn varying_types(&self) -> Result<bool, JsError> {
+        Ok(matches!(self.finished()?, TextIndex::Lammpstrj(i) if i.varies_types))
+    }
+
+    /// Newline-joined warnings: what the index leaves out of a damaged file.
+    #[wasm_bindgen(getter)]
+    pub fn warnings(&self) -> Result<String, JsError> {
+        Ok(match self.finished()? {
+            TextIndex::Lammpstrj(i) => i.warnings.join("\n"),
+            _ => String::new(),
+        })
+    }
 }
 
 /// One frame decoded by [`decode_text_frame`].
@@ -1233,7 +1249,7 @@ pub fn decode_text_frame(
     data: &[u8],
     n_atoms: u32,
 ) -> Result<DecodedTextFrame, JsError> {
-    let text = std::str::from_utf8(data).map_err(|_| JsError::new("file is not valid UTF-8"))?;
+    let text = &decode_text(data);
     let n = n_atoms as usize;
     let (positions, vectors) = match kind {
         "xyz" => (xyz::decode_frame_at(text, 0, n), Vec::new()),
@@ -1341,6 +1357,15 @@ impl BinaryFrameLayout {
         match &self.inner {
             BinaryLayout::Dcd(_) => String::new(),
             BinaryLayout::Netcdf(l) => l.vector_channel_names().join("\n"),
+        }
+    }
+
+    /// Newline-joined warnings: what the layout leaves out of a damaged file.
+    #[wasm_bindgen(getter)]
+    pub fn warnings(&self) -> String {
+        match &self.inner {
+            BinaryLayout::Dcd(l) => l.warnings.join("\n"),
+            BinaryLayout::Netcdf(l) => l.warnings.join("\n"),
         }
     }
 
@@ -1572,7 +1597,7 @@ pub fn netcdf_timestep(n_frames: u32, t0: f32, t1: f32) -> f32 {
 #[wasm_bindgen]
 pub struct LammpstrjDecoder {
     text: String,
-    offsets: Vec<usize>,
+    offsets: Vec<u64>,
     n_atoms: usize,
     n_frames: u32,
     timestep_ps: f32,
@@ -1589,7 +1614,7 @@ pub struct LammpstrjDecoder {
 impl LammpstrjDecoder {
     #[wasm_bindgen(constructor)]
     pub fn new(data: Vec<u8>) -> Result<LammpstrjDecoder, JsError> {
-        let text = String::from_utf8(data).map_err(|_| JsError::new("dump is not valid UTF-8"))?;
+        let text = into_text(data);
         let idx = lammpstrj::build_index(&text).map_err(|e| JsError::new(&e))?;
         let has_box = idx.box_matrix.is_some();
         let box_matrix = idx.box_matrix.map(|m| m.to_vec()).unwrap_or_default();
@@ -1665,7 +1690,7 @@ impl LammpstrjDecoder {
             .offsets
             .get(frame as usize)
             .ok_or_else(|| JsError::new("frame index out of range"))?;
-        let decoded = lammpstrj::decode_frame_at(&self.text, offset, self.n_atoms)
+        let decoded = lammpstrj::decode_frame_at(&self.text, offset as usize, self.n_atoms)
             .map_err(|e| JsError::new(&e))?;
         Ok(Float32Array::from(&decoded.positions[..]))
     }
@@ -1677,7 +1702,7 @@ impl LammpstrjDecoder {
             .offsets
             .get(frame as usize)
             .ok_or_else(|| JsError::new("frame index out of range"))?;
-        let decoded = lammpstrj::decode_frame_at(&self.text, offset, self.n_atoms)
+        let decoded = lammpstrj::decode_frame_at(&self.text, offset as usize, self.n_atoms)
             .map_err(|e| JsError::new(&e))?;
         let mut flat: Vec<f32> = Vec::new();
         for v in &decoded.vectors {
@@ -1695,7 +1720,7 @@ impl LammpstrjDecoder {
 pub struct StructureFrameDecoder {
     text: String,
     kind: String,
-    offsets: Vec<usize>,
+    offsets: Vec<u64>,
     n_atoms: usize,
     n_frames: u32,
     heterogeneous: bool,
@@ -1706,7 +1731,7 @@ impl StructureFrameDecoder {
     /// `kind` selects the format ("xyz" or "pdb"). The bytes move into wasm memory.
     #[wasm_bindgen(constructor)]
     pub fn new(data: Vec<u8>, kind: &str) -> Result<StructureFrameDecoder, JsError> {
-        let text = String::from_utf8(data).map_err(|_| JsError::new("file is not valid UTF-8"))?;
+        let text = into_text(data);
         let (offsets, n_atoms, heterogeneous) = match kind {
             "xyz" => {
                 let idx = xyz::build_index(&text).map_err(|e| JsError::new(&e))?;
@@ -1767,31 +1792,28 @@ impl StructureFrameDecoder {
             .get(frame as usize)
             .ok_or_else(|| JsError::new("frame index out of range"))?;
         let coords = match self.kind.as_str() {
-            "pdb" => parser::decode_model_at(&self.text, offset, self.n_atoms),
-            _ => xyz::decode_frame_at(&self.text, offset, self.n_atoms),
+            "pdb" => parser::decode_model_at(&self.text, offset as usize, self.n_atoms),
+            _ => xyz::decode_frame_at(&self.text, offset as usize, self.n_atoms),
         }
         .map_err(|e| JsError::new(&e))?;
         Ok(Float32Array::from(&coords[..]))
     }
 }
 
-/// Parse ONLY frame 0 from a bounded PREFIX of a large multi-frame structure
-/// file (XYZ / PDB), for size-independent first paint. Errors if frame 0 is not
-/// fully contained in the prefix (the JS side then grows the prefix or falls back
-/// to a full read). `is_whole_file` is true when the prefix already covers the
-/// entire file.
+/// Parse ONLY frame 0 of a large multi-frame text file (XYZ / PDB / LAMMPS dump)
+/// from its first `head_len` bytes and, behind them in `data`, the last ones of a
+/// PDB, for size-independent first paint. Errors if frame 0 is not fully contained
+/// in the first ones (the JS side then grows the prefix or falls back to a full
+/// read). `is_whole_file` is true when `data` already is the entire file.
 #[wasm_bindgen]
 pub fn parse_structure_prefix(
-    text: &str,
+    data: Vec<u8>,
+    head_len: usize,
     kind: &str,
     is_whole_file: bool,
 ) -> Result<ParseResult, JsError> {
-    let data = match kind {
-        "pdb" => parser::parse_frame0_prefix(text, is_whole_file),
-        "xyz" => xyz::parse_frame0(text), // errors if frame 0's atom lines are truncated
-        _ => return Err(JsError::new("unsupported structure prefix kind")),
-    }
-    .map_err(|e| JsError::new(&e))?;
+    let data = formats::parse_frame0_prefix(kind, data, head_len, is_whole_file)
+        .map_err(|e| JsError::new(&e))?;
     Ok(ParseResult::from_parsed(data))
 }
 
@@ -1825,7 +1847,7 @@ pub fn decode_trajectory_frame0(
     let n = n_atoms as usize;
     let coords: Vec<f32> = match kind {
         "lammpstrj" => {
-            let text = String::from_utf8_lossy(&data);
+            let text = decode_text(&data);
             let off = text
                 .find("ITEM: TIMESTEP")
                 .ok_or_else(|| JsError::new("no frame in prefix"))?;
@@ -1862,9 +1884,9 @@ megane_core::for_each_structure_format!(wasm_structure_parsers);
 
 /// Parse a structure file's raw bytes, choosing the format from its extension
 /// (`".pdb"`, `"gro"`, …; an unknown extension reads as PDB, like the browser's
-/// dispatch). Text formats are decoded from UTF-8 inside WASM, so the page can
-/// hand over the bytes it read instead of first making a JS string of the file
-/// (which the worker would then hold a second copy of).
+/// dispatch). Text formats are decoded inside WASM, like the page would do it, so
+/// it can hand over the bytes it read instead of first making a JS string of the
+/// file (which the worker would then hold a second copy of).
 #[wasm_bindgen]
 pub fn parse_structure_bytes(ext: &str, data: &[u8]) -> Result<ParseResult, JsError> {
     let format = StructureFormat::from_extension(ext).unwrap_or(StructureFormat::Pdb);
@@ -1967,6 +1989,45 @@ pub fn infer_bonds_distance(
     };
     let result = bonds::infer_bonds_distance(positions, elements, n_atoms as usize, &criterion);
     Uint32Array::from(&bonds::flatten_pairs(&result)[..])
+}
+
+/// Bonds found by distance, each with the repeat of its second atom that it goes
+/// to: `DistanceBonds` in `src/parsers/inferBondsJS.ts`.
+#[wasm_bindgen]
+pub struct BondTopology(bonds::BondTopology);
+
+#[wasm_bindgen]
+impl BondTopology {
+    /// Atom pairs `[i0, j0, i1, j1, …]` with `i < j`, ordered by `i`, `j` and shift.
+    pub fn pairs(&self) -> Uint32Array {
+        Uint32Array::from(&self.0.pairs[..])
+    }
+
+    /// Per bond, how many of each cell vector (a, b, c) to add to the second
+    /// atom's position to put it next to the first; undefined without a cell
+    /// that atoms can repeat in.
+    pub fn shifts(&self) -> Option<Int32Array> {
+        self.0.shifts.as_deref().map(Int32Array::from)
+    }
+}
+
+/// The bonds of the default criterion, across the faces of the cell too: what
+/// `inferDistanceBonds` in `src/parsers/inferBondsJS.ts` finds without options,
+/// for a worker to hand to the viewer with the structure it parsed.
+#[wasm_bindgen]
+pub fn infer_bond_topology(
+    positions: &[f32],
+    elements: &[u8],
+    n_atoms: u32,
+    box_matrix: Option<Vec<f32>>,
+) -> BondTopology {
+    BondTopology(bonds::infer_bond_topology(
+        positions,
+        elements,
+        n_atoms as usize,
+        &bonds::BondCriterion::default(),
+        box_matrix.as_deref().and_then(|m| m.try_into().ok()),
+    ))
 }
 
 /// Zip per-element radius overrides; a radius without an element (or the

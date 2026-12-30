@@ -650,14 +650,21 @@ export class MoleculeRenderer {
     return { ...this.drawnSnapshot()!, positions };
   }
 
-  /** Redraw the simulation cell for a heterogeneous per-frame cell. */
+  /**
+   * Redraw the simulation cell for a heterogeneous per-frame cell. It stays
+   * hidden if the pipeline hides the structure's; the pipeline has no say over a
+   * cell that only the frames have, which is always shown.
+   */
   private updateFrameCell(box: Float32Array, origin?: Float32Array | null): void {
     if (!box.some((v) => v !== 0)) return;
+    const ownCell = this.snapshot?.box?.some((v) => v !== 0) ?? false;
+    const hidden = ownCell && this.cellRenderer !== null && !this.hasCell();
     if (!this.cellRenderer) {
       this.cellRenderer = new CellRenderer();
       this.scene.add(this.cellRenderer.mesh);
     }
     this.cellRenderer.loadBox(box, origin);
+    if (hidden) this.cellRenderer.setVisible(false);
     try {
       if (!this.cellAxesRenderer) {
         this.cellAxesRenderer = new CellAxesRenderer();
@@ -708,7 +715,7 @@ export class MoleculeRenderer {
       bondOrders,
     };
     this.snapshot = updated;
-    this.bondRenderer.loadSnapshot({ ...updated, positions });
+    this.bondRenderer.loadBonds({ ...updated, positions });
     if (this.bondScale !== 1.0) {
       this.bondRenderer.setScale(this.bondScale, updated);
     }
@@ -722,8 +729,8 @@ export class MoleculeRenderer {
    * `imageMap` says which atom and lattice shift each ghost copies, so
    * trajectory frames move the ghosts too (see `BondData.imageMap`).
    * `ghostSources` names the atom each ghost copies when there is no image
-   * map (`BondData.ghostSourceIndices`, `processPbcBonds`); either one lets
-   * a bond stub take the copied atom's current color.
+   * map (`BondData.ghostSourceIndices`); either one lets a bond stub take the
+   * copied atom's current color.
    */
   updateBondsExt(
     bonds: Uint32Array,
@@ -775,7 +782,7 @@ export class MoleculeRenderer {
       positions: pos,
       elements: elems,
     };
-    this.bondRenderer.loadSnapshot(extSnap);
+    this.bondRenderer.loadBonds(extSnap);
     if (this.bondScale !== 1.0) {
       this.bondRenderer.setScale(this.bondScale, this.snapshot);
     }
@@ -2000,6 +2007,9 @@ export class MoleculeRenderer {
     this.cameraController.dispose();
     this.renderer?.domElement.removeEventListener("webglcontextrestored", this.onContextRestored);
     this.renderer?.dispose();
+    // The browser keeps an unreferenced context, and all its graphics memory,
+    // until it next collects garbage.
+    this.renderer?.forceContextLoss();
     if (this.container && this.renderer?.domElement.parentNode) {
       this.container.removeChild(this.renderer.domElement);
     }

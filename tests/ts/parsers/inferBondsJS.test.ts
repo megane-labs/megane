@@ -1,11 +1,12 @@
 import { describe, it, expect } from "vitest";
 import {
   inferBondsDistanceJS,
+  inferDistanceBonds,
   DEFAULT_BOND_SCALE,
   bondRadiusTable,
   invalidBondRadii,
   isValidBondRadius,
-  maxDenseCells,
+  maxCells,
   planDistanceScan,
   resolveBondRadii,
   type DistanceBondOptions,
@@ -17,6 +18,7 @@ import {
   VDW_RADII,
   isMetal,
 } from "@/constants";
+import { invert3x3 } from "@/pipeline/executors/mathUtils";
 
 describe("inferBondsDistanceJS", () => {
   it("returns empty array for 0 atoms", () => {
@@ -330,9 +332,9 @@ describe("inferBondsDistanceJS — grid size stays bounded", () => {
     return out;
   }
 
-  it("bounds the dense grid by the atom count", () => {
-    expect(maxDenseCells(0)).toBe(4096);
-    expect(maxDenseCells(1000)).toBe(12096);
+  it("bounds the grid by the atom count", () => {
+    expect(maxCells(0)).toBe(4096);
+    expect(maxCells(1000)).toBe(12096);
   });
 
   it("finds the same bonds, in the same order, with one far-away atom", () => {
@@ -355,6 +357,23 @@ describe("inferBondsDistanceJS — grid size stays bounded", () => {
     const bonds = inferBondsDistanceJS(positions, new Uint8Array([6, 6, 6, 6]), 4);
     expect(Array.from(bonds)).toEqual([1, 2]);
   });
+
+  it("gets past a wide atom that has no usable position", () => {
+    // Caesium looks for its own bonds; from out there no cell is one step on.
+    const cube = new Float32Array([40, 0, 0, 0, 40, 0, 0, 0, 40]);
+    const n = 12;
+    const elements = new Uint8Array(n).fill(6);
+    elements[n - 1] = 55;
+    for (const far of [1e30, -3e38, Infinity, NaN]) {
+      const positions = new Float32Array(n * 3);
+      for (let i = 0; i < n - 1; i++) positions[i * 3] = i * 1.5;
+      positions.fill(far, n * 3 - 3);
+      for (const box of [null, cube]) {
+        const bonds = inferBondsDistanceJS(positions, elements, n, 1.3, box);
+        expect(bonds.length / 2, `${far} ${box ? "in a cell" : ""}`).toBe(n - 2);
+      }
+    }
+  }, 5000);
 
   it("coarsens the cells of a huge, mostly empty periodic box", () => {
     // 4000 Å cube → 2000³ cells at 2 Å; the water must still bond across a face.
@@ -467,12 +486,16 @@ describe("inferBondsDistanceJS — cutoffs wider than the base cell", () => {
 
   const cube = (L: number): Float32Array => new Float32Array([L, 0, 0, 0, L, 0, 0, 0, L]);
 
-  it("plans the base cell for small cutoffs and widens it for a majority", () => {
+  it("fits the cell to small cutoffs and widens it for a majority", () => {
+    // The cell holds the widest cutoff present: C–C, or O–O in water.
     const organic = planDistanceScan(new Uint8Array([1, 6, 7, 8, 8]), 5, 1.3);
-    expect(organic.cellSize).toBe(2.0);
+    expect(organic.cellSize).toBeCloseTo(2 * 0.76 * 1.3 * 1.001, 5);
     expect(organic.wide.length).toBe(0);
-    expect(organic.isWide.length).toBe(0);
-    expect(planDistanceScan(new Uint8Array(0), 0, 1.3).cellSize).toBe(2.0);
+    const oxygen = 2 * 0.66 * 1.3 * 1.001;
+    expect(planDistanceScan(new Uint8Array([8, 1, 1]), 3, 1.3).cellSize).toBeCloseTo(oxygen, 5);
+    // Hydrogen alone (0.8 Å) or nothing at all does not shrink it further.
+    expect(planDistanceScan(new Uint8Array([1, 1]), 2, 1.3).cellSize).toBe(1.5);
+    expect(planDistanceScan(new Uint8Array(0), 0, 1.3).cellSize).toBe(1.5);
     // At 1.4 carbon's own cutoff (2.13 Å) exceeds 2 Å and carbon is no minority.
     const carbon = planDistanceScan(new Uint8Array([1, 6]), 2, 1.4);
     expect(carbon.cellSize).toBeGreaterThanOrEqual(2 * 0.76 * 1.4);
@@ -489,11 +512,12 @@ describe("inferBondsDistanceJS — cutoffs wider than the base cell", () => {
     water[7] = 55;
     water[250] = 55;
     const ions = planDistanceScan(water, 300, 1.3);
-    expect(ions.cellSize).toBe(2.0);
+    expect(ions.cellSize).toBeCloseTo(oxygen, 5);
     expect(Array.from(ions.wide)).toEqual([7, 250]);
-    expect(ions.isWide[7]).toBe(1);
-    expect(ions.isWide[8]).toBe(0);
-    expect(ions.reach).toBe(Math.ceil((2 * Math.fround(2.44) * 1.3 * 1.001) / 2.0));
+    // No pair test passes with a wide atom's radius: it looks for its own bonds.
+    expect(ions.scanRadii[55]).toBeNaN();
+    expect(ions.scanRadii[8]).toBeCloseTo(0.66, 6);
+    expect(ions.maxRadius).toBeCloseTo(2.44, 6);
   });
 
   it("finds a carbon pair just inside its 1.98 Å cutoff wherever the grid falls", () => {
@@ -543,28 +567,56 @@ describe("inferBondsDistanceJS — cutoffs wider than the base cell", () => {
     }
   });
 
-  it("matches brute force with a minority of wide atoms, dense and sparse", () => {
+  it("matches brute force with a minority of wide atoms, near and far", () => {
     for (const seed of [1, 2]) {
       const { positions, elements } = mixed(900, seed, cube(20));
       expect(planDistanceScan(elements, 900, 1.3).wide.length).toBeGreaterThan(0);
-      const dense = uniqueBondSet(inferBondsDistanceJS(positions, elements, 900));
-      expect(dense).toEqual(bruteForce(positions, elements, 900, 1.3));
+      const compact = uniqueBondSet(inferBondsDistanceJS(positions, elements, 900));
+      expect(compact).toEqual(bruteForce(positions, elements, 900, 1.3));
 
-      // A far-off outlier switches to the sparse grid.
+      // A far-off outlier asks for more cells than the grid may have.
       const withOutlier = new Float32Array(positions.length + 3);
       withOutlier.set(positions);
       withOutlier.set([9999, 9999, 9999], positions.length);
       const el = new Uint8Array(901);
       el.set(elements);
       el[900] = 55;
-      const sparse = uniqueBondSet(inferBondsDistanceJS(withOutlier, el, 901));
-      expect(sparse).toEqual(bruteForce(withOutlier, el, 901, 1.3));
-      const sparseMetals = uniqueBondSet(
+      const folded = uniqueBondSet(inferBondsDistanceJS(withOutlier, el, 901));
+      expect(folded).toEqual(bruteForce(withOutlier, el, 901, 1.3));
+      const foldedMetals = uniqueBondSet(
         inferBondsDistanceJS(withOutlier, el, 901, 1.3, null, { metalMetal: true }),
       );
-      expect(sparseMetals).toEqual(
+      expect(foldedMetals).toEqual(
         bruteForce(withOutlier, el, 901, 1.3, null, { metalMetal: true }),
       );
+    }
+  });
+
+  it("matches brute force for clumps spread over a mostly empty space", () => {
+    // Folded onto one another, clumps share cells; a clump also straddles the
+    // fold wherever it happens to lie.
+    const spaces: Record<string, [number, number, number]> = {
+      cube: [500, 500, 500],
+      fibre: [9, 12, 20000],
+      sheet: [1500, 7, 1500],
+    };
+    for (const [name, space] of Object.entries(spaces)) {
+      const next = rng(3);
+      const clumps = Array.from({ length: 70 }, (_, c) => ({
+        at: space.map((v) => next() * v),
+        ...mixed(17, 100 + c, cube(6)),
+      }));
+      const positions = Float32Array.from(
+        clumps.flatMap(({ at, positions: p }) => Array.from(p, (v, k) => at[k % 3] + v)),
+      );
+      const elements = Uint8Array.from(clumps.flatMap(({ elements: e }) => Array.from(e)));
+      const n = elements.length;
+      for (const options of [{}, { metalMetal: true, radii: { Cs: 6 } }]) {
+        const got = uniqueBondSet(inferBondsDistanceJS(positions, elements, n, 1.3, null, options));
+        const expected = bruteForce(positions, elements, n, 1.3, null, options);
+        expect(expected.size).toBeGreaterThan(200);
+        expect(got, name).toEqual(expected);
+      }
     }
   });
 
@@ -728,6 +780,218 @@ describe("inferBondsDistanceJS — legacy van der Waals radius set", () => {
     }
     const got = new Set(pairs(inferBondsDistanceJS(positions, elements, n, 0.8, box, vdw)));
     expect(got).toEqual(expected);
+  });
+});
+
+describe("inferDistanceBonds — every repeat of a periodic cell", () => {
+  /** Every bond as "i-j a,b,c": atom j moved by a, b, c box vectors, by trying each move. */
+  function bruteForce(
+    positions: Float32Array,
+    elements: Uint8Array,
+    n: number,
+    box: Float32Array,
+    scale = 1.3,
+    options: DistanceBondOptions = {},
+  ): string[] {
+    const radii = bondRadiusTable(options.radii, options.radiusSet);
+    const inverse = invert3x3(box)!;
+    const out: string[] = [];
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        if (!options.metalMetal && isMetal(elements[i]) && isMetal(elements[j])) continue;
+        const cutoff = (radii[elements[i]] + radii[elements[j]]) * scale;
+        const d = [0, 1, 2].map((k) => positions[j * 3 + k] - positions[i * 3 + k]);
+        // Range of moves along each axis that can bring j within the cutoff.
+        const range = [0, 1, 2].map((k) => {
+          const f = d[0] * inverse[k] + d[1] * inverse[k + 3] + d[2] * inverse[k + 6];
+          const r = cutoff * Math.hypot(inverse[k], inverse[k + 3], inverse[k + 6]);
+          return [Math.ceil(-f - r), Math.floor(-f + r)];
+        });
+        for (let a = range[0][0]; a <= range[0][1]; a++)
+          for (let b = range[1][0]; b <= range[1][1]; b++)
+            for (let c = range[2][0]; c <= range[2][1]; c++) {
+              const dist = Math.hypot(
+                ...d.map((v, k) => v + a * box[k] + b * box[k + 3] + c * box[k + 6]),
+              );
+              if (dist > 0.4 && dist <= cutoff) out.push(`${i}-${j} ${a},${b},${c}`);
+            }
+      }
+    }
+    return out.sort();
+  }
+
+  function listed({ pairs, shifts }: ReturnType<typeof inferDistanceBonds>): string[] {
+    return Array.from({ length: pairs.length / 2 }, (_, k) => {
+      const shift = shifts!.subarray(k * 3, k * 3 + 3);
+      return `${pairs[k * 2]}-${pairs[k * 2 + 1]} ${shift.join(",")}`;
+    });
+  }
+
+  /** `n` atoms spread evenly over the cell, some moved out of it by whole box vectors. */
+  function scatter(n: number, box: Float32Array, seed: number, elements: number[]) {
+    let state = seed;
+    const next = (): number => {
+      state = (state * 1103515245 + 12345) & 0x7fffffff;
+      return state / 0x80000000;
+    };
+    const positions = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      const f = [0, 1, 2].map(() => next() + (i % 5 === 0 ? Math.floor(next() * 5) - 2 : 0));
+      for (let k = 0; k < 3; k++)
+        positions[i * 3 + k] = f[0] * box[k] + f[1] * box[k + 3] + f[2] * box[k + 6];
+    }
+    return {
+      positions,
+      elements: Uint8Array.from({ length: n }, (_, i) => elements[i % elements.length]),
+    };
+  }
+
+  const boxes: Record<string, number[]> = {
+    cube: [16, 0, 0, 0, 16, 0, 0, 0, 16],
+    "two cells wide": [4.4, 0, 0, 0, 5.2, 0, 0, 0, 4.8],
+    "one cell wide": [2.3, 0, 0, 0, 11, 0, 0, 0, 12],
+    "thinner than a bond": [1.1, 0, 0, 0, 11, 0, 0, 0, 12],
+    triclinic: [9, 0, 0, 3.8, 8.5, 0, -3.1, 2.7, 9.5],
+    "small and skewed": [3.9, 0, 0, 1.95, 3.4, 0, 1.95, 1.1, 3.2],
+    "left-handed": [0, 9, 0, 8, 0, 0, 0, 0, 10],
+  };
+  const mixtures: Record<string, number[]> = {
+    organic: [1, 6, 8, 1, 7],
+    "a few wide atoms": [1, 8, 1, 6, 1, 8, 1, 1, 7, 55, 1, 8, 1, 6, 1, 8, 1, 1, 7, 6],
+    metals: [11, 17, 55, 29],
+  };
+  for (const [cell, values] of Object.entries(boxes)) {
+    for (const [mixture, elements] of Object.entries(mixtures)) {
+      it(`matches brute force: ${cell}, ${mixture}`, () => {
+        const box = new Float32Array(values);
+        const volume = Math.abs(
+          values[0] * (values[4] * values[8] - values[5] * values[7]) -
+            values[1] * (values[3] * values[8] - values[5] * values[6]) +
+            values[2] * (values[3] * values[7] - values[4] * values[6]),
+        );
+        const n = Math.min(500, Math.ceil(volume / 9));
+        const atoms = scatter(n, box, n, elements);
+        const bonds = inferDistanceBonds(atoms.positions, atoms.elements, n, 1.3, box);
+        const expected = bruteForce(atoms.positions, atoms.elements, n, box);
+        expect(expected.length).toBeGreaterThan(0);
+        expect(listed(bonds).sort()).toEqual(expected);
+        // Lower atom first, ordered by both atoms, then by shift.
+        const { pairs, shifts } = bonds;
+        const key = (k: number): number[] => [
+          ...pairs.subarray(k * 2, k * 2 + 2),
+          ...shifts!.subarray(k * 3, k * 3 + 3),
+        ];
+        for (let k = 0; k < pairs.length / 2; k++) {
+          expect(pairs[k * 2]).toBeLessThan(pairs[k * 2 + 1]);
+          if (k === 0) continue;
+          const previous = key(k - 1);
+          const step = key(k).map((v, m) => v - previous[m]);
+          expect(step.find((v) => v !== 0)).toBeGreaterThan(0);
+        }
+      });
+    }
+  }
+
+  it("finds the same bonds whatever was searched before", () => {
+    // The working arrays are kept between calls: a crowded cell with heavy
+    // atoms leaves them full, and too small ones have to grow.
+    const search = (cell: string, mixture: string, n: number): string[] => {
+      const box = new Float32Array(boxes[cell]);
+      const atoms = scatter(n, box, n, mixtures[mixture]);
+      return listed(inferDistanceBonds(atoms.positions, atoms.elements, n, 1.3, box));
+    };
+    const small = search("triclinic", "organic", 40);
+    expect(small.length).toBeGreaterThan(0);
+    const large = search("cube", "a few wide atoms", 6000);
+    expect(large.length).toBeGreaterThan(5 * 6000);
+    expect(search("triclinic", "organic", 40)).toEqual(small);
+    expect(search("cube", "a few wide atoms", 6000)).toEqual(large);
+  });
+
+  it("gives each atom of silicon's primitive cell its four neighbours", () => {
+    const h = 5.431 / 2;
+    const box = new Float32Array([0, h, h, h, 0, h, h, h, 0]);
+    const positions = new Float32Array([0, 0, 0, h / 2, h / 2, h / 2]);
+    const bonds = inferDistanceBonds(positions, new Uint8Array([14, 14]), 2, 1.3, box);
+    expect(listed(bonds)).toEqual(["0-1 -1,0,0", "0-1 0,-1,0", "0-1 0,0,-1", "0-1 0,0,0"]);
+    // The plain pair list names the pair once.
+    expect(
+      Array.from(inferBondsDistanceJS(positions, new Uint8Array([14, 14]), 2, 1.3, box)),
+    ).toEqual([0, 1]);
+  });
+
+  it("applies overrides, the metal rule and any scale across the faces", () => {
+    const box = new Float32Array(boxes.triclinic);
+    const { positions, elements } = scatter(90, box, 5, [1, 8, 19, 6, 55, 1]);
+    const cases: [number, DistanceBondOptions][] = [
+      [0.8, {}],
+      [2.0, { metalMetal: true }],
+      [1.3, { radii: { O: 1.1, K: 0.9 } }],
+    ];
+    for (const [scale, options] of cases) {
+      const bonds = inferDistanceBonds(positions, elements, 90, scale, box, options);
+      expect(listed(bonds).sort(), `scale ${scale}`).toEqual(
+        bruteForce(positions, elements, 90, box, scale, options),
+      );
+    }
+  });
+
+  it("has no shifts without a cell", () => {
+    const positions = new Float32Array([0, 0, 0, 1.2, 0, 0]);
+    const elements = new Uint8Array([6, 6]);
+    for (const box of [null, new Float32Array(9), new Float32Array([5, 0, 0, 5, 0, 0, 0, 0, 5])]) {
+      const bonds = inferDistanceBonds(positions, elements, 2, 1.3, box);
+      expect(bonds.shifts).toBeNull();
+      expect(Array.from(bonds.pairs)).toEqual([0, 1]);
+    }
+  });
+
+  it("ignores a placeholder cell that cannot hold the atoms", () => {
+    const n = 300;
+    const { positions, elements } = scatter(n, new Float32Array(boxes.cube), 3, mixtures.organic);
+    const open = inferDistanceBonds(positions, elements, n);
+    expect(open.pairs.length).toBeGreaterThan(0);
+    const unit = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    const thin = new Float32Array([16, 0, 0, 0, 16, 0, 0, 0, 0.2]);
+    for (const box of [unit, thin]) {
+      const bonds = inferDistanceBonds(positions, elements, n, 1.3, box);
+      expect(bonds.shifts).toBeNull();
+      expect(bonds.pairs).toEqual(open.pairs);
+    }
+  });
+
+  it("finds every bond of a crowded system", () => {
+    // 1 Å apart with a 3 Å cutoff: far more bonds than atoms.
+    const side = 9;
+    const positions: number[] = [];
+    for (let x = 0; x < side; x++)
+      for (let y = 0; y < side; y++) for (let z = 0; z < side; z++) positions.push(x, y, z);
+    const n = positions.length / 3;
+    const elements = new Uint8Array(n).fill(6);
+    const box = new Float32Array([side, 0, 0, 0, side, 0, 0, 0, side]);
+    const cutoffSq = (2 * Math.fround(0.76) * 1.9) ** 2;
+    let neighbours = 0;
+    for (let x = -3; x <= 3; x++)
+      for (let y = -3; y <= 3; y++)
+        for (let z = -3; z <= 3; z++) {
+          const distSq = x * x + y * y + z * z;
+          if (distSq > 0 && distSq <= cutoffSq) neighbours++;
+        }
+    const bonds = inferDistanceBonds(new Float32Array(positions), elements, n, 1.9, box);
+    expect(bonds.pairs.length / 2).toBe((n * neighbours) / 2);
+    expect(bonds.shifts!.length / 3).toBe((n * neighbours) / 2);
+  });
+
+  it("leaves out atoms without a position", () => {
+    const box = new Float32Array([10, 0, 0, 0, 10, 0, 0, 0, 10]);
+    const n = 40;
+    const positions = new Float32Array(n * 3).fill(NaN);
+    positions.set([0.2, 5, 5], 0);
+    positions.set([9.4, 5, 5], 39 * 3);
+    const elements = new Uint8Array(n).fill(6);
+    expect(listed(inferDistanceBonds(positions, elements, n, 1.3, box))).toEqual(["0-39 -1,0,0"]);
+    positions.set([1.2, 5, 5], 39 * 3);
+    expect(Array.from(inferDistanceBonds(positions, elements, n).pairs)).toEqual([0, 39]);
   });
 });
 

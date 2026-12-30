@@ -28,6 +28,7 @@ import { parseVolumetric } from "./executors/parseVolumetric";
 import type { NodeStreamingData } from "./executors/streaming";
 import type { NodeSnapshotData } from "./execute";
 import { MemoryFrameProvider } from "./types";
+import type { Snapshot } from "../types";
 
 /** The slice of the pipeline store these helpers read and write. */
 export interface TemplateAssetStore {
@@ -45,7 +46,7 @@ export interface TemplateAssetStore {
  */
 export interface TemplateDataLoader {
   loadText: (text: string, fileName: string) => Promise<StructureParseResult>;
-  loadXtc: (file: File) => Promise<void>;
+  loadXtc: (file: File, structure: Snapshot) => Promise<void>;
 }
 
 async function fetchOk(url: string): Promise<Response> {
@@ -180,8 +181,12 @@ export async function loadTemplateData(
     return true;
   }
   if (templateId === "molecule") {
-    await loader.loadText(await fetchText(urls.caffeineWaterPdb), "caffeine_water.pdb");
-    await loader.loadXtc(await fetchFile(urls.caffeineWaterXtc, "caffeine_water_vibration.xtc"));
+    const { snapshot } = await loader.loadText(
+      await fetchText(urls.caffeineWaterPdb),
+      "caffeine_water.pdb",
+    );
+    const xtcFile = await fetchFile(urls.caffeineWaterXtc, "caffeine_water_vibration.xtc");
+    await loader.loadXtc(xtcFile, snapshot);
     return true;
   }
   if (templateId === "streaming") {

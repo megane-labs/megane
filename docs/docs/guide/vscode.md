@@ -33,6 +33,12 @@ When you open a `.gro` file, the extension also looks for a GROMACS topology wit
 
 Trajectory-only formats (`.xtc`, `.dcd`, `.nc`) and volumetric grids (`.cube`, `.cub`, `.dx`) need a structure loaded first — open the structure file, then wire the trajectory or grid in via the pipeline editor. Opening one directly surfaces an actionable error. Spectra (`.jdx`, `.jcamp`) have no atoms at all; opening one points you at the **Load Spectrum** → **Spectrum Plot** nodes. LAMMPS dumps are *not* in that group: frame 0 supplies the topology, so `.lammpstrj` / `.dump` / `.trj` open standalone as multi-frame structures (and can still be attached to a separate topology through the Load Trajectory node).
 
+### Large files
+
+A large file is not copied into the viewer. The extension keeps it open and gives the viewer the parts it asks for: of a multi-frame XYZ or PDB or an ASE `.traj` that is the first frame, however long the file is, and then each frame when it is shown. Up to 128 MB of what was read is kept, so a trajectory that fits plays in a loop without being read again. This works for files on the disk of the machine the workspace is on, which includes Remote - SSH, WSL, Dev Containers and code-server; a file of a virtual workspace (one opened from GitHub, for example) is loaded whole.
+
+A trajectory that a running simulation still appends to shows the frames it had when you opened it; close its tab and open it again for the newer ones. If an open file is rewritten or cut short, Megane reports it instead of showing frames of a file that no longer matches.
+
 ## Visual pipeline editor
 
 The VS Code custom editor mounts the full visual pipeline editor. You can build and edit visualization workflows by wiring nodes, just like in the standalone web app.

@@ -102,6 +102,42 @@ describe("MoleculeRenderer — heterogeneous frame slow path", () => {
     expect([buf[69], buf[70], buf[71]]).toEqual([240, 150, 900]);
   });
 
+  describe("when the pipeline hides the cell and the next frame brings its own", () => {
+    const box = new Float32Array([12, 0, 0, 0, 12, 0, 0, 0, 12]);
+    const frame: Frame = {
+      frameId: 1,
+      nAtoms: 2,
+      positions: new Float32Array([0, 0, 0, 1, 0, 0]),
+      box,
+    };
+
+    it("keeps the structure's hidden", () => {
+      const { renderer, internals } = makeRenderer();
+      internals.snapshot = { ...makeSnapshot(), box };
+      renderer.updateFrame(frame);
+      expect(renderer.hasCell()).toBe(true);
+      renderer.setCellVisible(false);
+      renderer.updateFrame({ ...frame, frameId: 2 });
+      expect(renderer.hasCell()).toBe(false);
+      renderer.setCellVisible(true);
+      renderer.updateFrame({ ...frame, frameId: 3 });
+      expect(renderer.hasCell()).toBe(true);
+    });
+
+    // A structure without a cell gives the pipeline none to show, so it hides
+    // the one that the structure before it left behind.
+    it.each([null, new Float32Array(9)])("shows one only the frames have (%o)", (none) => {
+      const { renderer, internals } = makeRenderer();
+      internals.snapshot = { ...makeSnapshot(), box };
+      renderer.updateFrame(frame);
+      internals.snapshot = { ...makeSnapshot(), box: none };
+      renderer.setCellVisible(false);
+      expect(renderer.hasCell()).toBe(false);
+      renderer.updateFrame(frame);
+      expect(renderer.hasCell()).toBe(true);
+    });
+  });
+
   it("keeps a positions-only frame on the fast path (no re-topology)", () => {
     const { renderer, atom } = makeRenderer();
     const before = instanceCount(atom);

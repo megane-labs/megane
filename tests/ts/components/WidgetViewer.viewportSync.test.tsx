@@ -6,7 +6,8 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { Profiler } from "react";
 import { render, act, cleanup } from "@testing-library/react";
-import type { Snapshot } from "@/types";
+import type { FrameProvider } from "@/pipeline/types";
+import type { Frame, Snapshot } from "@/types";
 
 vi.mock("@/components/Viewport", () => ({ Viewport: vi.fn(() => null) }));
 vi.mock("@/components/Timeline", () => ({ Timeline: vi.fn(() => null) }));
@@ -236,6 +237,34 @@ describe("WidgetViewer playback", () => {
       act(() => props().onSeek(2));
       expect(props().playing).toBe(false);
       expect(onSeek).toHaveBeenLastCalledWith(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits for the host's frames, and tells the host when the playhead is at rest", () => {
+    vi.useFakeTimers();
+    try {
+      const host = { onSeek: vi.fn(), onRest: vi.fn() };
+      const here = vi.fn((): Frame | null => null);
+      const frames = { getFrame: here, pending: () => true } as unknown as FrameProvider;
+      render(
+        <WidgetViewer {...baseProps} totalFrames={4} currentFrame={0} frames={frames} {...host} />,
+      );
+      const toggle = () => act(() => mockTimeline.mock.lastCall![0].onPlayPause());
+
+      toggle();
+      act(() => vi.advanceTimersByTime(1000));
+      expect(here).toHaveBeenLastCalledWith(1);
+      expect(host.onSeek).not.toHaveBeenCalled();
+      here.mockReturnValue({ frameId: 1 } as Frame);
+      act(() => vi.advanceTimersByTime(1000 / 30 + 1));
+      expect(host.onSeek).toHaveBeenLastCalledWith(1);
+
+      expect(host.onRest).not.toHaveBeenCalled();
+      toggle();
+      act(() => vi.advanceTimersByTime(1000));
+      expect(host.onRest).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }

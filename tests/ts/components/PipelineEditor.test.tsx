@@ -60,6 +60,7 @@ vi.mock("@/pipeline/shareLink", async () => {
 });
 
 import { PipelineEditor } from "@/components/PipelineEditor";
+import { OverlayRootContext } from "@/components/TopLayerDialog";
 import { useThemeStore } from "@/stores/useThemeStore";
 import { usePipelineUIStore } from "@/stores/usePipelineUIStore";
 import { usePipelineStore } from "@/pipeline/store";
@@ -503,6 +504,7 @@ describe("PipelineEditor — edge deletion", () => {
   type FlowProps = {
     edges: (Edge & { type?: string })[];
     deleteKeyCode: string[];
+    onBeforeDelete: () => Promise<boolean>;
     onReconnectStart: () => void;
     onReconnect: (oldEdge: Edge, connection: Record<string, string>) => void;
     onReconnectEnd: (event: MouseEvent, edge: Edge) => void;
@@ -526,6 +528,28 @@ describe("PipelineEditor — edge deletion", () => {
     expect(flow().edges.length).toBeGreaterThan(0);
     expect(flow().edges.every((e) => e.type === "deletable")).toBe(true);
     expect(flow().deleteKeyCode).toEqual(["Backspace", "Delete"]);
+  });
+
+  it("leaves the graph alone when a delete key was pressed in another viewer", async () => {
+    const viewer = document.body.appendChild(document.createElement("div"));
+    viewer.tabIndex = -1;
+    const other = document.body.appendChild(document.createElement("button"));
+    render(
+      <OverlayRootContext.Provider value={viewer}>
+        <PipelineEditor collapsed={false} onToggleCollapse={() => {}} />
+      </OverlayRootContext.Provider>,
+    );
+    other.focus();
+    expect(await flow().onBeforeDelete()).toBe(false);
+    viewer.focus();
+    expect(await flow().onBeforeDelete()).toBe(true);
+    viewer.remove();
+    other.remove();
+  });
+
+  it("deletes on its own page, outside a viewer", async () => {
+    render(<PipelineEditor collapsed={false} onToggleCollapse={() => {}} />);
+    expect(await flow().onBeforeDelete()).toBe(true);
   });
 
   it("removes an edge dropped on empty canvas", () => {

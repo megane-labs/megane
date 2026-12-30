@@ -96,8 +96,10 @@ describe("WASM format registry", () => {
     expect(wasm.parse_structure_bytes("gro", new TextEncoder().encode(gro)).n_atoms).toBe(
       wasm.parse_gro(gro).n_atoms,
     );
-    expect(() => wasm.parse_structure_bytes(".pdb", new Uint8Array([0xff, 0xfe, 0x41]))).toThrow(
-      /UTF-8/,
+    // Bytes that are not UTF-8 are replaced, as they are in a string the browser decodes.
+    const latin1 = Buffer.from(`REMARK   1 \u00c5\n${pdb.toString("latin1")}`, "latin1");
+    expect(wasm.parse_structure_bytes(".pdb", new Uint8Array(latin1)).n_atoms).toBe(
+      viaText.n_atoms,
     );
   });
 

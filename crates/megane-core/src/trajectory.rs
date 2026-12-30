@@ -1,4 +1,5 @@
 /// A single frame of per-atom vector data (e.g. velocity or force).
+#[derive(PartialEq)]
 pub struct VectorFrame {
     /// Index of the trajectory frame this data corresponds to.
     pub frame: usize,
@@ -11,6 +12,7 @@ pub struct VectorFrame {
 /// A channel with a single frame is treated as "static" — the same vectors
 /// are shown for all playback frames. A channel with N frames advances in sync
 /// with the trajectory.
+#[derive(PartialEq)]
 pub struct VectorChannel {
     /// Human-readable name, e.g. "velocity" or "force".
     pub name: String,
@@ -19,6 +21,7 @@ pub struct VectorChannel {
 }
 
 /// A single frame of per-atom scalar data (e.g. charge or a dump column).
+#[derive(PartialEq)]
 pub struct ScalarFrame {
     /// Index of the trajectory frame this data corresponds to.
     pub frame: usize,
@@ -32,6 +35,7 @@ pub struct ScalarFrame {
 /// isotopes, selective-dynamics flags, LAMMPS dump computes, ...) so parsers
 /// never silently discard it. Length-1 channels are static; length-N channels
 /// advance in sync with the trajectory.
+#[derive(PartialEq)]
 pub struct ScalarChannel {
     /// Name taken from the file, e.g. "charge", "mol_id", "c_pe".
     pub name: String,
@@ -51,6 +55,7 @@ pub struct ScalarChannel {
 /// independently optional. Bonds are deliberately omitted — topology comes from
 /// the separately-loaded structure and the renderer re-infers per frame from
 /// positions + elements.
+#[derive(PartialEq)]
 pub struct TrajHetero {
     /// Prefix-sum of atom counts over ALL frames, in atoms. Length
     /// `n_frames + 1`. Empty when the atom count is fixed (positions stay
@@ -99,6 +104,7 @@ pub fn build_cell_hetero(
     })
 }
 
+#[derive(PartialEq)]
 pub struct TrajectoryData {
     pub n_atoms: usize,
     pub n_frames: usize,

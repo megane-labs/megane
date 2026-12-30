@@ -4,6 +4,7 @@
  */
 
 import { useEffect, useCallback, useRef } from "react";
+import { isKeyTarget } from "../logic/keyTarget";
 
 interface TimelineProps {
   currentFrame: number;
@@ -93,14 +94,9 @@ export function Timeline({
       const target = e.target as HTMLElement | null;
       if (target?.isContentEditable) return;
       if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
-      // The viewer this Timeline is drawn over. Something outside it holding
-      // focus (a notebook cell, a host dialog, a sibling viewer) means the key
-      // was aimed there; `body` means nothing is focused, which we still
-      // answer to so the shortcut works on a page with a single viewer.
+      // The viewer this Timeline is drawn over.
       const viewer = rootRef.current?.parentElement;
-      if (!viewer) return;
-      const active = document.activeElement;
-      if (active && active !== document.body && !viewer.contains(active)) return;
+      if (!viewer || !isKeyTarget(viewer)) return;
       e.preventDefault();
       if (e.key === "ArrowLeft") onStepBackward();
       else onStepForward();

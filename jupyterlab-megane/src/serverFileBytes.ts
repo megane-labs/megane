@@ -5,6 +5,10 @@
  * as-is, where `contents.get(path, { format: "base64" })` wraps it in a JSON
  * string a third bigger that must then be decoded. A drive that cannot serve a
  * download URL falls back to that base64 read.
+ *
+ * What can be large is taken as a Blob, which the browser stores outside the
+ * page's process: the parse worker reads from it what it needs, so a
+ * trajectory does not have to sit whole in the page's memory.
  */
 
 import type { Contents } from "@jupyterlab/services";
@@ -12,25 +16,28 @@ import { decodeBase64 } from "@megane/utils/base64";
 import {
   PROGRESSIVE_HEAD_BYTES,
   PROGRESSIVE_TAIL_BYTES,
-  receiveProgressiveFile,
   type ProgressiveFile,
 } from "@megane/hosts/progressiveFile";
 
 export type ServerRequest = (url: string, init?: RequestInit) => Promise<Response>;
 
-export async function readServerFileBytes(
+export async function readServerFileBlob(
   contents: Pick<Contents.IManager, "get" | "getDownloadUrl">,
   request: ServerRequest,
   path: string,
-): Promise<Uint8Array<ArrayBuffer>> {
+): Promise<Blob> {
   try {
     const resp = await request(await contents.getDownloadUrl(path));
-    if (resp.ok) return new Uint8Array(await resp.arrayBuffer());
+    if (resp.ok) return await resp.blob();
   } catch {
     // Fall through to the Contents API.
   }
   const model = await contents.get(path, { type: "file", format: "base64", content: true });
-  return decodeBase64(String(model.content ?? ""));
+  return new Blob([decodeBase64(String(model.content ?? ""))]);
+}
+
+async function bytesOf(body: Response | Blob): Promise<Uint8Array<ArrayBuffer>> {
+  return new Uint8Array(await body.arrayBuffer());
 }
 
 /**
@@ -76,21 +83,21 @@ async function readRange(
   url: string,
   first: number,
   last: number,
-): Promise<Uint8Array<ArrayBuffer>> {
+): Promise<Blob> {
   const resp = await request(url, { headers: { Range: `bytes=${first}-${last}` } });
   if (resp.status !== 206) throw new Error(`range ${first}-${last}: HTTP ${resp.status}`);
-  const bytes = new Uint8Array(await resp.arrayBuffer());
-  if (bytes.length !== last - first + 1) {
-    throw new Error(`range ${first}-${last}: got ${bytes.length} bytes`);
+  const part = await resp.blob();
+  if (part.size !== last - first + 1) {
+    throw new Error(`range ${first}-${last}: got ${part.size} bytes`);
   }
-  return bytes;
+  return part;
 }
 
 /**
- * Read a file from the Jupyter server the way the VS Code extension host
- * delivers one: a file larger than its head + tail ({@link progressivePiecesFor})
- * comes as those first and last bytes (two HTTP range requests), then the
- * middle (a third), so the viewer can draw frame 0 of an ASE `.traj` or a
+ * Read a file from the Jupyter server, a large one in pieces: a file larger
+ * than its head + tail ({@link progressivePiecesFor}) comes as those first and
+ * last bytes (two HTTP range requests), then the middle (a third), so the
+ * viewer can draw frame 0 of an ASE `.traj` or a
  * multi-frame XYZ / PDB while the rest is still on its way. Over a remote
  * server that is the difference between waiting for the whole file and
  * waiting for a few megabytes of it.
@@ -98,14 +105,13 @@ async function readRange(
  * The first request asks for the head by range, which also reveals the size:
  * a smaller file comes back whole (200), or its remainder follows in one more
  * request. A server that ignores ranges, or anything that goes wrong before
- * the head and tail are in, falls back to {@link readServerFileBytes}.
+ * the head and tail are in, falls back to {@link readServerFileBlob}.
  */
 export async function readServerFile(
   contents: Pick<Contents.IManager, "get" | "getDownloadUrl">,
   request: ServerRequest,
   path: string,
   name: string,
-  toFile: (bytes: Uint8Array<ArrayBuffer>, name: string) => File,
   pieces: ProgressivePieces = progressivePiecesFor(name),
 ): Promise<ServerFile> {
   try {
@@ -114,24 +120,30 @@ export async function readServerFile(
       headers: { Range: `bytes=0-${pieces.head - 1}` },
     });
     if (headResp.status === 200) {
-      return { kind: "whole", bytes: new Uint8Array(await headResp.arrayBuffer()) };
+      return { kind: "whole", bytes: await bytesOf(headResp) };
     }
     const total = headResp.status === 206 ? contentRangeTotal(headResp) : null;
     if (total === null) throw new Error(`no ranged head: HTTP ${headResp.status}`);
-    const head = new Uint8Array(await headResp.arrayBuffer());
+    const head = await bytesOf(headResp);
     if (total <= pieces.head + pieces.tail) {
       if (head.length >= total) return { kind: "whole", bytes: head };
-      const rest = await readRange(request, url, head.length, total - 1);
+      const rest = await bytesOf(await readRange(request, url, head.length, total - 1));
       const bytes = new Uint8Array(total);
       bytes.set(head, 0);
       bytes.set(rest, head.length);
       return { kind: "whole", bytes };
     }
-    const tail = await readRange(request, url, total - pieces.tail, total - 1);
-    const { file, deliverMiddle, fail } = receiveProgressiveFile(name, total, head, tail, toFile);
-    readRange(request, url, head.length, total - pieces.tail - 1).then(deliverMiddle, fail);
-    return { kind: "pieces", file };
+    const tail = await bytesOf(await readRange(request, url, total - pieces.tail, total - 1));
+    const file = readRange(request, url, head.length, total - pieces.tail - 1).then(
+      (middle) => new File([head, middle, tail], name),
+    );
+    // A caller that only ever needs the head must not see an unhandled rejection.
+    file.catch(() => {});
+    return { kind: "pieces", file: { name, size: total, head, tail, file } };
   } catch {
-    return { kind: "whole", bytes: await readServerFileBytes(contents, request, path) };
+    return {
+      kind: "whole",
+      bytes: await bytesOf(await readServerFileBlob(contents, request, path)),
+    };
   }
 }

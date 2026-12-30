@@ -192,10 +192,27 @@ function renderLayers(renderer: MoleculeRenderer): {
   };
 }
 
-/** Wait two animation frames, so a seek has reached the renderer. */
-async function nextPaint(): Promise<void> {
-  await new Promise((r) => requestAnimationFrame(r));
-  await new Promise((r) => requestAnimationFrame(r));
+/** The frames of an animation export, and how it gets to each of them. */
+interface AnimationFrames {
+  startFrame: number;
+  endFrame: number;
+  seekFrame: (frame: number) => void;
+  /** Whether a frame it seeked to is still on its way: the export then waits for it. */
+  framePending?: (frame: number) => boolean;
+}
+
+const nextAnimationFrame = () => new Promise((r) => requestAnimationFrame(r));
+
+/** Seek to `frame` and wait until it has reached the renderer. */
+async function showFrame(
+  frame: number,
+  { seekFrame, framePending }: AnimationFrames,
+): Promise<void> {
+  seekFrame(frame);
+  while (framePending?.(frame)) await nextAnimationFrame();
+  // A frame that is there gets to the renderer within two animation frames.
+  await nextAnimationFrame();
+  await nextAnimationFrame();
 }
 
 /** Capture a single snapshot from the renderer. */
@@ -288,18 +305,15 @@ export function resolveGifWorkerScript(source: string = gifWorkerSource): string
 /** Capture animation frames as GIF using gif.js. */
 export async function captureGif(
   renderer: MoleculeRenderer,
-  options: {
+  options: AnimationFrames & {
     width: number;
     height: number;
     transparent: boolean;
-    startFrame: number;
-    endFrame: number;
     fps: number;
-    seekFrame: (frame: number) => void;
     onProgress?: (progress: number) => void;
   },
 ): Promise<Blob> {
-  const { width, height, startFrame, endFrame, fps, seekFrame, onProgress } = options;
+  const { width, height, startFrame, endFrame, fps, onProgress } = options;
   const totalFrames = endFrame - startFrame + 1;
   const delay = Math.round(1000 / fps);
 
@@ -314,8 +328,7 @@ export async function captureGif(
       workerScript,
     });
     for (let i = startFrame; i <= endFrame; i++) {
-      seekFrame(i);
-      await nextPaint();
+      await showFrame(i, options);
       const { webglCanvas, labelCanvas } = renderLayers(renderer);
       const composited = compositeCanvases(webglCanvas, labelCanvas, width, height);
       gif.addFrame(composited, { delay, copy: true });
@@ -362,18 +375,15 @@ export function captureObj(renderer: MoleculeRenderer): Blob {
 /** Capture animation frames as MP4/WebM using MediaRecorder. */
 export async function captureVideo(
   renderer: MoleculeRenderer,
-  options: {
+  options: AnimationFrames & {
     width: number;
     height: number;
     transparent: boolean;
-    startFrame: number;
-    endFrame: number;
     fps: number;
-    seekFrame: (frame: number) => void;
     onProgress?: (progress: number) => void;
   },
 ): Promise<Blob> {
-  const { width, height, startFrame, endFrame, fps, seekFrame, onProgress } = options;
+  const { width, height, startFrame, endFrame, fps, onProgress } = options;
   const totalFrames = endFrame - startFrame + 1;
 
   const { chunks, mimeType } = await withCaptureState(renderer, options, async () => {
@@ -402,8 +412,7 @@ export async function captureVideo(
     const frameDelay = 1000 / fps;
 
     for (let i = startFrame; i <= endFrame; i++) {
-      seekFrame(i);
-      await nextPaint();
+      await showFrame(i, options);
       const { webglCanvas, labelCanvas } = renderLayers(renderer);
 
       recordCtx.clearRect(0, 0, width, height);

@@ -5,13 +5,13 @@ from __future__ import annotations
 import os
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Union
+from typing import Any, TextIO, Union
 
 import numpy as np
 
 
-def read_text(path: str | os.PathLike[str]) -> str:
-    """A text file's contents, decoded the way the browser hosts decode it.
+def open_text(path: str | os.PathLike[str]) -> TextIO:
+    """Open a text file, decoded the way the browser hosts decode it.
 
     ``File.text()`` / ``TextDecoder`` read UTF-8, drop a leading byte-order
     mark and replace invalid bytes with U+FFFD, so a PDB with a Latin-1 ``Å``
@@ -19,8 +19,17 @@ def read_text(path: str | os.PathLike[str]) -> str:
     instead (strict UTF-8 on Linux and macOS, cp932 or cp1252 on Windows)
     raised ``UnicodeDecodeError`` for the same file in ``view()``,
     ``set_pipeline()`` and ``megane serve``.
+
+    A ``megane_parser`` text parser takes the open file as well as its contents.
+    The readers of the formats that hold many frames (XYZ, PDB, LAMMPS dump) then
+    never have the whole text in memory.
     """
-    with open(path, encoding="utf-8-sig", errors="replace") as f:
+    return open(path, encoding="utf-8-sig", errors="replace")
+
+
+def read_text(path: str | os.PathLike[str]) -> str:
+    """The contents of a text file, decoded as by :func:`open_text`."""
+    with open_text(path) as f:
         return f.read()
 
 
@@ -193,15 +202,15 @@ class FileTrajectory:
         """
         if not (0 <= index < self.n_frames):
             raise ValueError(f"Frame index {index} is out of range for trajectory with {self.n_frames} frames.")
-        frame = self._cache.get(index)
+        # A cell and the widget's comm thread may both be reading frames, so the
+        # one asked for is taken out of the cache rather than moved within it.
+        frame = self._cache.pop(index, None)
         if frame is None:
             frame = self._reader.read_frame(index)
             frame.flags.writeable = False
-            self._cache[index] = frame
-            while len(self._cache) > self._capacity:
-                self._cache.popitem(last=False)
-        else:
-            self._cache.move_to_end(index)
+        self._cache[index] = frame
+        while len(self._cache) > self._capacity:
+            self._cache.popitem(last=False)
         return frame
 
     def n_atoms_at(self, index: int) -> int:
@@ -261,11 +270,11 @@ def trajectory_from_structure_result(
 ) -> InMemoryTrajectory:
     """Build an :class:`InMemoryTrajectory` from a PyO3 ``PyStructure`` result.
 
-    Handles both *uniform* multi-frame structures (rectangular ``frame_positions``
-    fast path) and *heterogeneous* ones whose extra frames vary in atom count,
-    cell, or elements (flat, jagged buffers sliced by ``frame_atom_offsets``).
-    Frame 0 lives in ``positions``/``elements``/``box_3x3`` and is prepended so
-    all frames are playable. Shared by every structure-lane trajectory loader
+    Handles both *uniform* multi-frame structures (rectangular ``frames`` fast
+    path) and *heterogeneous* ones whose extra frames vary in atom count, cell,
+    or elements (flat, jagged buffers sliced by ``frame_atom_offsets``, to which
+    frame 0, in ``positions``/``elements``/``box_3x3``, is prepended so all
+    frames are playable). Shared by every structure-lane trajectory loader
     (.traj, multi-frame XYZ, multi-MODEL PDB) so the unpacking stays in one place.
 
     Args:
@@ -326,16 +335,10 @@ def trajectory_from_structure_result(
             cells=cells,
         )
 
-    # Uniform fast path: rectangular reshape + concatenate.
-    if extra > 0:
-        extras = np.asarray(result.frame_positions, dtype=np.float32).reshape(extra, n_atoms, 3)
-        frames = np.concatenate([positions.reshape(1, n_atoms, 3), extras], axis=0)
-    else:
-        frames = positions.reshape(1, n_atoms, 3).copy()
-
+    # Uniform fast path: the parser's own array of all frames.
     return InMemoryTrajectory(
-        _frames=frames,
-        n_frames=frames.shape[0],
+        _frames=np.asarray(result.frames, dtype=np.float32),
+        n_frames=extra + 1,
         n_atoms=n_atoms,
         timestep_ps=timestep_ps,
         box=box_3x3,

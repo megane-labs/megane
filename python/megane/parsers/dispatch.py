@@ -14,12 +14,12 @@ import re
 from megane.parsers.common import (
     InMemoryTrajectory,
     Structure,
-    read_text,
+    open_text,
     structure_and_trajectory_from_result,
     structure_from_result,
 )
 
-# Extension → ``megane_parser`` function taking the file's text.
+# Extension → ``megane_parser`` function taking the file's text, or the open file.
 TEXT_PARSERS: dict[str, str] = {
     ".pdb": "parse_pdb",
     ".gro": "parse_gro",
@@ -129,7 +129,8 @@ def _parse_structure_result(path: str):
 
     ext = structure_ext(path)
     if ext in TEXT_PARSERS:
-        return getattr(megane_parser, TEXT_PARSERS[ext])(read_text(path))
+        with open_text(path) as f:
+            return getattr(megane_parser, TEXT_PARSERS[ext])(f)
     if ext in BINARY_PARSERS:
         with open(path, "rb") as f:
             return getattr(megane_parser, BINARY_PARSERS[ext])(f.read())

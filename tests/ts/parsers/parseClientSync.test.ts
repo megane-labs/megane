@@ -110,6 +110,7 @@ const { calls, wasmMock } = vi.hoisted(() => {
     parse_lammpstrj_file: xtcFn("parse_lammpstrj_file"),
     // Echoes what the wrapper forwarded: n, scale × 100, first override Z,
     // its radius × 100 and the metal flag.
+    infer_bond_topology: () => {},
     infer_bonds_distance: (
       _p: Float32Array,
       _e: Uint8Array,

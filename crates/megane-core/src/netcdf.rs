@@ -243,6 +243,8 @@ pub struct NetcdfLayout {
     /// Per-atom vector record variables (AMBER `velocities` / `forces`), in
     /// channel order.
     vectors: Vec<VectorVar>,
+    /// What `parse_netcdf` warns of: frames that the file ends before.
+    pub warnings: Vec<String>,
 }
 
 /// A per-atom `(frame, atom, spatial)` float record variable decoded as a
@@ -295,6 +297,20 @@ impl NetcdfLayout {
             .cell_ang_off
             .map_or(cl + 24, |ca| (ca + 24).max(cl + 24));
         Some((lo, hi - lo))
+    }
+
+    /// How many of its frames a `file_len`-byte file holds the coordinates and
+    /// vectors of.
+    fn frames_in(&self, file_len: u64) -> usize {
+        let vector_offs = self.vectors.iter().map(|v| v.off);
+        let last_off = vector_offs.fold(self.coord_off, u64::max);
+        let frame_0 = self.record_start + last_off + self.n_atoms as u64 * 12;
+        match file_len.checked_sub(frame_0) {
+            Some(rest) => rest
+                .checked_div(self.recsize)
+                .map_or(self.n_frames, |more| self.n_frames.min(more as usize + 1)),
+            None => 0,
+        }
     }
 
     /// Bytes from a frame's record start that hold everything decoded from it:
@@ -412,6 +428,7 @@ pub fn read_layout(head: &[u8], file_len: u64) -> Result<NetcdfLayout, String> {
         .min(coord_var.begin);
 
     // number of frames
+    let mut warnings = Vec::new();
     let n_frames: usize = if numrecs_raw == 0xFFFF_FFFF {
         if recsize == 0 {
             return Err("streaming numrecs and recsize=0 — cannot determine frame count".into());
@@ -419,10 +436,15 @@ pub fn read_layout(head: &[u8], file_len: u64) -> Result<NetcdfLayout, String> {
         // Whole records from where the record section starts, not from where
         // `coordinates` sits in it: a record variable defined before it
         // (`time`) starts the record earlier.
-        file_len
-            .saturating_sub(record_start)
-            .checked_div(recsize)
-            .unwrap_or(0) as usize
+        let records = file_len.saturating_sub(record_start);
+        let rest = records % recsize;
+        if rest > 0 {
+            warnings.push(format!(
+                "NetCDF: frame {} is incomplete; the last {rest} bytes of the file were dropped",
+                records / recsize + 1
+            ));
+        }
+        (records / recsize) as usize
     } else {
         numrecs_raw as usize
     };
@@ -446,7 +468,7 @@ pub fn read_layout(head: &[u8], file_len: u64) -> Result<NetcdfLayout, String> {
             })
         })
         .collect();
-    Ok(NetcdfLayout {
+    let mut layout = NetcdfLayout {
         n_atoms,
         n_frames,
         record_start,
@@ -456,7 +478,20 @@ pub fn read_layout(head: &[u8], file_len: u64) -> Result<NetcdfLayout, String> {
         cell_len_off: cell_len_var.and_then(off),
         cell_ang_off: cell_len_var.and(cell_ang_var).and_then(off),
         vectors,
-    })
+        warnings,
+    };
+    // An interrupted copy has fewer frames than its header says.
+    layout.n_frames = layout.frames_in(file_len);
+    if layout.n_frames == 0 {
+        return Err("NetCDF: the file ends inside its first frame".into());
+    }
+    if layout.n_frames < n_frames {
+        layout.warnings.push(format!(
+            "NetCDF: the file ends inside frame {} of {n_frames}, so only those before it were read",
+            layout.n_frames + 1
+        ));
+    }
+    Ok(layout)
 }
 
 /// Decode frame `i` from `data`, whose first byte is file offset `base`: the
@@ -646,7 +681,7 @@ pub fn parse_netcdf(data: &[u8]) -> Result<TrajectoryData, String> {
         frame_positions_flat,
         vector_channels,
         hetero,
-        warnings: Vec::new(),
+        warnings: layout.warnings,
     })
 }
 
@@ -974,6 +1009,78 @@ mod tests {
                 }
             }
             assert_eq!(netcdf_timestep(4, true, t), eager.timestep_ps);
+        }
+    }
+
+    /// Both readers of `data`, cut to `len` bytes: how many frames they find (0
+    /// for a file they refuse) and what they say is missing.
+    fn frames_and_warnings(data: &[u8], len: usize) -> (usize, Vec<String>) {
+        let cut = &data[..len];
+        let layout = read_layout(cut, len as u64);
+        let whole = parse_netcdf(cut);
+        assert_eq!(layout.is_ok(), whole.is_ok(), "{len}");
+        let (Ok(layout), Ok(whole)) = (layout, whole) else {
+            return (0, Vec::new());
+        };
+        assert_eq!(layout.n_frames, whole.n_frames, "{len}");
+        assert_eq!(layout.warnings, whole.warnings, "{len}");
+        // Each frame that is said to be there is.
+        for i in 0..layout.n_frames {
+            let start = (layout.record_start + i as u64 * layout.recsize) as usize;
+            let end = (start + layout.record_span() as usize).min(len);
+            decode_layout_record(&layout, &cut[start..end], i).unwrap();
+        }
+        (whole.n_frames, whole.warnings)
+    }
+
+    #[test]
+    fn a_file_cut_off_anywhere_opens_with_its_whole_frames() {
+        let frames = vec![vec![0.0; 6], vec![1.0; 6], vec![2.0; 6]];
+        let cells = vec![[10.0f64, 11.0, 12.0]; 3];
+        for (data, needed) in [
+            // Coordinates (24 bytes), then the time and the cell, which may lack.
+            (
+                build_netcdf(2, &frames, &[0.0, 1.0, 2.0], Some(&cells), None),
+                24,
+            ),
+            // The time, coordinates, velocities and forces: all of the record.
+            (nc_with_vectors(2, 3, Some(20.455)), 76),
+        ] {
+            let layout = read_layout(&data, data.len() as u64).unwrap();
+            let (start, recsize) = (layout.record_start as usize, layout.recsize as usize);
+            assert_eq!(data.len(), start + 3 * recsize);
+            assert_eq!(frames_and_warnings(&data, data.len()), (3, vec![]));
+            for len in start..data.len() {
+                let held = (0..3).take_while(|i| start + i * recsize + needed <= len);
+                let (n_frames, warnings) = frames_and_warnings(&data, len);
+                assert_eq!(n_frames, held.count(), "{len}");
+                let expected = match n_frames {
+                    0 | 3 => vec![],
+                    n => vec![format!(
+                        "NetCDF: the file ends inside frame {} of 3, so only those before it were read",
+                        n + 1
+                    )],
+                };
+                assert_eq!(warnings, expected, "{len}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_without_a_frame_count_says_what_it_drops() {
+        let data = nc_time_first(0xFFFF_FFFF, 2, 3);
+        let recsize = read_layout(&data, data.len() as u64).unwrap().recsize as usize;
+        assert_eq!(frames_and_warnings(&data, data.len()), (3, vec![]));
+        for cut in 1..recsize {
+            let (n_frames, warnings) = frames_and_warnings(&data, data.len() - cut);
+            assert_eq!(n_frames, 2, "{cut}");
+            assert_eq!(
+                warnings,
+                [format!(
+                    "NetCDF: frame 3 is incomplete; the last {} bytes of the file were dropped",
+                    recsize - cut
+                )]
+            );
         }
     }
 

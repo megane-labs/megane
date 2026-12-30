@@ -16,11 +16,9 @@ export function executeLoadVector(
     return outputs;
   }
 
-  const nAtoms = fileVectors[0].vectors.length / 3;
   const vectorData: VectorData = {
     type: "vector",
     frames: fileVectors,
-    nAtoms,
     scale: 1.0,
   };
   outputs.set("vector", vectorData);

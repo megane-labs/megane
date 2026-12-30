@@ -5,7 +5,7 @@
  * comes from the header bytes alone, and every frame read from its own bytes
  * equals the eager parse.
  */
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, vi } from "vitest";
 import { readFileSync } from "fs";
 import { join } from "path";
 import {
@@ -153,18 +153,33 @@ beforeAll(async () => {
   );
 });
 
-describe("parseTrajectoryCore warnings", () => {
-  it("reports a DCD's dropped incomplete last frame, and nothing for a whole file", () => {
-    const whole = fixture("water.dcd");
-    expect(parseTrajectoryCore({ kind: "dcd", bytes: whole, expectedNAtoms: 3 }).warnings).toEqual(
-      [],
-    );
-    // 60 bytes short: the last frame keeps its cell record but loses X, Y, Z.
+describe("the incomplete last frame of a trajectory that was cut off", () => {
+  it.each([
+    ["dcd", /DCD: frame 5 is incomplete.*the last 56 bytes/],
+    ["netcdf", /NetCDF: the file ends inside frame 5 of 5/],
+  ] as const)("is dropped and reported, whole or streamed (%s)", async (kind, message) => {
+    const whole = fixture(kind === "dcd" ? "water.dcd" : "water.nc");
+    // 60 bytes short: a DCD's last frame keeps its cell record but loses X, Y, Z.
     const cut = whole.slice(0, whole.length - 60);
-    const out = parseTrajectoryCore({ kind: "dcd", bytes: cut, expectedNAtoms: 3 });
-    expect(out.frames).toHaveLength(4);
-    expect(out.warnings).toHaveLength(1);
-    expect(out.warnings[0]).toMatch(/^DCD: frame 5 is incomplete .*the last 56 bytes/);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (const [bytes, nFrames] of [
+        [whole, 5],
+        [cut, 4],
+      ] as const) {
+        const eager = parseTrajectoryCore({ kind, bytes, expectedNAtoms: 3 });
+        const { index } = await indexBinaryTrajectoryFileCore(new Blob([bytes]), kind, 3);
+        expect([eager.frames.length, index.nFrames]).toEqual([nFrames, nFrames]);
+        expect(eager.warnings).toHaveLength(5 - nFrames);
+      }
+      const logged = warn.mock.calls.map(([line]) => line);
+      expect(logged).toHaveLength(2); // one from each reader
+      for (const line of logged) {
+        expect(line).toMatch(message);
+      }
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 

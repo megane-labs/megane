@@ -1,14 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { renderHook } from "@testing-library/react";
-import type { Node } from "@xyflow/react";
-import {
-  distanceBondParams,
-  hasDistanceBondNode,
-  useFrameDistanceBonds,
-  type FrameBondRenderer,
-} from "@/hooks/useFrameDistanceBonds";
-import type { PipelineNodeData } from "@/pipeline/execute";
-import type { DistanceBondParams } from "@/pipeline/executors/addBond";
+import { useFrameDistanceBonds, type FrameBondRenderer } from "@/hooks/useFrameDistanceBonds";
+import { bondSearch, type DistanceBondParams } from "@/pipeline/distanceBonds";
+import { MemoryFrameProvider, type FrameProvider } from "@/pipeline/types";
 import type { Frame, Snapshot } from "@/types";
 
 const snapshot: Snapshot = {
@@ -38,15 +32,6 @@ function makeRenderer(): FrameBondRenderer {
   return { updateBondsExt: vi.fn() };
 }
 
-function bondNode(params: Record<string, unknown>): Node<PipelineNodeData> {
-  return {
-    id: "b1",
-    type: "add_bond",
-    position: { x: 0, y: 0 },
-    data: { params: { type: "add_bond", ...params } },
-  } as Node<PipelineNodeData>;
-}
-
 describe("useFrameDistanceBonds", () => {
   it("recomputes bonds through the executor and updates the renderer", () => {
     const renderer = makeRenderer();
@@ -58,8 +43,7 @@ describe("useFrameDistanceBonds", () => {
         rendererRef,
         snapshot,
         frame,
-        enabled: true,
-        bondParams: undefined,
+        bondParams: {},
         onBondCount,
       }),
     );
@@ -79,7 +63,6 @@ describe("useFrameDistanceBonds", () => {
           rendererRef: { current: renderer },
           snapshot,
           frame,
-          enabled: true,
           bondParams,
           onBondCount,
         }),
@@ -91,14 +74,13 @@ describe("useFrameDistanceBonds", () => {
     expect(onBondCount).toHaveBeenLastCalledWith(3);
   });
 
-  it("does nothing when no distance-bond node is enabled", () => {
+  it("does nothing without a distance-bond node", () => {
     const renderer = makeRenderer();
     renderHook(() =>
       useFrameDistanceBonds({
         rendererRef: { current: renderer },
         snapshot,
         frame,
-        enabled: false,
         bondParams: undefined,
       }),
     );
@@ -112,12 +94,45 @@ describe("useFrameDistanceBonds", () => {
         rendererRef: { current: null },
         snapshot,
         frame,
-        enabled: true,
-        bondParams: undefined,
+        bondParams: {},
         onBondCount,
       }),
     );
     expect(onBondCount).not.toHaveBeenCalled();
+  });
+
+  it("tells the provider which bonds to find with the frames it brings", () => {
+    const provider = {
+      kind: "stream",
+      meta: { nFrames: 2, timestepPs: 1, nAtoms: 3 },
+      getFrame: () => null,
+      setBondSearch: vi.fn(),
+    } satisfies FrameProvider;
+    const base = { rendererRef: { current: null }, frame: null };
+    type Props = Pick<
+      Parameters<typeof useFrameDistanceBonds>[0],
+      "bondParams" | "provider" | "snapshot"
+    >;
+    const { rerender } = renderHook(
+      (props: Props) => useFrameDistanceBonds({ ...base, ...props }),
+      {
+        initialProps: { bondParams: undefined, provider, snapshot } as Props,
+      },
+    );
+    expect(provider.setBondSearch.mock.lastCall).toEqual([null]);
+
+    const bondParams = { bondScale: 1.4 };
+    rerender({ bondParams, provider, snapshot });
+    expect(provider.setBondSearch.mock.lastCall).toEqual([bondSearch(snapshot, bondParams)]);
+    rerender({ bondParams, provider, snapshot });
+    expect(provider.setBondSearch).toHaveBeenCalledTimes(2);
+
+    rerender({ bondParams, provider, snapshot: null });
+    expect(provider.setBondSearch.mock.lastCall).toEqual([null]);
+    // One that has its frames in memory has no use for it.
+    rerender({ bondParams, provider: new MemoryFrameProvider([frame], provider.meta), snapshot });
+    rerender({ bondParams, provider: null, snapshot });
+    expect(provider.setBondSearch).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -149,8 +164,7 @@ describe("useFrameDistanceBonds with a heterogeneous frame", () => {
         rendererRef: { current: renderer },
         snapshot: snap,
         frame: f,
-        enabled: true,
-        bondParams: undefined,
+        bondParams: {},
       }),
     );
     return renderer;
@@ -233,25 +247,5 @@ describe("useFrameDistanceBonds with a heterogeneous frame", () => {
 
     expect(bonds).toEqual([0, 2, 1, 3]);
     expect(nAtoms).toBe(4);
-  });
-});
-
-describe("distance-bond node selectors", () => {
-  const distance = bondNode({ bondSource: "distance", bondScale: 1.5, bondRadii: { Al: 1.3 } });
-  const structure = bondNode({ bondSource: "structure" });
-
-  it("detects a distance-mode add_bond node", () => {
-    expect(hasDistanceBondNode([structure, distance])).toBe(true);
-    expect(hasDistanceBondNode([structure])).toBe(false);
-    expect(hasDistanceBondNode([])).toBe(false);
-  });
-
-  it("reads the active node's params (the same object), undefined otherwise", () => {
-    const params = distanceBondParams([structure, distance]);
-    expect(params).toBe(distance.data.params);
-    expect(params?.bondScale).toBe(1.5);
-    expect(params?.bondRadii).toEqual({ Al: 1.3 });
-    expect(distanceBondParams([bondNode({ bondSource: "distance" })])?.bondScale).toBeUndefined();
-    expect(distanceBondParams([structure])).toBeUndefined();
   });
 });

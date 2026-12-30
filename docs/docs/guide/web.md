@@ -54,7 +54,7 @@ function App() {
 
 | Prop | Type | Required | Description |
 |------|------|:--------:|-------------|
-| `onUploadStructure` | `(file: File, preParsed?: StructureParseResult) => void` | ✓ | Called after a file opened in the primary Load Structure node has been parsed and applied to the pipeline — do not call `openFile` from it, which would parse and apply the file a second time. `preParsed` carries the viewer's own parse result (the npm build always parses eagerly, so it is always set; the bundled web app may hand a large multi-frame XYZ / PDB file over unparsed for streaming). Pass `() => {}` when you have nothing to do |
+| `onUploadStructure` | `(file: File, preParsed?: StructureParseResult) => void` | ✓ | Called after a file opened in the primary Load Structure node has been parsed and applied to the pipeline — do not call `openFile` from it, which would parse and apply the file a second time. `preParsed` carries the viewer's own parse result (the npm build always parses eagerly, so it is always set; the bundled web app may hand a large multi-frame file over unparsed for streaming). Pass `() => {}` when you have nothing to do |
 | `onUploadTrajectory` | `(file: File) => void` | | Called when the user opens a file in a Load Trajectory node |
 | `onFrameChange` | `(frame: number) => void` | | Fires whenever the active trajectory frame changes (scrub, playback tick, seek) — mirrors the Jupyter widget's `frame_change` event |
 | `onSelectionChange` | `(selection: SelectionState) => void` | | Fires whenever the atom selection changes; data `{ atoms: number[] }` (0-based, max 4) — mirrors `selection_change` |

@@ -57,6 +57,8 @@ export interface ViewportStateSyncOptions {
    * `viewportState.particles[0].source`.
    */
   getPrimaryNodeId?: () => string | null | undefined;
+  /** The trajectory frame on screen, for the vector overlay. Omitted: frame 0. */
+  getCurrentFrame?: () => number;
   /** Camera to restore once, on the first non-null snapshot. */
   getInitialCameraState?: () => MeganeCameraState | null | undefined;
   /** Called with the total pipeline bond count whenever the bond streams change. */
@@ -101,6 +103,8 @@ export function useViewportStateSync(
       vs,
       full ? null : prevStateRef.current,
       optsRef.current.getPrimaryNodeId?.(),
+      undefined,
+      optsRef.current.getCurrentFrame?.(),
     );
     prevStateRef.current = vs;
   }, []);

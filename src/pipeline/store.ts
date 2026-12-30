@@ -141,6 +141,23 @@ export interface PipelineStore {
 
   // Pipeline execution
   execute: () => void;
+  /**
+   * Run several updates as one: the pipeline executes once, after `update`
+   * returns, however many setters it calls. Opening a file writes the
+   * snapshot, the loader's params, the bond source and the trajectory
+   * channels, and each of those executes the whole graph on its own. While
+   * `update` runs, `viewportState` and `nodeErrors` keep their old values.
+   */
+  batch: <T>(update: () => T) => T;
+  /** Internal: how deep `batch` calls are nested, and whether one needs an execute. */
+  _batch: { depth: number; executePending: boolean };
+
+  /**
+   * Internal: the newest load into each node, by an identity of its own (see
+   * `beginLoad` in openFile.ts). Emptied with the data a graph held, so a file
+   * still loading into that graph never lands in the next one.
+   */
+  _loads: Record<string, object>;
 
   // Single canonical file ingestion entry. Classifies by extension and
   // configures the pipeline accordingly. See openFile.ts for details.
@@ -258,6 +275,7 @@ const CLEARED_EXECUTION_CONTEXT = {
   nodeSnapshots: {} as Record<string, NodeSnapshotData>,
   nodeParseErrors: {} as Record<string, string>,
   nodeStreamingData: {} as Record<string, NodeStreamingData>,
+  _loads: {} as Record<string, object>,
 } as const;
 
 /**
@@ -314,6 +332,8 @@ export const pipelineStateCreator: StateCreator<PipelineStore> = (set, get, api)
   nodeParseErrors: {},
   nodeStreamingData: {},
   generatedUndoStack: [],
+  _batch: { depth: 0, executePending: false },
+  _loads: {},
 
   setSnapshot: (s) => {
     set({ snapshot: s, ...NO_GENERATED_UNDO });
@@ -619,7 +639,26 @@ export const pipelineStateCreator: StateCreator<PipelineStore> = (set, get, api)
     }));
   },
 
+  batch: (update) => {
+    const { _batch } = get();
+    _batch.depth++;
+    try {
+      return update();
+    } finally {
+      _batch.depth--;
+      if (_batch.depth === 0 && _batch.executePending) {
+        _batch.executePending = false;
+        get().execute();
+      }
+    }
+  },
+
   execute: () => {
+    const { _batch } = get();
+    if (_batch.depth > 0) {
+      _batch.executePending = true;
+      return;
+    }
     const {
       nodes,
       edges,
@@ -683,9 +722,9 @@ export const pipelineStateCreator: StateCreator<PipelineStore> = (set, get, api)
     // Clear all execution context tied to the previous graph: per-node
     // snapshots are keyed by node ID and would orphan across opens, but
     // worse, the global snapshot/frames/vectors fields would silently
-    // bleed into the new pipeline's execution. Hosts (JupyterLab,
-    // VSCode) reuse this singleton store across documents, so every
-    // .megane.json open must start from a clean slate.
+    // bleed into the new pipeline's execution. A host opens one document
+    // after another into the same store, so every .megane.json open must
+    // start from a clean slate.
     disposeIfLazy(get().fileProvider);
     disposeIfLazy(get().structureProvider);
     set({

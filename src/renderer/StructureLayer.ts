@@ -5,7 +5,7 @@
  */
 
 import * as THREE from "three";
-import type { Snapshot, Frame, AtomRenderer, BondRenderer } from "../types";
+import type { Snapshot, Frame, AtomRenderer } from "../types";
 import { ImpostorAtomMesh } from "./ImpostorAtomMesh";
 import { ImpostorBondMesh } from "./ImpostorBondMesh";
 import { CellRenderer } from "./CellRenderer";
@@ -20,7 +20,7 @@ export class StructureLayer {
 
   private scene: THREE.Scene;
   private atomRenderer: AtomRenderer | null = null;
-  private bondRenderer: BondRenderer | null = null;
+  private bondRenderer: ImpostorBondMesh | null = null;
   private cellRenderer: CellRenderer | null = null;
   private drawingBoundaryAtomRenderer: DrawingBoundaryAtomRenderer | null = null;
   private drawingBoundary: DrawingBoundaryData | null = null;
@@ -136,8 +136,11 @@ export class StructureLayer {
     const snap = snapshot ?? this.snapshot;
     if (!snap || !this.atomRenderer || !this.bondRenderer || snap.nBonds === 0) return;
     const atom = this.atomRenderer as ImpostorAtomMesh;
-    const bond = this.bondRenderer as ImpostorBondMesh;
-    bond.recomputeColorsFromAtomBuffer(atom.getColorBuffer(), snap, this.bondGhostSources);
+    this.bondRenderer.recomputeColorsFromAtomBuffer(
+      atom.getColorBuffer(),
+      snap,
+      this.bondGhostSources,
+    );
   }
 
   updateFrame(frame: Frame): void {
@@ -193,7 +196,7 @@ export class StructureLayer {
       positions: pos,
       elements: elems,
     };
-    this.bondRenderer.loadSnapshot(extSnap);
+    this.bondRenderer.loadBonds(extSnap);
     if (this.bondScale !== 1.0 && this.bondRenderer.setScale) {
       this.bondRenderer.setScale(this.bondScale, this.snapshot);
     }

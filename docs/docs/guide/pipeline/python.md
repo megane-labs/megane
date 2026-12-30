@@ -667,7 +667,7 @@ viewer.set_pipeline(pipe)
 viewer.frame_index = 50  # jump to frame 50
 ```
 
-Frames stay in the kernel and are sent as they are shown. Pass
+Frames stay in the kernel and are sent as playback comes to them. Pass
 `set_pipeline(pipe, embed_trajectory=True)` (or `"auto"`, which embeds only
 when the encoded frames are small enough) to send every frame to the front end
 so playback works without a running kernel.

@@ -92,7 +92,6 @@ function makeVector(): VectorData {
   return {
     type: "vector",
     frames: [{ frame: 0, vectors: new Float32Array([0, 0, 0]) }],
-    nAtoms: 1,
     scale: 1,
   };
 }
@@ -274,5 +273,19 @@ describe("applyViewportState — idempotent cleanup on empty current state", () 
     expect(renderer.setVectors).toHaveBeenCalled();
     const arg = renderer.setVectors.mock.calls[0][0];
     expect(arg).not.toBeNull();
+  });
+
+  it("draws the vectors of the frame on screen", () => {
+    const renderer = makeRendererStub();
+    const frames = [0, 1, 2].map((frame) => ({ frame, vectors: new Float32Array(3).fill(frame) }));
+    applyViewportState(
+      renderer as unknown as MoleculeRenderer,
+      { ...DEFAULT_VIEWPORT_STATE, vectors: [{ type: "vector", frames, scale: 1 }] },
+      null,
+      null,
+      null,
+      2,
+    );
+    expect(renderer.setVectors).toHaveBeenCalledExactlyOnceWith(frames[2].vectors);
   });
 });

@@ -63,7 +63,7 @@ fn main() {
         let idx = lammpstrj::build_index(&lmp).unwrap();
         let mut acc = 0.0f32;
         for &off in &idx.offsets {
-            let frame = lammpstrj::decode_frame_at(&lmp, off, idx.n_atoms).unwrap();
+            let frame = lammpstrj::decode_frame_at(&lmp, off as usize, idx.n_atoms).unwrap();
             acc += frame.positions[0];
         }
         std::hint::black_box(acc);

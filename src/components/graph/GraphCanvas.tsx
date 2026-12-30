@@ -7,7 +7,7 @@
  * each passes its own nodes, edges, node types and callbacks.
  */
 
-import type { ReactNode, Ref } from "react";
+import { useCallback, useContext, type ReactNode, type Ref } from "react";
 import {
   Background,
   BackgroundVariant,
@@ -19,7 +19,9 @@ import {
   type Node,
   type ReactFlowProps,
 } from "@xyflow/react";
+import { isKeyTarget } from "../../logic/keyTarget";
 import { useThemeStore } from "../../stores/useThemeStore";
+import { OverlayRootContext } from "../TopLayerDialog";
 import { DeletableEdge, EdgeActionsContext, type EdgeActions } from "./DeletableEdge";
 import { NODE_CARD_CSS } from "./NodeCardView";
 import { REACT_FLOW_CSS } from "./reactFlowCss";
@@ -63,6 +65,7 @@ export function styleEdges(edges: Edge[], colorOf: (edge: Edge) => string): Edge
 type FixedProps =
   | "edgeTypes"
   | "deleteKeyCode"
+  | "onBeforeDelete"
   | "fitView"
   | "fitViewOptions"
   | "minZoom"
@@ -105,6 +108,10 @@ export function GraphCanvas<N extends Node>({
   ...flowProps
 }: GraphCanvasProps<N>) {
   const resolvedTheme = useThemeStore((s) => s.resolvedTheme);
+  // React Flow takes the delete keys of the whole page, on which the selected
+  // nodes of other viewers may be as well.
+  const viewer = useContext(OverlayRootContext);
+  const mayDelete = useCallback(async () => !viewer || isKeyTarget(viewer), [viewer]);
   return (
     <div
       ref={containerRef}
@@ -118,6 +125,7 @@ export function GraphCanvas<N extends Node>({
           {...flowProps}
           edgeTypes={graphEdgeTypes}
           deleteKeyCode={DELETE_KEY_CODES}
+          onBeforeDelete={mayDelete}
           fitView
           fitViewOptions={FIT_VIEW_OPTIONS}
           minZoom={0.3}

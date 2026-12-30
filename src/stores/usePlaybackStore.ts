@@ -45,8 +45,10 @@ export interface PlaybackStore {
   stepForward: () => void;
   stepBackward: () => void;
 
-  // Internal: called by StreamFrameProvider when async frame arrives
+  // Internal: called with each frame the provider delivers late
   _onAsyncFrame: (frame: Frame) => void;
+  /** Internal: stop listening to the current provider's late frames. */
+  _unsubscribeFrames: (() => void) | null;
 
   // Interval management
   _intervalId: ReturnType<typeof setInterval> | null;
@@ -66,10 +68,12 @@ export const playbackStateCreator: StateCreator<PlaybackStore> = (set, get) => (
   currentFrameData: null,
   _currentFrameRef: { current: 0 },
   _intervalId: null,
+  _unsubscribeFrames: null,
 
   setProvider: (p) => {
     const state = get();
     state._stopInterval();
+    state._unsubscribeFrames?.();
     const totalFrames = p ? p.meta.nFrames : 0;
 
     // A provider swap with identical frame/atom counts is a re-mapping of the
@@ -85,14 +89,18 @@ export const playbackStateCreator: StateCreator<PlaybackStore> = (set, get) => (
 
     const frameIndex = isRemap ? Math.min(state._currentFrameRef.current, totalFrames - 1) : 0;
     const wasPlaying = isRemap && state.playing;
+    const loopStart = isRemap ? state.loopStart : 0;
+    const loopEnd = isRemap ? state.loopEnd : totalFrames > 0 ? totalFrames - 1 : 0;
+    p?.setLoopRange?.(loopStart, loopEnd);
     set({
+      _unsubscribeFrames: p?.onFrameReady?.((frame) => get()._onAsyncFrame(frame)) ?? null,
       provider: p,
       totalFrames,
       currentFrame: frameIndex,
       currentFrameData: p ? p.getFrame(frameIndex) : null,
       playing: wasPlaying,
-      loopStart: isRemap ? state.loopStart : 0,
-      loopEnd: isRemap ? state.loopEnd : totalFrames > 0 ? totalFrames - 1 : 0,
+      loopStart,
+      loopEnd,
     });
     state._currentFrameRef.current = frameIndex;
     if (wasPlaying) get()._startInterval();
@@ -143,7 +151,9 @@ export const playbackStateCreator: StateCreator<PlaybackStore> = (set, get) => (
   },
 
   setLoopRange: (start, end) => {
-    set(clampLoopRange(start, end, get().totalFrames));
+    const range = clampLoopRange(start, end, get().totalFrames);
+    set(range);
+    get().provider?.setLoopRange?.(range.loopStart, range.loopEnd);
   },
 
   stepForward: () => {
@@ -167,12 +177,12 @@ export const playbackStateCreator: StateCreator<PlaybackStore> = (set, get) => (
   _onAsyncFrame: (frame) => {
     const { currentFrame, provider } = get();
     if (frame.frameId !== currentFrame) return;
-    // The async callback is registered on the UNDERLYING decoder (the lazy
-    // XTC / stream provider), so `frame` carries raw, un-remapped positions.
-    // The store's provider may be a wrapper chain on top of that decoder
-    // (wrap node, replicate node) — re-fetch through it so the mapping is
-    // applied. The decoded frame is cached by now, so this is synchronous;
-    // fall back to the raw frame only if the chain cannot serve it.
+    // `frame` comes from the UNDERLYING decoder (the lazy XTC / stream
+    // provider), so it carries raw, un-remapped positions. The store's
+    // provider may be a wrapper chain on top of that decoder (wrap node,
+    // replicate node) — re-fetch through it so the mapping is applied. The
+    // decoded frame is cached by now, so this is synchronous; fall back to
+    // the raw frame only if the chain cannot serve it.
     const mapped = provider ? (provider.getFrame(frame.frameId) ?? frame) : frame;
     set({ currentFrameData: mapped });
   },
@@ -180,6 +190,9 @@ export const playbackStateCreator: StateCreator<PlaybackStore> = (set, get) => (
   _startInterval: () => {
     const state = get();
     if (state._intervalId !== null) return;
+    // Ask for the next frame now, so that it can be there for the first tick.
+    const first = nextPlaybackFrame(state._currentFrameRef.current, state);
+    if (first !== null) state.provider?.getFrame(first);
     const id = setInterval(
       () => {
         const { _currentFrameRef, provider } = get();
@@ -187,6 +200,9 @@ export const playbackStateCreator: StateCreator<PlaybackStore> = (set, get) => (
         const nextFrame = nextPlaybackFrame(_currentFrameRef.current, get());
         if (nextFrame === null) return;
         const frame = provider.getFrame(nextFrame);
+        // Wait for a frame that is on its way. A playhead that ran on would
+        // leave every frame that takes longer than a tick unseen.
+        if (frame === null && provider.pending?.(nextFrame)) return;
         _currentFrameRef.current = nextFrame;
         set({ currentFrame: nextFrame, currentFrameData: frame });
       },

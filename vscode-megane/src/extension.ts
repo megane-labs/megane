@@ -4,7 +4,9 @@ import * as path from "path";
 import { promises as fsp } from "fs";
 import { webcrypto } from "crypto";
 import { createBuilderToolsHost, type BuilderToolsHost } from "./builderToolsHost";
+import { HostFiles, INLINE_BYTES, toArrayBuffer } from "./hostFiles";
 // Dependency-free shared modules (no DOM, no WASM), bundled in by esbuild.
+import type { HostFilePayload } from "../../src/hosts/hostFiles";
 import { lammpsPrefixExt } from "../../src/parsers/fileNames";
 import {
   isForeignLammpsPrefixFile,
@@ -44,82 +46,21 @@ export const PIPELINE_COMPANION_FILE_PARAMS: Readonly<Record<string, string>> = 
 /** `LoadVectorNode`'s marker for vectors embedded in the structure file. */
 const EMBEDDED_VECTOR_PREFIX = "[embedded] ";
 
-/** A companion file of a pipeline, posted to the webview as raw bytes. */
-export interface PipelineCompanionFile {
-  nodeId: string;
-  nodeType: string;
-  filename: string;
-  content: ArrayBuffer;
-}
+/** A companion file of a pipeline, as posted to the webview. */
+export type PipelineCompanionFile = HostFilePayload & { nodeId: string; nodeType: string };
 
 /**
- * A document larger than head + tail is posted to the webview in pieces —
- * head and tail first, the middle after — so the viewer can draw frame 0
- * before the whole file has crossed (see `src/hosts/progressiveFile.ts`, whose
- * `PROGRESSIVE_HEAD_BYTES` / `PROGRESSIVE_TAIL_BYTES` these mirror; a unit
- * test pins the copies together).
- */
-export const PROGRESSIVE_HEAD_BYTES = 8 * 1024 * 1024;
-export const PROGRESSIVE_TAIL_BYTES = 4 * 1024 * 1024;
-
-/**
- * The messages that carry a document's bytes into the webview: one
- * `loadFile` with all of them, or — for a large file — a `loadFile` with the
- * head and tail followed by a `loadFileRest` with the middle.
- */
-export function documentMessages(
-  fileData: Uint8Array,
-  filename: string,
-  topBytes: ArrayBuffer | null,
-  topFilename: string | null,
-): object[] {
-  const size = fileData.byteLength;
-  if (size <= PROGRESSIVE_HEAD_BYTES + PROGRESSIVE_TAIL_BYTES) {
-    return [
-      { type: "loadFile", contentBytes: toArrayBuffer(fileData), filename, topBytes, topFilename },
-    ];
-  }
-  const tailStart = size - PROGRESSIVE_TAIL_BYTES;
-  return [
-    {
-      type: "loadFile",
-      filename,
-      size,
-      headBytes: toArrayBuffer(fileData.subarray(0, PROGRESSIVE_HEAD_BYTES)),
-      tailBytes: toArrayBuffer(fileData.subarray(tailStart)),
-      topBytes,
-      topFilename,
-    },
-    {
-      type: "loadFileRest",
-      middleBytes: toArrayBuffer(fileData.subarray(PROGRESSIVE_HEAD_BYTES, tailStart)),
-    },
-  ];
-}
-
-/**
- * The exact bytes of `data` as a standalone ArrayBuffer. A Uint8Array handed
- * out by the filesystem may be a view into a larger (pooled) buffer, so
- * posting `data.buffer` as-is could ship unrelated bytes along with the file.
- */
-export function toArrayBuffer(data: Uint8Array): ArrayBuffer {
-  if (data.byteOffset === 0 && data.byteLength === data.buffer.byteLength) {
-    return data.buffer as ArrayBuffer;
-  }
-  return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
-}
-
-/**
- * Read every companion file a pipeline's nodes reference, resolved relative to
+ * Open every companion file a pipeline's nodes reference, resolved relative to
  * `dir` (the pipeline file's folder). Paths that are absolute or escape `dir`
  * are skipped, as are files that cannot be read — the node then shows its
- * missing-file state in the webview. Contents stay raw bytes: decoding them as
- * text would corrupt binary formats such as ASE `.traj`.
+ * missing-file state in the webview. A structure comes with its bytes unless it
+ * is large; everything else is only announced, so the webview draws the
+ * structure without waiting for its trajectory.
  */
-export async function readPipelineCompanions(
+export async function openPipelineCompanions(
   pipeline: SerializedPipeline,
   dir: string,
-  readFile: (uri: vscode.Uri) => Thenable<Uint8Array> = (uri) => vscode.workspace.fs.readFile(uri),
+  files: Pick<HostFiles, "open">,
 ): Promise<PipelineCompanionFile[]> {
   const companions: PipelineCompanionFile[] = [];
   for (const node of pipeline.nodes) {
@@ -137,13 +78,9 @@ export async function readPipelineCompanions(
     if (!(resolvedPath === dir || resolvedPath.startsWith(dir + path.sep))) continue;
 
     try {
-      const raw = await readFile(vscode.Uri.file(resolvedPath));
-      companions.push({
-        nodeId: node.id,
-        nodeType: node.type,
-        filename: path.basename(value),
-        content: toArrayBuffer(raw),
-      });
+      const inlineBelow = node.type === "load_structure" ? INLINE_BYTES : 0;
+      const payload = await files.open(vscode.Uri.file(resolvedPath), inlineBelow);
+      companions.push({ nodeId: node.id, nodeType: node.type, ...payload });
     } catch {
       // File not found — skip silently; webview will show a warning on the node
     }
@@ -348,14 +285,15 @@ export function workspaceIsRemote(): boolean {
 /**
  * Answer a webview's `{ type: "pickFile" }` (a Load node's "Open from
  * remote..."): show VS Code's open dialog, which browses the workspace's
- * machine, starting beside `documentUri`, and post the chosen file's bytes
- * back as `pickFileResult` (no file when cancelled, `error` when it can't be
+ * machine, starting beside `documentUri`, and post the chosen file back as
+ * `pickFileResult` (no `file` when cancelled, `error` when it can't be
  * read). The protocol's page side is `src/remote/messageFiles.ts`.
  */
 export async function handlePickFileMessage(
   message: PickFileMessage,
   documentUri: vscode.Uri,
   webview: Pick<vscode.Webview, "postMessage">,
+  files: Pick<HostFiles, "open">,
 ): Promise<void> {
   const { id } = message;
   const exts = (message.extensions ?? []).map((e) => e.replace(/^\./, "")).filter(Boolean);
@@ -375,13 +313,7 @@ export async function handlePickFileMessage(
       void webview.postMessage({ type: "pickFileResult", id });
       return;
     }
-    const bytes = await vscode.workspace.fs.readFile(uri);
-    void webview.postMessage({
-      type: "pickFileResult",
-      id,
-      filename: path.basename(uri.fsPath),
-      contentBytes: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
-    });
+    void webview.postMessage({ type: "pickFileResult", id, file: await files.open(uri) });
   } catch (err) {
     void webview.postMessage({
       type: "pickFileResult",
@@ -432,8 +364,10 @@ class MeganePipelineEditorProvider implements vscode.CustomReadonlyEditorProvide
       localResourceRoots: [mediaDir],
     };
 
+    const files = hostFilesOf(webviewPanel, mediaDir);
     const readPayload = async (): Promise<object> => {
       try {
+        await files.close();
         // The WASM module is fetched by the webview directly via the
         // asWebviewUri set in getHtmlForWebview (window.__MEGANE_WASM_URL__), so
         // we no longer read + serialize the whole .wasm into the message payload.
@@ -448,9 +382,10 @@ class MeganePipelineEditorProvider implements vscode.CustomReadonlyEditorProvide
           );
         }
 
-        const companionFiles = await readPipelineCompanions(
+        const companionFiles = await openPipelineCompanions(
           pipeline,
           path.dirname(document.uri.fsPath),
+          files,
         );
 
         return {
@@ -469,28 +404,36 @@ class MeganePipelineEditorProvider implements vscode.CustomReadonlyEditorProvide
 
     webview.onDidReceiveMessage((message) => {
       if (message.type === "ready") {
-        // The payload holds every companion file's bytes (trajectories can be
-        // gigabytes), so it is dropped once posted instead of staying resident
-        // in the shared extension host until the tab closes. A webview that
-        // loads again gets the files read afresh.
+        // The payload holds its smaller files' bytes, so it is dropped once
+        // posted instead of staying resident in the shared extension host
+        // until the tab closes. A webview that loads again gets the files
+        // opened afresh.
         const payload = firstPayload;
         firstPayload = null;
         if (payload) void webview.postMessage(payload);
         else void readPayload().then((p) => webview.postMessage(p));
         return;
       }
-      if (handleStatusMessage(message)) return;
+      if (files.handle(message) || handleStatusMessage(message)) return;
       if (message.type === "saveFile") {
         void handleSaveFileMessage(message as SaveFileMessage, document.uri);
         return;
       }
       if (message.type === "pickFile") {
-        void handlePickFileMessage(message as PickFileMessage, document.uri, webview);
+        void handlePickFileMessage(message as PickFileMessage, document.uri, webview, files);
       }
     });
 
     webview.html = getHtmlForWebview(webview, mediaDir);
   }
+}
+
+/** The files the tab's webview reads, open until the tab closes. */
+function hostFilesOf(webviewPanel: vscode.WebviewPanel, mediaDir: vscode.Uri): HostFiles {
+  const wasmFile = vscode.Uri.joinPath(mediaDir, "megane_wasm_bg.wasm").fsPath;
+  const files = new HostFiles(webviewPanel.webview, wasmFile);
+  webviewPanel.onDidDispose(() => files.dispose());
+  return files;
 }
 
 export function createFrameStatusBarItem(): vscode.StatusBarItem {
@@ -633,23 +576,18 @@ export class MeganeEditorProvider implements vscode.CustomReadonlyEditorProvider
       localResourceRoots: [mediaDir],
     };
 
-    const readPayloads = async (): Promise<object[]> => {
+    const files = hostFilesOf(webviewPanel, mediaDir);
+    const readPayload = async (): Promise<object> => {
       try {
-        // Read only the document file. The WASM module is fetched by the webview
+        await files.close();
+        // Open only the document file. The WASM module is fetched by the webview
         // directly via the asWebviewUri set in getHtmlForWebview
         // (window.__MEGANE_WASM_URL__), so we no longer read + serialize the whole
         // .wasm into the message payload.
-        const fileData = await vscode.workspace.fs.readFile(document.uri);
-        // Send raw bytes (not decoded text) so binary formats like .traj survive
-        // the trip into the webview. The webview builds a File and the shared
-        // parser dispatches by extension to either text() or arrayBuffer().
-        // Transfer the bytes as an ArrayBuffer (structured clone) rather than a
-        // plain number[]; a number[] is JSON-serialized by postMessage and
-        // inflates ~4-6x, which dominated the open latency for large files.
-        const filename = path.basename(document.uri.fsPath);
+        const file = await files.open(document.uri);
         let topBytes: ArrayBuffer | null = null;
         let topFilename: string | null = null;
-        const topName = siblingTopologyName(filename);
+        const topName = siblingTopologyName(file.filename);
         if (topName) {
           const topUri = vscode.Uri.file(path.join(path.dirname(document.uri.fsPath), topName));
           try {
@@ -660,41 +598,37 @@ export class MeganeEditorProvider implements vscode.CustomReadonlyEditorProvider
             // .top file not found — proceed without topology bonds
           }
         }
-        return documentMessages(fileData, filename, topBytes, topFilename);
+        return { type: "loadFile", ...file, topBytes, topFilename };
       } catch (err) {
-        return [{ type: "error", message: err instanceof Error ? err.message : String(err) }];
+        return { type: "error", message: err instanceof Error ? err.message : String(err) };
       }
     };
-    // Prepare the messages to send, then register handler, then set HTML.
+    // Prepare the message to send, then register handler, then set HTML.
     // This avoids both: (a) race where "ready" fires before handler, and
     // (b) blank screen if file reading fails before HTML is set.
-    let firstPayloads: object[] | null = await readPayloads();
-    // Posted in order: the webview draws frame 0 from the first message while
-    // the second is still on its way.
-    const post = (payloads: object[]): void => {
-      for (const payload of payloads) void webview.postMessage(payload);
-    };
+    let firstPayload: object | null = await readPayload();
 
     const handleStatusMessage = attachViewerPanel(webviewPanel, this.viewers);
 
     webview.onDidReceiveMessage((message) => {
       if (message.type === "ready") {
-        // The messages hold the whole document (multi-GB for a trajectory), so
-        // they are dropped once posted instead of staying resident in the
-        // shared extension host until the tab closes. A webview that loads
-        // again gets the file read afresh.
-        const payloads = firstPayloads;
-        firstPayloads = null;
-        if (payloads) post(payloads);
-        else void readPayloads().then(post);
+        // The message holds a smaller document's bytes, so it is dropped once
+        // posted instead of staying resident in the shared extension host
+        // until the tab closes. A webview that loads again gets the file
+        // opened afresh.
+        const payload = firstPayload;
+        firstPayload = null;
+        if (payload) void webview.postMessage(payload);
+        else void readPayload().then((p) => webview.postMessage(p));
         return;
       }
+      if (files.handle(message)) return;
       if (message.type === "saveFile") {
         void handleSaveFileMessage(message as SaveFileMessage, document.uri);
         return;
       }
       if (message.type === "pickFile") {
-        void handlePickFileMessage(message as PickFileMessage, document.uri, webview);
+        void handlePickFileMessage(message as PickFileMessage, document.uri, webview, files);
         return;
       }
       handleStatusMessage(message);

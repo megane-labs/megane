@@ -1,6 +1,6 @@
 # Stage 0: Build WASM PDB parser
 FROM rust:1.93-slim AS wasm
-RUN rustup target add wasm32-unknown-unknown && cargo install wasm-pack
+RUN rustup target add wasm32-unknown-unknown && cargo install --locked wasm-pack
 WORKDIR /app
 COPY Cargo.toml ./
 COPY crates/ crates/

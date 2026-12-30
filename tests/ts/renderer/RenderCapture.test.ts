@@ -509,6 +509,34 @@ describe("captureGif (issues #497, #599)", () => {
     expect(progress[progress.length - 1]).toBe(1);
   });
 
+  it("waits for a frame that is on its way before it captures", async () => {
+    const steps: string[] = [];
+    const renderer = makeGifRenderer();
+    renderer.renderSingleFrame = () => void steps.push("draw");
+    let polls = 0;
+    await captureGif(renderer, {
+      width: 16,
+      height: 16,
+      transparent: false,
+      startFrame: 3,
+      endFrame: 4,
+      fps: 10,
+      seekFrame: (frame) => {
+        steps.push(`seek ${frame}`);
+        polls = 0;
+      },
+      framePending: (frame) => {
+        const pending = frame === 4 && polls++ < 5;
+        steps.push(pending ? "wait" : "there");
+        return pending;
+      },
+    });
+
+    const waits = Array(5).fill("wait");
+    // The last draw is the viewer's own, once the export has put its size back.
+    expect(steps).toEqual(["seek 3", "there", "draw", "seek 4", ...waits, "there", "draw", "draw"]);
+  });
+
   it("revokes the worker blob URL once encoding finishes", async () => {
     await captureGif(makeGifRenderer(), {
       width: 16,

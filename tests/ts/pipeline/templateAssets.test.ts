@@ -310,7 +310,9 @@ describe("loadTemplateData", () => {
       "caffeine_water.pdb",
     );
     expect(loader.loadXtc).toHaveBeenCalledTimes(1);
-    const xtc = (loader.loadXtc.mock.calls[0] as unknown as [File])[0];
+    const [xtc, structure] = loader.loadXtc.mock.calls[0] as unknown as [File, Snapshot];
+    // For the loader to drop it if something else has been opened by then.
+    expect(structure).toBe((await loader.loadText.mock.results[0].value).snapshot);
     expect(xtc).toBeInstanceOf(File);
     expect(xtc.name).toBe("caffeine_water_vibration.xtc");
     expect(xtc.size).toBe("TEXT OF /caffeine_water_vibration.xtc".length);

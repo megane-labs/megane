@@ -8,14 +8,11 @@ vi.mock("@/components/Timeline", () => ({ Timeline: vi.fn(() => null) }));
 vi.mock("@/components/PipelineEditor", () => ({ PipelineEditor: vi.fn(() => null) }));
 vi.mock("@/parsers/inferBondsJS", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/parsers/inferBondsJS")>()),
-  inferBondsDistanceJS: vi.fn(() => new Uint32Array(0)),
+  inferDistanceBonds: vi.fn(() => ({ pairs: new Uint32Array(0), shifts: null })),
 }));
-vi.mock("@/pipeline/executors/addBond", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/pipeline/executors/addBond")>();
-  return { ...actual, processPbcBonds: vi.fn() };
-});
 
 import { MeganeViewer } from "@/components/MeganeViewer";
+import { PipelineEditor } from "@/components/PipelineEditor";
 import { usePlaybackStore } from "@/stores/usePlaybackStore";
 
 describe("MeganeViewer.onFrameChange", () => {
@@ -62,5 +59,29 @@ describe("MeganeViewer.onFrameChange", () => {
       usePlaybackStore.setState({ currentFrame: 3 });
     });
     expect(onFrameChange).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("MeganeViewer during playback", () => {
+  afterEach(() => {
+    cleanup();
+    act(() => {
+      usePlaybackStore.setState({ currentFrame: 0 });
+    });
+  });
+
+  it("gives the memoized pipeline editor the same props on every frame", () => {
+    render(<MeganeViewer onUploadStructure={() => {}} />);
+    const propsOfLastRender = () => vi.mocked(PipelineEditor).mock.lastCall![0];
+    const before = propsOfLastRender();
+    act(() => {
+      usePlaybackStore.setState({ currentFrame: 5 });
+    });
+    const after = propsOfLastRender();
+    expect(after).not.toBe(before); // the viewer did render
+    expect(Object.keys(after)).toEqual(Object.keys(before));
+    for (const [name, value] of Object.entries(after)) {
+      expect(value, name).toBe(before[name as keyof typeof before]);
+    }
   });
 });
