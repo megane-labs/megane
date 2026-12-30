@@ -153,7 +153,7 @@ pip install "megane[tools]"
 In the browser (`megane serve --port 8080`, or the Docker image above), start the reference server yourself and connect to it from **Tools › Tool server…** (URL `http://127.0.0.1:8765/mcp`). `megane serve` defaults to port 8765, which the tool server below takes, so run it on another port:
 
 ```bash
-uvx --from git+https://github.com/hodakamori/megane-builder-tools \
+uvx --from git+https://github.com/megane-labs/megane-builder-tools \
     megane-builder-tools --transport http --port 8765 \
     --allow-origin http://localhost:8080
 ```

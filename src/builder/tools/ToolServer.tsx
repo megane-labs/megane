@@ -47,7 +47,7 @@ export function pageOrigin(): string | null {
  */
 export function referenceServerCommand(origin: string | null): string {
   return (
-    "uvx --from git+https://github.com/hodakamori/megane-builder-tools megane-builder-tools" +
+    "uvx --from git+https://github.com/megane-labs/megane-builder-tools megane-builder-tools" +
     ` --transport http --port 8765 --allow-origin ${origin ?? "<this page's origin>"}`
   );
 }

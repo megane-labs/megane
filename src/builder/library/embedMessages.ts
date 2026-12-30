@@ -4,11 +4,11 @@
  * one definition without importing each other.
  */
 
-import type { EmbedOptions, EmbedResult } from "megane-rdkit";
+import type { EmbedOptions, EmbedResult } from "rdkit-wasm";
 
 export interface EmbedRequest {
   id: number;
-  /** Where the worker should fetch `megane-rdkit.wasm` from. */
+  /** Where the worker should fetch `rdkit-wasm.wasm` from. */
   wasmUrl: string;
   /** A SMILES or MDL mol block; RDKit sniffs which. */
   molfile: string;

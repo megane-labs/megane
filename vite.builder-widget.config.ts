@@ -12,7 +12,7 @@ import {
   syncParseAlias,
 } from "./vite.shared";
 
-const RDKIT_WASM = path.resolve(__dirname, "node_modules/megane-rdkit/dist/megane-rdkit.wasm");
+const RDKIT_WASM = path.resolve(__dirname, "node_modules/rdkit-wasm/dist/rdkit-wasm.wasm");
 const OUT_DIR = path.resolve(__dirname, "python/megane/static");
 
 /** Ship RDKit's `.wasm` beside the bundle, unhashed, for the kernel to send on request. */
@@ -22,7 +22,7 @@ function copyRdkitWasm(): Plugin {
     apply: "build",
     closeBundle() {
       fs.mkdirSync(OUT_DIR, { recursive: true });
-      fs.copyFileSync(RDKIT_WASM, path.join(OUT_DIR, "megane-rdkit.wasm"));
+      fs.copyFileSync(RDKIT_WASM, path.join(OUT_DIR, "rdkit-wasm.wasm"));
     },
   };
 }
@@ -35,7 +35,7 @@ function copyRdkitWasm(): Plugin {
  * Two parts of the web app's Builder are left out to keep it that size:
  * Ketcher (~20 MB; the sketch dialog falls back to pasting a MOL file) and
  * RDKit's `.wasm` (3.5 MB; the widget asks the kernel for
- * `static/megane-rdkit.wasm` the first time Clean up or a sketch needs it).
+ * `static/rdkit-wasm.wasm` the first time Clean up or a sketch needs it).
  * The RDKit worker itself is inlined.
  */
 export default defineConfig({
@@ -50,7 +50,7 @@ export default defineConfig({
       },
       inlineEmbedWorkerAlias(),
       {
-        find: /^megane-rdkit\/dist\/megane-rdkit\.wasm\?url$/,
+        find: /^rdkit-wasm\/dist\/rdkit-wasm\.wasm\?url$/,
         replacement: path.resolve(__dirname, "src/builder/library/rdkitWasmUnbundled.ts"),
       },
       srcAlias(),
