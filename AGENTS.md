@@ -161,7 +161,7 @@ local usage.
 
 `bench/flow/` is the same for Megane Builder's Flow assistant, with one more
 dimension: every generated flow is **run** in Node (production `runFlow`,
-`megane-rdkit` for SMILES, the reference tool server's recorded results) and
+`rdkit-wasm` for SMILES, the reference tool server's recorded results) and
 what its output block builds is graded. Every case needs a reference answer and
 counterexamples in `bench/flow/golden.ts` (built through the flow store, never
 hand-written JSON); `tests/ts/bench/flow-bench.test.ts` fails unless each
@@ -216,7 +216,7 @@ Rules for keeping the two hosts in sync:
 - Python source: `python/megane/`
 - Rust crates: `crates/{megane-core,megane-python,megane-wasm}/`
 - VSCode extension workspace: `vscode-megane/` (extension code + `vite.webview.config.ts` for the webview bundle)
-- RDKit WebAssembly toolchain: lives in its own repository, [hodakamori/megane-rdkit](https://github.com/hodakamori/megane-rdkit) (npm package `megane-rdkit`; Emscripten build of RDKit, currently ETKDG embedding + MMFF/UFF for Builder's 3D conformer generation). It was split out of this repo's former `rdkit-wasm/` directory; Megane consumes the `megane-rdkit-<RDKIT_TAG>` artifact its CI builds rather than compiling RDKit itself
+- RDKit WebAssembly toolchain: lives in its own repository, [megane-labs/rdkit-wasm](https://github.com/megane-labs/rdkit-wasm) (npm package `rdkit-wasm`; Emscripten build of RDKit, currently ETKDG embedding + MMFF/UFF for Builder's 3D conformer generation). It was split out of this repo's former `rdkit-wasm/` directory; Megane consumes the `rdkit-wasm-<RDKIT_TAG>` artifact its CI builds rather than compiling RDKit itself
 - JupyterLab labextension source: `jupyterlab-megane/` (built with `@jupyterlab/builder` / webpack, imports the shared `src/` viewer via webpack alias `@megane/*`)
 - Vite configs at repo root:
   - `vite.config.ts` — webapp (three entries: `index.html` the viewer, `builder.html` Megane Builder — the standalone structure editor, `multi-instance.html` the two-viewer E2E harness)

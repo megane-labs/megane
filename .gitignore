@@ -77,7 +77,7 @@ bench/flow/results/
 # wheel via the maturin [tool.maturin] include of python/megane/static/**)
 python/megane/static/widget.js
 python/megane/static/builder_widget.js
-python/megane/static/megane-rdkit.wasm
+python/megane/static/rdkit-wasm.wasm
 
 # Perf harness run artifacts (scripts/profile-*.mjs → savePerfJson)
 tests/e2e/perf_*.json

@@ -3,7 +3,7 @@
  *
  * The tool server is faked with `page.route`: every MCP request to its URL is
  * answered with the responses recorded from the reference server
- * (hodakamori/megane-builder-tools, `tests/fixtures/builder-tools/`). The
+ * (megane-labs/megane-builder-tools, `tests/fixtures/builder-tools/`). The
  * page therefore runs the real MCP SDK, the real form, and the real apply
  * path into the Builder document, without Python in CI. Asserts DOM and store
  * state rather than pixels.

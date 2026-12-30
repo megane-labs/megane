@@ -185,7 +185,7 @@ DEFAULT_SERVER_ID = "megane-builder-tools"
 #: The version uv starts when ``megane-builder-tools`` is not installed: a pinned commit, kept
 #: equal to ``DEFAULT_SERVER_SOURCE`` in ``vscode-megane/src/builderTools.ts``.
 DEFAULT_SERVER_SOURCE = (
-    "git+https://github.com/hodakamori/megane-builder-tools@b2aa9436c6030889ae18f04607fabe47c3a1f19f"
+    "git+https://github.com/megane-labs/megane-builder-tools@b2aa9436c6030889ae18f04607fabe47c3a1f19f"
 )
 
 

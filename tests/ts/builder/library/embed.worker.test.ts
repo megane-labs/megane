@@ -1,5 +1,5 @@
 /**
- * The embedding worker's message loop against a stubbed `megane-rdkit`:
+ * The embedding worker's message loop against a stubbed `rdkit-wasm`:
  * the module loads once per worker (a failed load is retried), `embed` is
  * called with the request's options, and RDKit errors become `ok: false`
  * answers instead of crashing the worker.
@@ -16,7 +16,7 @@ const { rdkit, loadRDKit } = vi.hoisted(() => {
   const loadRDKit = vi.fn();
   return { rdkit, loadRDKit };
 });
-vi.mock("megane-rdkit", () => ({ loadRDKit }));
+vi.mock("rdkit-wasm", () => ({ loadRDKit }));
 
 const posted: unknown[] = [];
 (globalThis as Record<string, unknown>).self = Object.assign(globalThis.self ?? {}, {
@@ -37,7 +37,7 @@ beforeEach(() => {
 
 const request = (id: number, molfile = "MOL") => ({
   id,
-  wasmUrl: "https://example.test/megane-rdkit.wasm",
+  wasmUrl: "https://example.test/rdkit-wasm.wasm",
   molfile,
   options: { addHs: true, forceField: "MMFF94s" as const },
 });
@@ -64,7 +64,7 @@ describe("embed worker", () => {
     expect(await handleRequest(request(2, "OTHER"))).toMatchObject({ id: 2, ok: true });
     expect(loadRDKit).toHaveBeenCalledTimes(1);
     const locate = loadRDKit.mock.calls[0][0].locateFile as (p: string, prefix: string) => string;
-    expect(locate("megane-rdkit.wasm", "/x/")).toBe("https://example.test/megane-rdkit.wasm");
+    expect(locate("rdkit-wasm.wasm", "/x/")).toBe("https://example.test/rdkit-wasm.wasm");
     expect(rdkit.embed).toHaveBeenLastCalledWith("OTHER", request(2).options);
   });
 

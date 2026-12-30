@@ -592,7 +592,7 @@ describe("parseElement", () => {
 describe("reference server hint", () => {
   it("names the Git install and allows this page's origin", () => {
     const cmd = referenceServerCommand("http://localhost:8080");
-    expect(cmd).toContain("uvx --from git+https://github.com/hodakamori/megane-builder-tools");
+    expect(cmd).toContain("uvx --from git+https://github.com/megane-labs/megane-builder-tools");
     expect(cmd).toContain("--transport http --port 8765 --allow-origin http://localhost:8080");
     expect(referenceServerCommand(null)).toContain("--allow-origin <this page's origin>");
   });

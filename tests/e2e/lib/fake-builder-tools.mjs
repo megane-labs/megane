@@ -1,6 +1,6 @@
 // A stdio MCP server that replays the reference tool server's recorded
 // responses (tests/fixtures/builder-tools/, recorded from
-// hodakamori/megane-builder-tools with `make fixtures`), so the VS Code
+// megane-labs/megane-builder-tools with `make fixtures`), so the VS Code
 // Builder's tool bridge can be exercised end to end without Python.
 //
 // Run as `node fake-builder-tools.mjs`; speaks newline-delimited JSON-RPC.

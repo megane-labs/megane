@@ -326,7 +326,7 @@ Kabsch fit by Horn's quaternion method. `BuilderStore.moveAtoms` writes
 displacements as `move_atoms` ops — one per distinct displacement, pushed as
 one Undo step — so numeric edits and the clean-up need no new op in the
 `load_structure` edit vocabulary. `src/builder/cleanup.ts` is *Clean up
-geometry*: `megane-rdkit` only exposes embedding, so each molecule goes to
+geometry*: `rdkit-wasm` only exposes embedding, so each molecule goes to
 the existing worker (`library/embed.ts`) as a V2000 block with `addHs` off
 (RDKit then keeps our atom order), and the conformer is superposed back on
 the old positions. On the way in, `unwrappedPositions` makes a molecule
@@ -396,7 +396,7 @@ drag.
 A Ketcher sketch is a flat molfile; the library turns it into a 3D molecule
 with RDKit and with nothing else — no conformer, and no hydrogen placement,
 is ever invented in TypeScript. RDKit runs in the browser as
-[`megane-rdkit`](https://github.com/hodakamori/megane-rdkit), an Emscripten
+[`rdkit-wasm`](https://github.com/megane-labs/rdkit-wasm), an Emscripten
 build of an unmodified RDKit release that exposes exactly one call today —
 `embed(molfile, options)` (a mol block or a SMILES string): ETKDG embedding with the implicit hydrogens
 added, then MMFF94s (UFF fallback) minimisation, returning a V2000 mol
@@ -450,7 +450,7 @@ above).
   needs the 230 groups' operation tables embedded; listing the distinct
   terminations of a slab (pymatgen's `SlabGenerator.get_slabs`) and
   primitive / conventional cell detection need spglib, which would go into
-  the `megane-rdkit` Emscripten build as a second module.
+  the `rdkit-wasm` Emscripten build as a second module.
 - **Bake to file** — collapsing a long history into a re-loaded file. The
   writer makes this possible; it needs a host-specific "replace the loaded
   file" flow.

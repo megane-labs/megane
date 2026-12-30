@@ -250,7 +250,7 @@ describe("Vite configs use the shared settings", () => {
   it("the VSCode Builder worker keeps the RDKit transform after the wasm plugin", () => {
     expect(pluginNames(vscodeBuilderConfig.worker!.plugins!())).toEqual([
       "vite-plugin-wasm",
-      "megane-rdkit-no-default-wasm",
+      "rdkit-wasm-no-default-wasm",
     ]);
   });
 
