@@ -70,14 +70,17 @@ jobs:
           fi
           echo "Version ${PKG_VERSION} is available"
 
-      - name: Verify publish (dry run)
-        if: inputs.dry_run
-        run: npm publish --dry-run --access public
-
       - name: Pack tarball
         run: |
           mkdir -p npm-dist
           npm pack --pack-destination npm-dist
+
+      # The same argument as the publish job below, which a dry run skips. The
+      # leading ./ matters: npm reads `npm-dist/x.tgz` as the GitHub repository
+      # npm-dist/x.tgz and tries to clone it.
+      - name: Verify publish (dry run)
+        if: inputs.dry_run
+        run: npm publish ./npm-dist/*.tgz --dry-run --access public
 
       - uses: actions/upload-artifact@v4
         with:
@@ -117,4 +120,4 @@ jobs:
           path: npm-dist
 
       - name: Publish to npm
-        run: npm publish npm-dist/*.tgz --access public
+        run: npm publish ./npm-dist/*.tgz --access public
